@@ -1,0 +1,22 @@
+[package]
+name = "rusant"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight syntax-based Rust LSP for fast code navigation"
+
+[dependencies]
+ignore = "0.4.35"
+lsp-server = "0.10.0"
+lsp-types = "0.97.0"
+memchr = "2"
+ra_ap_syntax = "0.0.370"
+rayon = "1.12.0"
+rustc-hash = "2.1.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

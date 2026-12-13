@@ -1,0 +1,705 @@
+use std::path::PathBuf;
+
+use crate::index::WorkspaceIndex;
+use crate::parse::{LineIndex, Pos};
+use crate::query::{definition, hover, implementation, references, type_definition};
+
+fn find_pos(src: &str, needle: &str) -> Pos {
+    let idx = src.find(needle).expect("needle not found");
+    LineIndex::new(src).pos(src, idx as u32)
+}
+
+fn find_pos_in(src: &str, context: &str, needle: &str) -> Pos {
+    let ctx_idx = src.find(context).expect("context not found");
+    let rel = src[ctx_idx..]
+        .find(needle)
+        .expect("needle not found in context");
+    LineIndex::new(src).pos(src, (ctx_idx + rel) as u32)
+}
+
+#[test]
+fn resolves_disabled_cfg_code() {
+    let path = PathBuf::from("/ws/src/simd.rs");
+    let src = r#"
+#[cfg(target_arch = "x86_64")]
+pub fn avx2_scan(buf: &[u8]) -> usize {
+    buf.len()
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn run_x86(buf: &[u8]) -> usize {
+    avx2_scan(buf)
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(path.clone(), src.to_string())],
+    );
+    let pos = find_pos_in(src, "avx2_scan(buf)", "avx2_scan");
+    let locs = definition(&mut idx, &path, pos);
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].span.start, find_pos(src, "avx2_scan(buf: &[u8])"));
+}
+
+#[test]
+fn resolves_dyn_trait_params_fields_and_implementations() {
+    let storage_path = PathBuf::from("/ws/src/storage.rs");
+    let storage_src = r#"
+/// Base storage capability.
+pub trait BaseStore {
+    fn sync(&self);
+}
+
+pub trait Storage: BaseStore {
+    /// Fetch a key from storage.
+    fn get(&self, key: &str) -> Vec<u8>;
+}
+
+pub struct S3Storage;
+
+impl S3Storage {
+    pub async fn new() -> Result<Self, ()> {
+        Ok(Self)
+    }
+}
+
+impl Storage for S3Storage {
+    fn get(&self, _key: &str) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+pub struct MemStorage;
+
+impl Storage for MemStorage {
+    fn get(&self, _key: &str) -> Vec<u8> {
+        Vec::new()
+    }
+}
+"#;
+    let app_path = PathBuf::from("/ws/src/app.rs");
+    let app_src = r#"
+use std::sync::Arc;
+use crate::storage::{S3Storage, Storage};
+
+pub struct App {
+    pub store: Arc<dyn Storage + Send + Sync>,
+}
+
+impl App {
+    pub fn fetch_via_field(&self) -> Vec<u8> {
+        self.store.get("a")
+    }
+
+    pub fn sync_via_supertrait(&self) {
+        self.store.sync();
+    }
+}
+
+pub fn fetch_via_param(store: &dyn Storage) -> Vec<u8> {
+    store.get("b")
+}
+
+pub fn fetch_via_generic<S: Storage>(store: &S) -> Vec<u8> {
+    store.get("c")
+}
+
+pub async fn fetch_via_constructor() -> Result<Vec<u8>, ()> {
+    let s = S3Storage::new().await?;
+    Ok(s.get("d"))
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![
+            (storage_path.clone(), storage_src.to_string()),
+            (app_path.clone(), app_src.to_string()),
+        ],
+    );
+
+    // 1. `self.store.get("a")` -> real `Arc::deref` -> `Storage::get`
+    let p1 = find_pos_in(app_src, "self.store.get", "get");
+    let l1 = definition(&mut idx, &app_path, p1);
+    assert_eq!(l1.len(), 1);
+    assert_eq!(l1[0].path, storage_path);
+    assert_eq!(
+        l1[0].span.start,
+        find_pos_in(storage_src, "trait Storage", "get")
+    );
+
+    // 2. Supertrait call `self.store.sync()` -> `BaseStore::sync`
+    let p2 = find_pos_in(app_src, "self.store.sync", "sync");
+    let l2 = definition(&mut idx, &app_path, p2);
+    assert_eq!(l2.len(), 1);
+    assert_eq!(
+        l2[0].span.start,
+        find_pos_in(storage_src, "trait BaseStore", "sync")
+    );
+
+    // 3. `&dyn Storage` param `store.get("b")` -> `Storage::get`
+    let p3 = find_pos_in(app_src, "store.get(\"b\")", "get");
+    let l3 = definition(&mut idx, &app_path, p3);
+    assert_eq!(l3.len(), 1);
+    assert_eq!(
+        l3[0].span.start,
+        find_pos_in(storage_src, "trait Storage", "get")
+    );
+
+    // 4. Generic bound `S: Storage` -> `store.get("c")` -> `Storage::get`
+    let p4 = find_pos_in(app_src, "store.get(\"c\")", "get");
+    let l4 = definition(&mut idx, &app_path, p4);
+    assert_eq!(l4.len(), 1);
+    assert_eq!(
+        l4[0].span.start,
+        find_pos_in(storage_src, "trait Storage", "get")
+    );
+
+    // 5. Constructor return type `S3Storage::new().await?` -> `s.get("d")` -> `S3Storage::get`
+    let p5 = find_pos_in(app_src, "s.get(\"d\")", "get");
+    let l5 = definition(&mut idx, &app_path, p5);
+    assert_eq!(l5.len(), 1);
+    assert_eq!(
+        l5[0].span.start,
+        find_pos_in(storage_src, "impl Storage for S3Storage", "get")
+    );
+
+    // 6. `textDocument/implementation` on `store.get("b")` -> both S3Storage::get and MemStorage::get
+    let impls = implementation(&mut idx, &app_path, p3);
+    assert_eq!(impls.len(), 2);
+
+    // 7. `textDocument/implementation` on `trait Storage` -> both impl blocks
+    let p_trait = find_pos_in(storage_src, "pub trait Storage", "Storage");
+    let trait_impls = implementation(&mut idx, &storage_path, p_trait);
+    assert_eq!(trait_impls.len(), 2);
+
+    // 8. `textDocument/hover` on `self.store.get("a")` shows doc comment and signature
+    let h = hover(&mut idx, &app_path, p1).expect("hover info");
+    assert!(h.markdown.contains("fn get(&self, key: &str) -> Vec<u8>"));
+    assert!(h.markdown.contains("Fetch a key from storage."));
+
+    // 9. `textDocument/typeDefinition` on local `s` -> `struct S3Storage`
+    let p_s = find_pos_in(app_src, "Ok(s.get", "s.");
+    let tdefs = type_definition(&mut idx, &app_path, p_s);
+    assert_eq!(tdefs.len(), 1);
+    assert_eq!(
+        tdefs[0].span.start,
+        find_pos_in(storage_src, "pub struct S3Storage", "S3Storage")
+    );
+}
+
+#[test]
+fn handles_broken_wip_syntax_and_live_edits() {
+    let path = PathBuf::from("/ws/src/wip.rs");
+    let broken_src = r#"
+pub struct Engine {
+    pub count: usize,
+}
+
+impl Engine {
+    pub fn start(&self) {}
+}
+
+pub fn test_wip(e: &Engine) {
+    let broken = ;
+    e.start(
+    let unfinished =
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(path.clone(), broken_src.to_string())],
+    );
+    let pos = find_pos_in(broken_src, "e.start(", "start");
+    let locs = definition(&mut idx, &path, pos);
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].span.start, find_pos(broken_src, "start(&self)"));
+
+    let edited = format!(
+        "{}\nimpl Engine {{ pub fn stop(&self) {{}} }}\nfn caller(e: &Engine) {{ e.stop(); }}\n",
+        broken_src
+    );
+    idx.change_file(&path, edited.clone());
+    let p_stop = find_pos_in(&edited, "e.stop()", "stop");
+    let stop_locs = definition(&mut idx, &path, p_stop);
+    assert_eq!(stop_locs.len(), 1);
+    assert_eq!(stop_locs[0].span.start, find_pos(&edited, "stop(&self)"));
+}
+
+#[test]
+fn references_skips_comments_and_strings() {
+    let path = PathBuf::from("/ws/src/refs.rs");
+    let src = r#"
+// needle in comment
+pub fn needle() {
+    let s = "needle in string";
+    needle();
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(path.clone(), src.to_string())],
+    );
+    let pos = find_pos_in(src, "pub fn needle", "needle");
+    let refs = references(&mut idx, &path, pos, true);
+    assert_eq!(refs.len(), 2);
+}
+
+#[test]
+fn use_alias_and_shadowing_work() {
+    let a_path = PathBuf::from("/ws/src/a.rs");
+    let a_src = "pub struct RealType; impl RealType { pub fn ping(&self) {} }";
+    let b_path = PathBuf::from("/ws/src/b.rs");
+    let b_src = r#"
+use crate::a::RealType as AliasType;
+
+pub fn demo(x: AliasType) {
+    let x = x.ping();
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![
+            (a_path.clone(), a_src.to_string()),
+            (b_path.clone(), b_src.to_string()),
+        ],
+    );
+    let p_x = find_pos_in(b_src, "x.ping()", "x");
+    let x_locs = definition(&mut idx, &b_path, p_x);
+    assert_eq!(x_locs.len(), 1);
+    assert_eq!(x_locs[0].span.start, find_pos_in(b_src, "demo(x:", "x"));
+
+    let p_ping = find_pos_in(b_src, "x.ping()", "ping");
+    let ping_locs = definition(&mut idx, &b_path, p_ping);
+    assert_eq!(ping_locs.len(), 1);
+    assert_eq!(ping_locs[0].path, a_path);
+    assert_eq!(ping_locs[0].span.start, find_pos(a_src, "ping(&self)"));
+}
+
+#[test]
+fn disambiguates_identical_type_and_method_names_across_modules() {
+    let a_path = PathBuf::from("/ws/src/mod_a.rs");
+    let a_src = r#"
+pub struct Error;
+impl Error {
+    pub fn code(&self) -> u32 { 1 }
+}
+"#;
+    let b_path = PathBuf::from("/ws/src/mod_b.rs");
+    let b_src = r#"
+pub struct Error;
+impl Error {
+    pub fn code(&self) -> u32 { 2 }
+}
+"#;
+    let main_path = PathBuf::from("/ws/src/main.rs");
+    let main_src = r#"
+use crate::mod_b::Error;
+
+fn check(e: Error) -> u32 {
+    e.code()
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![
+            (a_path.clone(), a_src.to_string()),
+            (b_path.clone(), b_src.to_string()),
+            (main_path.clone(), main_src.to_string()),
+        ],
+    );
+
+    let pos = find_pos_in(main_src, "e.code()", "code");
+    let locs = definition(&mut idx, &main_path, pos);
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].path, b_path);
+    assert_eq!(locs[0].span.start, find_pos(b_src, "code(&self)"));
+}
+
+#[test]
+fn generics_custom_deref_and_reexports() {
+    let inner_path = PathBuf::from("/ws/src/inner.rs");
+    let inner_src = r#"
+pub struct Leaf {
+    pub val: usize,
+}
+impl Leaf {
+    pub fn leaf_op(&self) -> usize { self.val }
+}
+"#;
+    let lib_path = PathBuf::from("/ws/src/lib.rs");
+    let lib_src = r#"
+pub use crate::inner::Leaf;
+
+pub struct Wrapper<T> {
+    pub item: T,
+}
+
+impl<T> Wrapper<T> {
+    pub fn into_inner(self) -> T { self.item }
+}
+
+impl<T> std::ops::Deref for Wrapper<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.item }
+}
+
+fn use_wrapper(w: Wrapper<Leaf>) -> usize {
+    let a = w.leaf_op();
+    let b = w.val;
+    let leaf = w.into_inner();
+    a + b + leaf.leaf_op()
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![
+            (inner_path.clone(), inner_src.to_string()),
+            (lib_path.clone(), lib_src.to_string()),
+        ],
+    );
+
+    // 1. Custom `Deref` method resolution `w.leaf_op()` -> `Leaf::leaf_op`
+    let p_deref_m = find_pos_in(lib_src, "w.leaf_op()", "leaf_op");
+    let l1 = definition(&mut idx, &lib_path, p_deref_m);
+    assert_eq!(l1.len(), 1);
+    assert_eq!(l1[0].path, inner_path);
+    assert_eq!(l1[0].span.start, find_pos(inner_src, "leaf_op(&self)"));
+
+    // 2. Custom `Deref` field access `w.val` -> `Leaf::val`
+    let p_deref_f = find_pos_in(lib_src, "w.val", "val");
+    let l2 = definition(&mut idx, &lib_path, p_deref_f);
+    assert_eq!(l2.len(), 1);
+    assert_eq!(l2[0].path, inner_path);
+    assert_eq!(l2[0].span.start, find_pos_in(inner_src, "pub val:", "val"));
+
+    // 3. Generic return type substitution `let leaf = w.into_inner(); leaf.leaf_op()`
+    let p_gen = find_pos_in(lib_src, "leaf.leaf_op()", "leaf_op");
+    let l3 = definition(&mut idx, &lib_path, p_gen);
+    assert_eq!(l3.len(), 1);
+    assert_eq!(l3[0].path, inner_path);
+    assert_eq!(l3[0].span.start, find_pos(inner_src, "leaf_op(&self)"));
+}
+
+#[test]
+fn for_loop_iter_map_closures_indexing_and_patterns() {
+    let path = PathBuf::from("/ws/src/iter_test.rs");
+    let src = r#"
+#[derive(Clone)]
+pub struct Bar;
+impl Bar {
+    pub fn baz(&self) {}
+}
+
+pub struct Foo {
+    pub bar: Bar,
+}
+impl Foo {
+    pub fn make_bar(&self) -> Bar {
+        self.bar.clone()
+    }
+}
+
+pub fn test_all(xs: Vec<Foo>, opt: Option<(Foo, Bar)>) {
+    for f in &xs {
+        let _ = f.make_bar();
+    }
+    for b in xs.iter().map(|x| x.make_bar()) {
+        b.baz();
+    }
+    let first = &xs[0];
+    let _ = first.make_bar();
+    if let Some((f2, b2)) = opt {
+        let _ = f2.make_bar();
+        b2.baz();
+    }
+    let cloned = Bar.clone();
+    cloned.baz();
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(path.clone(), src.to_string())],
+    );
+
+    let bar_baz = find_pos(src, "baz(&self)");
+    let foo_make = find_pos(src, "make_bar(&self)");
+
+    // 1. `for f in &xs` -> `f: &Foo` -> `f.make_bar()`
+    let l1 = definition(&mut idx, &path, find_pos_in(src, "f.make_bar()", "make_bar"));
+    assert_eq!(l1.len(), 1);
+    assert_eq!(l1[0].span.start, foo_make);
+
+    // 2. `xs.iter().map(|x| x.make_bar())` -> closure param `x: &Foo` -> `x.make_bar()`
+    let l2 = definition(&mut idx, &path, find_pos_in(src, "x.make_bar()", "make_bar"));
+    assert_eq!(l2.len(), 1);
+    assert_eq!(l2[0].span.start, foo_make);
+
+    // 3. `for b in xs.iter().map(...)` -> `b: Bar` -> `b.baz()`
+    let l3 = definition(&mut idx, &path, find_pos_in(src, "b.baz()", "baz"));
+    assert_eq!(l3.len(), 1);
+    assert_eq!(l3[0].span.start, bar_baz);
+
+    // 4. `let first = &xs[0]; first.make_bar()`
+    let l4 = definition(
+        &mut idx,
+        &path,
+        find_pos_in(src, "first.make_bar()", "make_bar"),
+    );
+    assert_eq!(l4.len(), 1);
+    assert_eq!(l4[0].span.start, foo_make);
+
+    // 5. `if let Some((f2, b2)) = opt` -> `f2: Foo`, `b2: Bar`
+    let l5 = definition(
+        &mut idx,
+        &path,
+        find_pos_in(src, "f2.make_bar()", "make_bar"),
+    );
+    assert_eq!(l5.len(), 1);
+    assert_eq!(l5[0].span.start, foo_make);
+
+    let l6 = definition(&mut idx, &path, find_pos_in(src, "b2.baz()", "baz"));
+    assert_eq!(l6.len(), 1);
+    assert_eq!(l6[0].span.start, bar_baz);
+
+    // 6. `#[derive(Clone)]` -> `let cloned = Bar.clone(); cloned.baz()`
+    let l7 = definition(&mut idx, &path, find_pos_in(src, "cloned.baz()", "baz"));
+    assert_eq!(l7.len(), 1);
+    assert_eq!(l7[0].span.start, bar_baz);
+}
+
+#[test]
+fn extension_trait_requires_import_in_scope() {
+    let ext_path = PathBuf::from("/ws/src/ext.rs");
+    let ext_src = r#"
+pub trait StrExt {
+    fn shout(&self) -> usize;
+}
+impl StrExt for str {
+    fn shout(&self) -> usize { 1 }
+}
+"#;
+    let a_path = PathBuf::from("/ws/src/with_import.rs");
+    let a_src = r#"
+use crate::ext::StrExt;
+pub fn ok(s: &str) -> usize { s.shout() }
+"#;
+    let b_path = PathBuf::from("/ws/src/without_import.rs");
+    let b_src = r#"
+pub fn nope(s: &str) -> usize { s.shout() }
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![
+            (ext_path.clone(), ext_src.to_string()),
+            (a_path.clone(), a_src.to_string()),
+            (b_path.clone(), b_src.to_string()),
+        ],
+    );
+
+    let l_ok = definition(&mut idx, &a_path, find_pos_in(a_src, "s.shout()", "shout"));
+    assert_eq!(l_ok.len(), 1);
+    assert_eq!(l_ok[0].path, ext_path);
+    assert_eq!(
+        l_ok[0].span.start,
+        find_pos_in(ext_src, "impl StrExt for str", "shout")
+    );
+
+    let l_nope = definition(&mut idx, &b_path, find_pos_in(b_src, "s.shout()", "shout"));
+    assert!(l_nope.is_empty());
+}
+
+#[test]
+fn match_enum_struct_patterns_range_slice_and_turbofish() {
+    let path = PathBuf::from("/ws/src/patterns.rs");
+    let src = r#"
+pub struct Item;
+impl Item {
+    pub fn mark(&self) {}
+}
+
+pub struct Pair<A, B> {
+    pub left: A,
+    pub right: B,
+}
+
+pub enum Msg<T> {
+    One(T),
+    Named { payload: T },
+}
+
+pub fn make_default<T: Default>() -> T {
+    T::default()
+}
+
+impl Default for Item {
+    fn default() -> Self { Item }
+}
+
+pub fn run(msg: Msg<Item>, pair: Pair<Item, Vec<Item>>) {
+    match msg {
+        Msg::One(x) => x.mark(),
+        Msg::Named { payload } => payload.mark(),
+    }
+    let Pair { left, right } = pair;
+    left.mark();
+    let sub = &right[0..1];
+    for elem in sub {
+        elem.mark();
+    }
+    let made = make_default::<Item>();
+    made.mark();
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(path.clone(), src.to_string())],
+    );
+    let item_mark = find_pos(src, "mark(&self)");
+
+    for ctx in [
+        "x.mark()",
+        "payload.mark()",
+        "left.mark()",
+        "elem.mark()",
+        "made.mark()",
+    ] {
+        let locs = definition(&mut idx, &path, find_pos_in(src, ctx, "mark"));
+        assert_eq!(locs.len(), 1, "failed for {ctx}");
+        assert_eq!(locs[0].span.start, item_mark, "wrong target for {ctx}");
+    }
+}
+
+#[test]
+fn semantic_references_disambiguates_same_name_functions_methods_and_shadowed_locals() {
+    let bin_a = PathBuf::from("/ws/src/bin/bin_a.rs");
+    let src_a = r#"
+fn helper() {}
+
+pub struct Alpha;
+impl Alpha {
+    pub fn run(&self) {}
+}
+
+pub struct Beta;
+impl Beta {
+    pub fn run(&self) {}
+}
+
+fn caller_a(a: Alpha, b: Beta) {
+    helper();
+    a.run();
+    b.run();
+    let x = 1u32;
+    let _ = x;
+    let x = 2u32;
+    let _ = x + x;
+}
+"#;
+    let bin_b = PathBuf::from("/ws/src/bin/bin_b.rs");
+    let src_b = r#"
+fn helper() {}
+
+fn caller_b() {
+    helper();
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![
+            (bin_a.clone(), src_a.to_string()),
+            (bin_b.clone(), src_b.to_string()),
+        ],
+    );
+
+    // 1. `gr` on `fn helper()` in bin_a (include_declaration = false) -> ONLY `helper();` in bin_a.
+    let refs_from_def = references(&mut idx, &bin_a, find_pos(src_a, "helper() {}"), false);
+    assert_eq!(refs_from_def.len(), 1);
+    assert_eq!(refs_from_def[0].path, bin_a);
+    assert_eq!(refs_from_def[0].span.start, find_pos(src_a, "helper();"));
+
+    // 2. `gr` on call `helper();` in bin_a (include_declaration = false) -> ONLY call site, no def, no bin_b.
+    let refs_from_call = references(&mut idx, &bin_a, find_pos(src_a, "helper();"), false);
+    assert_eq!(refs_from_call.len(), 1);
+    assert_eq!(refs_from_call[0].path, bin_a);
+    assert_eq!(refs_from_call[0].span.start, find_pos(src_a, "helper();"));
+
+    // 3. `gr` on `Alpha::run` -> ONLY `a.run()`, NOT `b.run()` or `Beta::run`.
+    let refs_alpha_run = references(&mut idx, &bin_a, find_pos_in(src_a, "a.run()", "run"), false);
+    assert_eq!(refs_alpha_run.len(), 1);
+    assert_eq!(
+        refs_alpha_run[0].span.start,
+        find_pos_in(src_a, "a.run()", "run")
+    );
+
+    // 4. `gr` on shadowed local `let x = 2u32` -> ONLY the 2 uses on `let _ = x + x;`.
+    let refs_x2 = references(&mut idx, &bin_a, find_pos_in(src_a, "let x = 2u32", "x"), false);
+    assert_eq!(refs_x2.len(), 2);
+}
+
+#[test]
+fn const_match_pattern_macro_args_self_hover_and_io_result() {
+    let path = PathBuf::from("/ws/src/basics.rs");
+    let src = r#"
+use std::io;
+
+const MAGIC: u8 = 0x42;
+
+pub struct Boxed;
+impl Boxed {
+    pub fn value(&self) -> u64 { 1 }
+}
+
+pub struct Other;
+impl Other {
+    pub fn value(&self) -> u64 { 2 }
+}
+
+fn load() -> io::Result<Boxed> {
+    Ok(Boxed)
+}
+
+pub fn check(tag: u8, o: Other) {
+    let b = load().unwrap();
+    let xs = vec![b];
+    match tag {
+        MAGIC => {
+            println!("{} {}", xs[0].value(), o.value());
+        }
+        _ => {}
+    }
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(path.clone(), src.to_string())],
+    );
+
+    // 1. `MAGIC` in `match` arm: `gd` jumps to `const MAGIC`, `gr` on `const MAGIC` finds the arm.
+    let magic_def = find_pos(src, "MAGIC: u8");
+    let magic_arm = find_pos(src, "MAGIC =>");
+    let gd_magic = definition(&mut idx, &path, magic_arm);
+    assert_eq!(gd_magic.len(), 1);
+    assert_eq!(gd_magic[0].span.start, magic_def);
+    let gr_magic = references(&mut idx, &path, magic_def, false);
+    assert_eq!(gr_magic.len(), 1);
+    assert_eq!(gr_magic[0].span.start, magic_arm);
+
+    // 2. `io::Result<Boxed>` expands cleanly so `load().unwrap()` -> `Boxed` -> `vec![b]` -> `xs[0].value()` inside `println!`.
+    let boxed_val = find_pos(src, "value(&self) -> u64 { 1 }");
+    let gd_in_macro = definition(&mut idx, &path, find_pos_in(src, "xs[0].value()", "value"));
+    assert_eq!(gd_in_macro.len(), 1);
+    assert_eq!(gd_in_macro[0].span.start, boxed_val);
+
+    // 3. `gr` on `Boxed::value` finds `xs[0].value()` inside `println!` and excludes `o.value()`.
+    let gr_val = references(&mut idx, &path, boxed_val, false);
+    assert_eq!(gr_val.len(), 1);
+    assert_eq!(gr_val[0].span.start, find_pos_in(src, "xs[0].value()", "value"));
+
+    // 4. Hover on `&self` in method signature shows `&Boxed`.
+    let h_self = hover(&mut idx, &path, find_pos_in(src, "value(&self) -> u64 { 1 }", "self"))
+        .expect("hover on &self");
+    assert!(h_self.markdown.contains("&Boxed"), "got: {}", h_self.markdown);
+}
+
+
+
