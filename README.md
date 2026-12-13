@@ -52,33 +52,11 @@ rustup component add rust-src
 
 ```lua
 vim.lsp.config("rusant", {
-	cmd = { vim.fn.expand("~/.cargo/bin/rusant") },
+	cmd = { "rusant" },
 	filetypes = { "rust" },
-	root_dir = function(bufnr, on_dir)
-		local fname = vim.api.nvim_buf_get_name(bufnr)
-		if
-			fname:find("/.cargo/registry/src/", 1, true)
-			or fname:find("/.cargo/git/checkouts/", 1, true)
-			or fname:find("/.rustup/toolchains/", 1, true)
-		then
-			local existing = vim.lsp.get_clients({ name = "rusant" })[1]
-			if existing and existing.config.root_dir then
-				on_dir(existing.config.root_dir)
-				return
-			end
-		end
-		local root = vim.fs.root(bufnr, "Cargo.lock")
-			or vim.fs.root(bufnr, ".git")
-			or vim.fs.root(bufnr, "Cargo.toml")
-		if root then
-			on_dir(root)
-		end
-	end,
 })
 vim.lsp.enable("rusant")
 ```
-
-Reusing the existing client's `root_dir` for Cargo registry, git checkout, and `rustup` sysroot files keeps navigation working after jumping into external crates or `std`.
 
 ### Helix
 

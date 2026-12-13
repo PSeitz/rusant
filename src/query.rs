@@ -47,6 +47,7 @@ fn load_cursor(
     pos: Pos,
 ) -> Option<(String, FileId, SourceFile, LineIndex, SyntaxToken)> {
     let src = index.file_text(path)?;
+    index.ensure_lazy_mod_for_path(path);
     let file_id = index.file_id(path)?;
     let parsed = index.parse_file_ast(file_id)?;
     let line_index = LineIndex::new(&src);
@@ -1492,21 +1493,16 @@ fn is_valid_rust_ident(s: &str) -> bool {
 }
 
 pub fn workspace_symbols(index: &WorkspaceIndex, query: &str) -> Vec<SymbolHit> {
+    const LIMIT: usize = 200;
     let q = query.to_ascii_lowercase();
-    let mut scored = Vec::new();
-    for file in index.files.iter().filter(|f| !f.is_external) {
-        for def in &file.summary.defs {
-            let score = if q.is_empty() {
-                0
-            } else {
-                let Some(s) = fuzzy_score(&def.name.to_ascii_lowercase(), &q) else {
-                    continue;
-                };
-                s
-            };
-            scored.push((
-                score,
-                SymbolHit {
+    let qb = q.as_bytes();
+    if qb.is_empty() {
+        return index
+            .files
+            .iter()
+            .filter(|f| !f.is_external)
+            .flat_map(|file| {
+                file.summary.defs.iter().map(|def| SymbolHit {
                     name: def.name.clone(),
                     kind: def.kind,
                     container: def.container.clone(),
@@ -1514,32 +1510,71 @@ pub fn workspace_symbols(index: &WorkspaceIndex, query: &str) -> Vec<SymbolHit> 
                         path: file.path.clone(),
                         span: def.name_span,
                     },
-                },
-            ));
+                })
+            })
+            .collect();
+    }
+    let mut scored: Vec<(i32, usize, usize)> = Vec::new();
+    for (fi, file) in index.files.iter().enumerate() {
+        if file.is_external {
+            continue;
+        }
+        for (di, def) in file.summary.defs.iter().enumerate() {
+            let Some(score) = fuzzy_score(def.name.as_bytes(), qb) else {
+                continue;
+            };
+            scored.push((score, fi, di));
         }
     }
-    scored.sort_by(|a, b| {
+    let cmp = |a: &(i32, usize, usize), b: &(i32, usize, usize)| {
+        let an = &index.files[a.1].summary.defs[a.2].name;
+        let bn = &index.files[b.1].summary.defs[b.2].name;
         a.0.cmp(&b.0)
-            .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
-            .then_with(|| a.1.name.cmp(&b.1.name))
-    });
-    scored.truncate(200);
-    scored.into_iter().map(|(_, s)| s).collect()
+            .then_with(|| an.len().cmp(&bn.len()))
+            .then_with(|| an.cmp(bn))
+    };
+    if scored.len() > LIMIT {
+        scored.select_nth_unstable_by(LIMIT, cmp);
+        scored.truncate(LIMIT);
+    }
+    scored.sort_by(cmp);
+    scored
+        .into_iter()
+        .map(|(_, fi, di)| {
+            let file = &index.files[fi];
+            let def = &file.summary.defs[di];
+            SymbolHit {
+                name: def.name.clone(),
+                kind: def.kind,
+                container: def.container.clone(),
+                location: Location {
+                    path: file.path.clone(),
+                    span: def.name_span,
+                },
+            }
+        })
+        .collect()
 }
 
-fn fuzzy_score(name: &str, query: &str) -> Option<i32> {
-    if name == query {
+fn fuzzy_score(name: &[u8], query_lower: &[u8]) -> Option<i32> {
+    if name.len() < query_lower.len() {
+        return None;
+    }
+    if name.len() == query_lower.len() && name.eq_ignore_ascii_case(query_lower) {
         return Some(0);
     }
-    if name.starts_with(query) {
+    if name[..query_lower.len()].eq_ignore_ascii_case(query_lower) {
         return Some(1);
     }
-    if name.contains(query) {
+    if name
+        .windows(query_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(query_lower))
+    {
         return Some(2);
     }
-    let mut it = name.bytes();
-    for qb in query.bytes() {
-        it.find(|&b| b == qb)?;
+    let mut it = name.iter().copied();
+    for &qb in query_lower {
+        it.find(|b| b.to_ascii_lowercase() == qb)?;
     }
     Some(3)
 }

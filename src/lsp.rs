@@ -85,9 +85,7 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     if let Some(opts) = &init_params.initialization_options {
         apply_settings(&mut config, opts);
     }
-    let root = extract_workspace_root(&init_params)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let mut index = WorkspaceIndex::scan(&root);
+    let mut index = extract_workspace_root(&init_params).map(|r| WorkspaceIndex::scan(&r));
 
     for msg in &connection.receiver {
         match msg {
@@ -95,17 +93,73 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                 if connection.handle_shutdown(&req)? {
                     break;
                 }
+                let idx = ensure_index(&mut index, extract_doc_path(&req.params).as_deref());
                 connection
                     .sender
-                    .send(Message::Response(handle_request(&mut index, &config, req)))?;
+                    .send(Message::Response(handle_request(idx, &config, req)))?;
             }
-            Message::Notification(not) => handle_notification(&mut index, &mut config, not),
+            Message::Notification(not) => {
+                if not.method == DidChangeConfiguration::METHOD {
+                    if let Ok(p) = serde_json::from_value::<lsp_types::DidChangeConfigurationParams>(
+                        not.params,
+                    ) {
+                        apply_settings(&mut config, &p.settings);
+                    }
+                    continue;
+                }
+                if let Some(path) = extract_doc_path(&not.params) {
+                    let idx = ensure_index(&mut index, Some(&path));
+                    handle_notification(idx, &mut config, not);
+                } else if let Some(idx) = index.as_mut() {
+                    handle_notification(idx, &mut config, not);
+                }
+            }
             Message::Response(_) => {}
         }
     }
     drop(connection);
     io_threads.join()?;
     Ok(())
+}
+
+fn ensure_index<'a>(
+    index: &'a mut Option<WorkspaceIndex>,
+    doc_path: Option<&Path>,
+) -> &'a mut WorkspaceIndex {
+    index.get_or_insert_with(|| {
+        let cwd = std::env::current_dir().ok();
+        let root = cwd
+            .as_deref()
+            .filter(|d| d.join("Cargo.toml").is_file())
+            .map(Path::to_path_buf)
+            .or_else(|| doc_path.and_then(find_root_from_file))
+            .or(cwd)
+            .unwrap_or_else(|| PathBuf::from("."));
+        WorkspaceIndex::scan(&root)
+    })
+}
+
+fn extract_doc_path(params: &serde_json::Value) -> Option<PathBuf> {
+    let uri_str = params
+        .pointer("/textDocument/uri")
+        .and_then(|v| v.as_str())?;
+    let uri = Uri::from_str(uri_str).ok()?;
+    uri_to_path(&uri)
+}
+
+fn find_root_from_file(path: &Path) -> Option<PathBuf> {
+    let start = if path.is_dir() { path } else { path.parent()? };
+    for dir in start.ancestors() {
+        if dir.join("Cargo.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    for dir in start.ancestors() {
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    Some(start.to_path_buf())
 }
 
 #[allow(deprecated)]

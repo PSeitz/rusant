@@ -98,7 +98,7 @@ pub struct WorkspaceIndex {
 
 impl WorkspaceIndex {
     pub fn scan(root: &Path) -> Self {
-        let root = canonicalize_or_keep(root);
+        let root = resolve_workspace_root(&canonicalize_or_keep(root));
         let (mut rs_paths, mut cargo_tomls, mut cargo_locks) = (Vec::new(), Vec::new(), Vec::new());
 
         let walker = WalkBuilder::new(&root)
@@ -196,6 +196,29 @@ impl WorkspaceIndex {
                 });
                 self.index_file_entries(fid);
             }
+        }
+    }
+
+    pub fn ensure_lazy_mod_for_path(&mut self, path: &Path) {
+        let canon = canonicalize_or_keep(path);
+        while !self.path_to_id.contains_key(&canon) {
+            let next = self.lazy_mods.iter().find_map(|(mid, (mod_file, _))| {
+                if *mod_file == canon {
+                    return Some(mid.clone());
+                }
+                let is_dir_mod = matches!(
+                    mod_file.file_name().and_then(|n| n.to_str()),
+                    Some("mod.rs" | "lib.rs" | "main.rs")
+                );
+                if is_dir_mod && mod_file.parent().is_some_and(|d| canon.starts_with(d)) {
+                    return Some(mid.clone());
+                }
+                None
+            });
+            let Some(mid) = next else {
+                break;
+            };
+            self.ensure_lazy_mod(&mid);
         }
     }
 
@@ -447,6 +470,7 @@ impl WorkspaceIndex {
     }
 
     fn update_file_with_text(&mut self, path: &Path, text: &str) -> FileId {
+        self.ensure_lazy_mod_for_path(path);
         let summary = parse_file(text);
         let file_id = if let Some(&fid) = self.path_to_id.get(path) {
             for scope in self.modules.values_mut() {
@@ -739,6 +763,51 @@ fn release_unused_memory() {
 }
 #[cfg(not(target_os = "macos"))]
 fn release_unused_memory() {}
+
+fn resolve_workspace_root(root: &Path) -> PathBuf {
+    // `core_arch` inside rustup's sysroot is mounted into `core` via `#[path]`; promote it to `core`.
+    let parts: Vec<&str> = root
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if let Some(pos) = parts.windows(2).rposition(|w| w == ["library", "stdarch"]) {
+        let core_dir: PathBuf = root
+            .components()
+            .take(pos + 1)
+            .collect::<PathBuf>()
+            .join("core");
+        if core_dir.join("Cargo.toml").is_file() {
+            return core_dir;
+        }
+    }
+
+    // If spawned in a member subcrate, walk up to the enclosing Cargo `[workspace]`.
+    if !manifest_has_workspace(&root.join("Cargo.toml")) {
+        let mut cur = root.parent();
+        while let Some(dir) = cur {
+            if manifest_has_workspace(&dir.join("Cargo.toml")) {
+                return dir.to_path_buf();
+            }
+            if dir.join(".git").exists() {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+
+    root.to_path_buf()
+}
+
+fn manifest_has_workspace(manifest: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(manifest) else {
+        return false;
+    };
+    #[derive(serde::Deserialize)]
+    struct WsCheck {
+        workspace: Option<serde::de::IgnoredAny>,
+    }
+    toml::from_str::<WsCheck>(&content).is_ok_and(|m| m.workspace.is_some())
+}
 
 pub fn canonicalize_or_keep(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
