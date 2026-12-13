@@ -144,15 +144,7 @@ impl<'a> InferCtx<'a> {
             }
             ast::Expr::TryExpr(te) => {
                 let norm = te.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                match &norm {
-                    Ty::Adt { def, args }
-                        if Some(*def) == lang_item(self.index, "Option")
-                            || Some(*def) == lang_item(self.index, "Result") =>
-                    {
-                        args.first().cloned().unwrap_or(Ty::Unknown)
-                    }
-                    _ => Ty::Unknown,
-                }
+                self.project_lang(norm, "Try", Vec::new(), "Output")
             }
             ast::Expr::AwaitExpr(ae) => {
                 let norm = ae.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));

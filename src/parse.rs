@@ -1,4 +1,6 @@
-use ra_ap_syntax::ast::{self, HasAttrs, HasGenericParams, HasModuleItem, HasName, HasVisibility};
+use ra_ap_syntax::ast::{
+    self, HasAttrs, HasGenericParams, HasModuleItem, HasName, HasTypeBounds, HasVisibility,
+};
 use ra_ap_syntax::{
     AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode, TextRange, WalkEvent,
 };
@@ -197,6 +199,13 @@ pub struct ExternCrateInfo {
     pub alias: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AssocBound {
+    pub owner_trait_idx: usize,
+    pub assoc_name: String,
+    pub bound_trait_short: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct FileSummary {
     pub defs: Vec<Def>,
@@ -204,6 +213,7 @@ pub struct FileSummary {
     pub uses: Vec<UseImport>,
     pub mod_decls: Vec<ModDeclInfo>,
     pub extern_crates: Vec<ExternCrateInfo>,
+    pub assoc_bounds: Vec<AssocBound>,
 }
 
 pub fn parse_file(src: &str) -> FileSummary {
@@ -270,6 +280,23 @@ impl<'a> Collector<'a> {
             n.syntax().text_range(),
         );
         Some((idx, s))
+    }
+
+    fn record_assoc_bounds(
+        &mut self,
+        owner_trait_idx: usize,
+        assoc_name: &str,
+        bounds: Option<ast::TypeBoundList>,
+    ) {
+        for b in bounds.into_iter().flat_map(|l| l.bounds()) {
+            if let Some(short) = b.ty().and_then(|t| ast_type_head(&t, &[]).short_name()) {
+                self.out.assoc_bounds.push(AssocBound {
+                    owner_trait_idx,
+                    assoc_name: assoc_name.to_string(),
+                    bound_trait_short: short,
+                });
+            }
+        }
     }
 
     fn push_record_fields(
@@ -384,7 +411,26 @@ impl<'a> Collector<'a> {
                     .into_iter()
                     .flat_map(|al| al.assoc_items())
                 {
+                    if let ast::AssocItem::TypeAlias(ta) = &a
+                        && let Some(aname) = ta.name()
+                    {
+                        self.record_assoc_bounds(
+                            tidx,
+                            &clean_ident(&aname.text()),
+                            ta.type_bound_list(),
+                        );
+                    }
                     self.collect_assoc(&a, &name, Some(&name), Some(tidx), None);
+                }
+                for pred in t.where_clause().into_iter().flat_map(|w| w.predicates()) {
+                    if let Some(ast::Type::PathType(pt)) = pred.ty()
+                        && let Some(p) = pt.path()
+                    {
+                        let segs = path_segments(&p);
+                        if segs.len() == 2 && segs[0] == "Self" {
+                            self.record_assoc_bounds(tidx, &segs[1], pred.type_bound_list());
+                        }
+                    }
                 }
             }
             ast::Item::Impl(imp) => {
@@ -637,7 +683,7 @@ fn ast_type_head(ty: &ast::Type, tps: &[String]) -> TypeHead {
     }
 }
 
-pub fn extract_derives(attrs: ast::AstChildren<ast::Attr>) -> Vec<String> {
+pub fn extract_derive_paths(attrs: ast::AstChildren<ast::Attr>) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for attr in attrs {
         let Some(ast::Meta::TokenTreeMeta(meta)) = attr.meta() else {
@@ -649,23 +695,23 @@ pub fn extract_derives(attrs: ast::AstChildren<ast::Attr>) -> Vec<String> {
         let Some(tt) = meta.token_tree() else {
             continue;
         };
-        let mut cur: Option<String> = None;
+        let mut cur: Vec<String> = Vec::new();
         for event in tt.syntax().preorder_with_tokens() {
             let WalkEvent::Enter(NodeOrToken::Token(tok)) = event else {
                 continue;
             };
             match tok.kind() {
-                SyntaxKind::IDENT => cur = Some(clean_ident(tok.text())),
+                SyntaxKind::IDENT => cur.push(clean_ident(tok.text())),
                 SyntaxKind::COMMA | SyntaxKind::R_PAREN => {
-                    if let Some(n) = cur.take() {
-                        out.push(n);
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
                     }
                 }
                 _ => {}
             }
         }
-        if let Some(n) = cur {
-            out.push(n);
+        if !cur.is_empty() {
+            out.push(cur);
         }
     }
     out

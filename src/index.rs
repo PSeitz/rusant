@@ -86,6 +86,7 @@ pub struct WorkspaceIndex {
     path_attr_links: FxHashMap<PathBuf, Vec<(ModId, String)>>,
     pub impls_by_head: FxHashMap<TypeHead, Vec<ImplRef>>,
     pub impls_by_trait: FxHashMap<String, Vec<ImplRef>>,
+    pub assoc_bounds_by_trait: FxHashMap<String, Vec<(DefRef, String)>>,
     pub open_buffers: FxHashMap<PathBuf, String>,
     pub external_catalog: ExternalCrateCatalog,
     attempted_external: FxHashSet<String>,
@@ -409,6 +410,9 @@ impl WorkspaceIndex {
             for vec in self.impls_by_trait.values_mut() {
                 vec.retain(|r| r.file_id != fid);
             }
+            for vec in self.assoc_bounds_by_trait.values_mut() {
+                vec.retain(|(r, _)| r.file_id != fid);
+            }
             self.files[fid.0 as usize].summary = summary;
             self.index_file_entries(fid);
             fid
@@ -577,6 +581,17 @@ impl WorkspaceIndex {
             if let Some(tn) = trait_short {
                 self.impls_by_trait.entry(tn).or_default().push(iref);
             }
+        }
+
+        for ab in self.files[file_id.0 as usize].summary.assoc_bounds.clone() {
+            let owner = DefRef {
+                file_id,
+                def_idx: ab.owner_trait_idx,
+            };
+            self.assoc_bounds_by_trait
+                .entry(ab.bound_trait_short)
+                .or_default()
+                .push((owner, ab.assoc_name));
         }
     }
 

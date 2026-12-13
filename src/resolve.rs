@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 
-use ra_ap_syntax::ast;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::index::{DefRef, ModId, WorkspaceIndex};
-use crate::parse::{DefKind, Pos, PrimTy, Span, TypeHead, path_segments};
+use crate::parse::{DefKind, Pos, PrimTy, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Namespace {
@@ -166,11 +165,14 @@ impl<'a> Resolver<'a> {
                         next.extend(self.in_module(&mid, seg, seg_ns, pub_only, depth));
                     }
                     ResolvedItem::Def(dref) => {
-                        next.extend(self.member_of_def(dref, seg, seg_ns, depth + 1))
+                        for c in self.index.children_of(dref) {
+                            let cd = self.index.get_def(c);
+                            if cd.name == *seg && matches_namespace(cd.kind, seg_ns) {
+                                next.push(ResolvedItem::Def(c));
+                            }
+                        }
                     }
-                    ResolvedItem::Primitive(prim) => {
-                        next.extend(self.member_of_primitive(prim, seg))
-                    }
+                    ResolvedItem::Primitive(_) => {}
                 }
             }
             dedup_resolved(&mut next);
@@ -362,136 +364,6 @@ impl<'a> Resolver<'a> {
         }
         Vec::new()
     }
-
-    fn member_of_def(
-        &mut self,
-        dref: DefRef,
-        seg: &str,
-        ns: Namespace,
-        depth: u8,
-    ) -> Vec<ResolvedItem> {
-        if depth > 16 {
-            return Vec::new();
-        }
-        let kind = self.index.get_def(dref).kind;
-        if kind == DefKind::TypeAlias
-            && let Some(segs) = self
-                .index
-                .def_node::<ast::TypeAlias>(dref)
-                .and_then(|ta| ta.ty())
-                .and_then(|t| ast_ty_path_segs(&t))
-        {
-            let alias_mod = self.index.def_mod_id(dref);
-            let mut out = Vec::new();
-            for t in self.path(&alias_mod, &segs, Namespace::Type, true, depth + 1) {
-                match t {
-                    ResolvedItem::Def(td) if td != dref => {
-                        out.extend(self.member_of_def(td, seg, ns, depth + 1))
-                    }
-                    ResolvedItem::Primitive(p) => out.extend(self.member_of_primitive(p, seg)),
-                    _ => {}
-                }
-            }
-            if !out.is_empty() {
-                return out;
-            }
-        }
-
-        let mut out: Vec<ResolvedItem> = self
-            .index
-            .children_of(dref)
-            .into_iter()
-            .filter(|&c| {
-                let cd = self.index.get_def(c);
-                cd.name == seg && matches_namespace(cd.kind, ns)
-            })
-            .map(ResolvedItem::Def)
-            .collect();
-        if !out.is_empty() || !matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
-            return out;
-        }
-
-        let head = TypeHead::Named(self.index.get_def(dref).name.clone());
-        let impl_refs = self
-            .index
-            .impls_by_head
-            .get(&head)
-            .cloned()
-            .unwrap_or_default();
-        for want_inherent in [true, false] {
-            for &iref in &impl_refs {
-                let imp = self.index.get_impl(iref);
-                if imp.trait_short.is_none() != want_inherent
-                    || !imp.items.iter().any(|&idx| {
-                        self.index
-                            .get_def(DefRef {
-                                file_id: iref.file_id,
-                                def_idx: idx,
-                            })
-                            .name
-                            == seg
-                    })
-                {
-                    continue;
-                }
-                let imp_mod = self.index.impl_mod_id(iref);
-                let self_segs = self
-                    .index
-                    .impl_node(iref)
-                    .and_then(|n| n.self_ty())
-                    .and_then(|t| ast_ty_path_segs(&t));
-                if self_segs.is_some_and(|segs| {
-                    self.path(&imp_mod, &segs, Namespace::Type, true, depth + 1)
-                        .contains(&ResolvedItem::Def(dref))
-                }) {
-                    for idx in self.index.get_impl(iref).items.clone() {
-                        let r = DefRef {
-                            file_id: iref.file_id,
-                            def_idx: idx,
-                        };
-                        let id = self.index.get_def(r);
-                        if id.name == seg && matches_namespace(id.kind, ns) {
-                            out.push(ResolvedItem::Def(r));
-                        }
-                    }
-                }
-            }
-            if !out.is_empty() {
-                return out;
-            }
-        }
-        out
-    }
-
-    fn member_of_primitive(&mut self, prim: PrimTy, seg: &str) -> Vec<ResolvedItem> {
-        self.index.ensure_external_crate("core");
-        if prim == PrimTy::STR {
-            self.index.ensure_external_crate("alloc");
-        }
-        let mut out = Vec::new();
-        for &iref in self
-            .index
-            .impls_by_head
-            .get(&TypeHead::Primitive(prim))
-            .into_iter()
-            .flatten()
-        {
-            let imp = self.index.get_impl(iref);
-            if imp.trait_short.is_some() {
-                continue;
-            }
-            for &idx in &imp.items {
-                let r = DefRef {
-                    file_id: iref.file_id,
-                    def_idx: idx,
-                };
-                if self.index.get_def(r).name == seg {
-                    out.push(ResolvedItem::Def(r));
-                }
-            }
-        }
-        out
-    }
 }
 
 fn parent_mod(index: &WorkspaceIndex, mod_id: &ModId) -> ModId {
@@ -531,15 +403,6 @@ fn module_uses(
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn ast_ty_path_segs(ty: &ast::Type) -> Option<Vec<String>> {
-    match ty {
-        ast::Type::PathType(pt) => pt.path().map(|p| path_segments(&p)),
-        ast::Type::RefType(rt) => rt.ty().and_then(|t| ast_ty_path_segs(&t)),
-        ast::Type::ParenType(pt) => pt.ty().and_then(|t| ast_ty_path_segs(&t)),
-        _ => None,
-    }
 }
 
 pub fn in_scope_traits(index: &mut WorkspaceIndex, cur_mod: &ModId) -> Vec<DefRef> {
@@ -610,23 +473,12 @@ fn collect_module_traits(
 const LANG_PATHS: &[(&str, &[&str])] = &[
     ("Deref", &["ops", "Deref"]),
     ("IntoIterator", &["iter", "IntoIterator"]),
-    ("Iterator", &["iter", "Iterator"]),
     ("Future", &["future", "Future"]),
     ("Index", &["ops", "Index"]),
+    ("Try", &["ops", "Try"]),
     ("FnOnce", &["ops", "FnOnce"]),
     ("FnMut", &["ops", "FnMut"]),
     ("Fn", &["ops", "Fn"]),
-    ("Option", &["option", "Option"]),
-    ("Result", &["result", "Result"]),
-    ("Clone", &["clone", "Clone"]),
-    ("Copy", &["marker", "Copy"]),
-    ("Default", &["default", "Default"]),
-    ("Debug", &["fmt", "Debug"]),
-    ("PartialEq", &["cmp", "PartialEq"]),
-    ("Eq", &["cmp", "Eq"]),
-    ("PartialOrd", &["cmp", "PartialOrd"]),
-    ("Ord", &["cmp", "Ord"]),
-    ("Hash", &["hash", "Hash"]),
 ];
 
 pub fn lang_item(index: &mut WorkspaceIndex, name: &str) -> Option<DefRef> {

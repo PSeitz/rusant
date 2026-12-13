@@ -729,3 +729,62 @@ pub fn check(tag: u8, o: Other) {
         h_self.markdown
     );
 }
+
+#[test]
+fn generic_assoc_type_bounds_and_custom_derive() {
+    let path = PathBuf::from("/ws/src/lib.rs");
+    let src = r#"
+pub trait Producer {
+    type Output;
+    fn next_val(&self) -> Self::Output;
+}
+
+pub trait Source {
+    type Elem;
+    type Cursor: Producer<Output = Self::Elem>;
+}
+
+pub struct Payload;
+impl Payload {
+    pub fn inspect(&self) {}
+}
+
+pub struct MacroCursor<T>(T);
+pub struct Bucket<T>(T);
+
+impl<T> Source for Bucket<T> {
+    type Elem = T;
+    type Cursor = MacroCursor<T>;
+}
+
+pub trait CustomSerialize {
+    fn to_bytes(&self) -> Payload;
+}
+
+#[derive(CustomSerialize)]
+pub struct Record;
+
+pub fn demo(c: MacroCursor<Payload>, r: Record) {
+    let p = c.next_val();
+    p.inspect();
+    let b = r.to_bytes();
+    b.inspect();
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(path.clone(), src.to_string())],
+    );
+
+    let inspect_def = find_pos(src, "inspect(&self)");
+
+    // 1. `MacroCursor<Payload>` has no explicit `impl Producer`, only `Source::Cursor: Producer<Output = Self::Elem>`.
+    let gd_p = definition(&mut idx, &path, find_pos_in(src, "p.inspect()", "inspect"));
+    assert_eq!(gd_p.len(), 1);
+    assert_eq!(gd_p[0].span.start, inspect_def);
+
+    // 2. Custom `#[derive(CustomSerialize)]` resolves `r.to_bytes()` -> `Payload` -> `b.inspect()`.
+    let gd_b = definition(&mut idx, &path, find_pos_in(src, "b.inspect()", "inspect"));
+    assert_eq!(gd_b.len(), 1);
+    assert_eq!(gd_b[0].span.start, inspect_def);
+}

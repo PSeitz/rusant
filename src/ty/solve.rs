@@ -1,10 +1,10 @@
 use ra_ap_syntax::AstNode;
-use ra_ap_syntax::ast::{self, HasAttrs, HasGenericParams, HasTypeBounds};
+use ra_ap_syntax::ast::{self, HasAttrs, HasGenericParams, HasName, HasTypeBounds};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::index::{DefRef, ImplRef, ModId, WorkspaceIndex};
-use crate::parse::{DefKind, PrimTy, TypeHead, extract_derives};
-use crate::resolve::{in_scope_traits, lang_item};
+use crate::parse::{DefKind, PrimTy, TypeHead, clean_ident, extract_derive_paths, path_segments};
+use crate::resolve::{Namespace, ResolvedItem, in_scope_traits, lang_item, resolve_path};
 use crate::ty::lower::{
     BoundSubject, FnSig, LoweringCtx, bound_types, def_generics, generic_bounds,
 };
@@ -86,7 +86,7 @@ impl<'a> Solver<'a> {
         trait_args: &[Ty],
         depth: u8,
     ) -> Option<MatchedImpl> {
-        if depth > 6 {
+        if depth > 8 {
             return None;
         }
         let self_ty = self.table.resolve_shallow(self_ty);
@@ -134,16 +134,7 @@ impl<'a> Solver<'a> {
         }
 
         if let Ty::Adt { def, .. } = &self_ty
-            && let Some(attrs) = self.index.def_node::<ast::AnyHasAttrs>(*def)
-            && extract_derives(attrs.attrs())
-                .iter()
-                .any(|d| lang_item(self.index, d) == Some(trait_def))
-        {
-            return Some(synthetic_match(trait_args.to_vec(), Vec::new()));
-        }
-
-        if let Ty::Primitive(p) = &self_ty
-            && primitive_implements_lang_trait(self.index, *p, trait_def)
+            && self.matches_derive(*def, trait_def)
         {
             return Some(synthetic_match(trait_args.to_vec(), Vec::new()));
         }
@@ -181,13 +172,41 @@ impl<'a> Solver<'a> {
             }
         }
 
-        if lang_item(self.index, "Iterator") == Some(trait_def)
-            && let Some(into_iter) = lang_item(self.index, "IntoIterator")
-            && let Some(item_ty) = self.infer_iterator_item(&self_ty, into_iter)
-        {
-            return Some(synthetic_match(Vec::new(), vec![("Item".into(), item_ty)]));
+        if self.active_assoc_traits.insert(trait_def) {
+            let res = self.find_via_assoc_type_bounds(&self_ty, trait_def, trait_args, depth + 1);
+            self.active_assoc_traits.remove(&trait_def);
+            return res;
         }
         None
+    }
+
+    fn matches_derive(&mut self, adt_def: DefRef, trait_def: DefRef) -> bool {
+        let Some(attrs) = self.index.def_node::<ast::AnyHasAttrs>(adt_def) else {
+            return false;
+        };
+        let trait_name = self.index.get_def(trait_def).name.clone();
+        let trait_crate = self.index.get_file(trait_def.file_id).crate_id;
+        let adt_mod = self.index.def_mod_id(adt_def);
+        for path in extract_derive_paths(attrs.attrs()) {
+            if path.last() != Some(&trait_name) {
+                continue;
+            }
+            if resolve_path(self.index, &adt_mod, &path, Namespace::Type)
+                .contains(&ResolvedItem::Def(trait_def))
+            {
+                return true;
+            }
+            if resolve_path(self.index, &adt_mod, &path, Namespace::Macro)
+                .into_iter()
+                .any(|r| {
+                    matches!(r, ResolvedItem::Def(d)
+                        if self.index.get_file(d.file_id).crate_id == trait_crate)
+                })
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn try_match_trait_impl(
@@ -241,7 +260,7 @@ impl<'a> Solver<'a> {
         wc: Option<&ast::WhereClause>,
         depth: u8,
     ) -> bool {
-        if depth > 6 {
+        if depth > 8 {
             return true;
         }
         for (subj, bs) in generic_bounds(gpl, wc) {
@@ -260,20 +279,14 @@ impl<'a> Solver<'a> {
                 let Some(tb) = self.lower_trait_bound(ctx, &b, 0) else {
                     continue;
                 };
-                if matches!(
-                    self.index.get_def(tb.trait_def).name.as_str(),
-                    "Sized"
-                        | "Send"
-                        | "Sync"
-                        | "Unpin"
-                        | "Copy"
-                        | "MetaSized"
-                        | "PointeeSized"
-                        | "Allocator"
-                ) {
+                if is_builtin_marker_trait(self.index, tb.trait_def) {
                     continue;
                 }
-                let norm_args: Vec<Ty> = tb.args.iter().map(|a| self.normalize(a, 0)).collect();
+                let norm_args: Vec<Ty> = tb
+                    .args
+                    .iter()
+                    .map(|a| self.normalize(a, depth + 1))
+                    .collect();
                 let Some(matched) =
                     self.find_trait_impl(&resolved, tb.trait_def, &norm_args, depth)
                 else {
@@ -289,57 +302,157 @@ impl<'a> Solver<'a> {
         true
     }
 
-    fn infer_iterator_item(&mut self, iter_ty: &Ty, into_iter_trait: DefRef) -> Option<Ty> {
-        let impls = self.index.impls_by_trait.get("IntoIterator")?.clone();
-        let want_name = match iter_ty.head(self.index) {
-            Some(TypeHead::Named(n)) => Some(n),
+    fn find_via_assoc_type_bounds(
+        &mut self,
+        self_ty: &Ty,
+        trait_def: DefRef,
+        trait_args: &[Ty],
+        depth: u8,
+    ) -> Option<MatchedImpl> {
+        let trait_name = self.index.get_def(trait_def).name.clone();
+        let entries = self.index.assoc_bounds_by_trait.get(&trait_name)?.clone();
+        let want_name = self_ty.head(self.index).and_then(|h| match h {
+            TypeHead::Named(n) => Some(n),
+            TypeHead::Primitive(p) => Some(p.as_str().to_string()),
             _ => None,
-        };
-        for iref in impls {
-            let assoc_ty = |index: &mut WorkspaceIndex, name: &str| {
-                let r = index.get_impl(iref).items.iter().copied().find_map(|idx| {
-                    let r = DefRef {
-                        file_id: iref.file_id,
-                        def_idx: idx,
-                    };
-                    let d = index.get_def(r);
-                    (d.kind == DefKind::TypeAlias && d.name == name).then_some(r)
-                })?;
-                index.def_node::<ast::TypeAlias>(r)?.ty()
-            };
-            let Some(into_ast) = assoc_ty(self.index, "IntoIter") else {
-                continue;
-            };
-            if let Some(ref wn) = want_name
-                && !into_ast.syntax().text().to_string().contains(wn.as_str())
-            {
-                continue;
-            }
-            let (Some(item_ast), Some(imp_node)) =
-                (assoc_ty(self.index, "Item"), self.index.impl_node(iref))
-            else {
-                continue;
-            };
-            let Some(imp_trait) = imp_node.trait_() else {
-                continue;
-            };
+        });
 
-            let snap = self.table.snapshot();
-            let mut ctx = LoweringCtx::new(self.index.impl_mod_id(iref));
-            ctx.bind_generics(self.table, imp_node.generic_param_list().as_ref(), &[]);
-            if self
-                .lower_trait_bound(&ctx, &imp_trait, 0)
-                .is_some_and(|b| b.trait_def == into_iter_trait)
-            {
-                let lowered_into = self.lower_ty(&ctx, &into_ast);
-                if self.table.unify_strict(&lowered_into, iter_ty) {
-                    let item = self.lower_ty(&ctx, &item_ast);
-                    return Some(self.table.resolve_deep(&item));
+        for (owner_trait, assoc_name) in entries {
+            let owner_name = self.index.get_def(owner_trait).name.clone();
+            let Some(impls) = self.index.impls_by_trait.get(&owner_name).cloned() else {
+                continue;
+            };
+            let mut bound_ty_ast: Option<Option<ast::Type>> = None;
+            let mut tr_gpl = None;
+            let owner_mod = self.index.def_mod_id(owner_trait);
+
+            for iref in impls {
+                let Some(assoc_ast) = impl_assoc_ty_ast(self.index, iref, &assoc_name) else {
+                    continue;
+                };
+                if let Some(ref wn) = want_name
+                    && !assoc_ast.syntax().text().to_string().contains(wn.as_str())
+                {
+                    continue;
                 }
+                let bound_ast = bound_ty_ast.get_or_insert_with(|| {
+                    let tr_node = self.index.def_node::<ast::Trait>(owner_trait)?;
+                    tr_gpl = tr_node.generic_param_list();
+                    let bound_asts = trait_assoc_bound_asts(&tr_node, &assoc_name);
+                    let snap = self.table.snapshot();
+                    let mut probe = LoweringCtx::new(owner_mod.clone());
+                    probe.bind_generics(self.table, tr_gpl.as_ref(), &[]);
+                    let found = bound_asts.into_iter().find(|t| {
+                        self.lower_trait_bound(&probe, t, 0)
+                            .is_some_and(|b| b.trait_def == trait_def)
+                    });
+                    self.table.rollback(snap);
+                    found
+                });
+                let Some(bound_ty_ast) = bound_ast.clone() else {
+                    break;
+                };
+                let Some(imp_node) = self.index.impl_node(iref) else {
+                    continue;
+                };
+                let (Some(imp_trait), Some(imp_self)) = (imp_node.trait_(), imp_node.self_ty())
+                else {
+                    continue;
+                };
+
+                let snap = self.table.snapshot();
+                let mut imp_ctx = LoweringCtx::new(self.index.impl_mod_id(iref));
+                imp_ctx.bind_generics(self.table, imp_node.generic_param_list().as_ref(), &[]);
+                let Some(imp_tb) = self.lower_trait_bound(&imp_ctx, &imp_trait, 0) else {
+                    self.table.rollback(snap);
+                    continue;
+                };
+                if imp_tb.trait_def != owner_trait {
+                    self.table.rollback(snap);
+                    continue;
+                }
+                let lowered_assoc = self.lower_ty(&imp_ctx, &assoc_ast);
+                if !self.table.unify_strict(&lowered_assoc, self_ty) {
+                    self.table.rollback(snap);
+                    continue;
+                }
+                let lowered_self = self.lower_ty(&imp_ctx, &imp_self);
+                let mut tr_ctx = LoweringCtx::new(owner_mod.clone());
+                tr_ctx.self_ty = Some(lowered_self.clone());
+                tr_ctx.trait_context = Some((owner_trait, imp_tb.args.clone()));
+                tr_ctx.bind_generics(self.table, tr_gpl.as_ref(), &imp_tb.args);
+                let Some(resolved) = self.lower_trait_bound(&tr_ctx, &bound_ty_ast, 0) else {
+                    self.table.rollback(snap);
+                    continue;
+                };
+                let resolved_args: Vec<Ty> = resolved
+                    .args
+                    .iter()
+                    .map(|a| {
+                        self.subst_impl_projs(
+                            a,
+                            owner_trait,
+                            iref,
+                            &lowered_self,
+                            &imp_ctx.params,
+                            depth,
+                        )
+                    })
+                    .collect();
+                if !trait_args
+                    .iter()
+                    .zip(&resolved_args)
+                    .all(|(w, g)| self.table.unify_strict(w, g))
+                {
+                    self.table.rollback(snap);
+                    continue;
+                }
+                let resolved_assocs = resolved
+                    .assoc_bindings
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            self.subst_impl_projs(
+                                v,
+                                owner_trait,
+                                iref,
+                                &lowered_self,
+                                &imp_ctx.params,
+                                depth,
+                            ),
+                        )
+                    })
+                    .collect();
+                return Some(synthetic_match(resolved_args, resolved_assocs));
             }
-            self.table.rollback(snap);
         }
         None
+    }
+
+    fn subst_impl_projs(
+        &mut self,
+        ty: &Ty,
+        owner_trait: DefRef,
+        iref: ImplRef,
+        imp_self: &Ty,
+        imp_bindings: &FxHashMap<String, Ty>,
+        depth: u8,
+    ) -> Ty {
+        let replaced = if let Ty::Projection {
+            trait_def, assoc, ..
+        } = ty
+            && *trait_def == owner_trait
+            && let Some(val) = self.lower_impl_assoc(iref, imp_self, imp_bindings, assoc)
+        {
+            val
+        } else {
+            ty.fold(&mut |child| {
+                self.subst_impl_projs(child, owner_trait, iref, imp_self, imp_bindings, depth)
+            })
+        };
+        let norm = self.normalize(&replaced, depth + 1);
+        self.table.resolve_deep(&norm)
     }
 
     pub fn normalize(&mut self, ty: &Ty, depth: u8) -> Ty {
@@ -359,7 +472,9 @@ impl<'a> Solver<'a> {
                 .iter()
                 .map(|a| self.normalize(a, depth + 1))
                 .collect();
-            if let Some(matched) = self.find_trait_impl(&norm_self, trait_def, &norm_args, 0) {
+            if let Some(matched) =
+                self.find_trait_impl(&norm_self, trait_def, &norm_args, depth + 1)
+            {
                 if let Some((_, v)) = matched.assoc_overrides.iter().find(|(k, _)| k == &assoc) {
                     return self.normalize(v, depth + 1);
                 }
@@ -377,7 +492,7 @@ impl<'a> Solver<'a> {
                 assoc,
             };
         }
-        resolved.fold(&mut |child| self.normalize(child, depth + 1))
+        resolved.fold(&mut |child| self.normalize(child, depth))
     }
 
     fn lower_impl_assoc(
@@ -403,8 +518,8 @@ impl<'a> Solver<'a> {
             })?;
         let rhs_ast = self.index.def_node::<ast::TypeAlias>(assoc_def)?.ty()?;
         let imp_node = self.index.impl_node(iref)?;
-        let mut ctx =
-            LoweringCtx::new(self.index.impl_mod_id(iref)).with_self_ty(Some(self_ty.clone()));
+        let mut ctx = LoweringCtx::new(self.index.impl_mod_id(iref));
+        ctx.self_ty = Some(self_ty.clone());
         ctx.params
             .extend(bindings.iter().map(|(k, v)| (k.clone(), v.clone())));
         ctx.record_ast_bounds(
@@ -534,9 +649,15 @@ impl<'a> Solver<'a> {
                     };
                     let resolved_def = matched
                         .impl_ref
-                        .and_then(|iref| impl_method_def(self.index, iref, name))
+                        .and_then(|iref| {
+                            impl_item_def(self.index, iref, DefKind::Method, name).or_else(|| {
+                                (!require_self)
+                                    .then(|| impl_item_def(self.index, iref, DefKind::Const, name))
+                                    .flatten()
+                            })
+                        })
                         .unwrap_or(trait_method);
-                    let mut sig = if resolved_def == trait_method {
+                    let sig = if resolved_def == trait_method {
                         self.lower_trait_method_sig(
                             trait_def,
                             trait_method,
@@ -553,13 +674,7 @@ impl<'a> Solver<'a> {
                             turbofish,
                         )
                     };
-                    if !require_self && self.index.get_def(resolved_def).has_self {
-                        sig.params.insert(0, recv.clone());
-                    }
-                    return Some(MethodResolution {
-                        def: resolved_def,
-                        sig: self.normalize_sig(sig),
-                    });
+                    return Some(self.finish_method_res(resolved_def, sig, recv, require_self));
                 }
             }
         }
@@ -582,7 +697,11 @@ impl<'a> Solver<'a> {
             if self.index.get_impl(iref).trait_short.is_some() {
                 continue;
             }
-            let Some(mdef) = impl_method_def(self.index, iref, name) else {
+            let Some(mdef) = impl_item_def(self.index, iref, DefKind::Method, name).or_else(|| {
+                (!require_self)
+                    .then(|| impl_item_def(self.index, iref, DefKind::Const, name))
+                    .flatten()
+            }) else {
                 continue;
             };
             if require_self && !self.index.get_def(mdef).has_self {
@@ -602,15 +721,9 @@ impl<'a> Solver<'a> {
                 self.table.rollback(snap);
                 continue;
             }
-            let mut sig =
+            let sig =
                 self.fn_signature(mdef, Some(step.clone()), Some(&ctx.params), None, turbofish);
-            if !require_self && self.index.get_def(mdef).has_self {
-                sig.params.insert(0, step.clone());
-            }
-            return Some(MethodResolution {
-                def: mdef,
-                sig: self.normalize_sig(sig),
-            });
+            return Some(self.finish_method_res(mdef, sig, step, require_self));
         }
         None
     }
@@ -631,29 +744,35 @@ impl<'a> Solver<'a> {
                 else {
                     continue;
                 };
-                let mut sig =
+                let sig =
                     self.lower_trait_method_sig(tb.trait_def, mdef, step, &tb.args, turbofish);
-                if !require_self && self.index.get_def(mdef).has_self {
-                    sig.params.insert(0, step.clone());
-                }
-                return Some(MethodResolution {
-                    def: mdef,
-                    sig: self.normalize_sig(sig),
-                });
+                return Some(self.finish_method_res(mdef, sig, step, require_self));
             }
         }
         None
     }
 
-    fn normalize_sig(&mut self, sig: FnSig) -> FnSig {
-        FnSig {
-            params: sig.params.iter().map(|p| self.normalize(p, 0)).collect(),
-            ret: self.normalize(&sig.ret, 0),
-            param_bounds: sig
-                .param_bounds
-                .into_iter()
-                .map(|(s, b)| (self.normalize(&s, 0), b.fold(&mut |t| self.normalize(t, 0))))
-                .collect(),
+    fn finish_method_res(
+        &mut self,
+        def: DefRef,
+        mut sig: FnSig,
+        recv: &Ty,
+        require_self: bool,
+    ) -> MethodResolution {
+        if !require_self && self.index.get_def(def).has_self {
+            sig.params.insert(0, recv.clone());
+        }
+        MethodResolution {
+            def,
+            sig: FnSig {
+                params: sig.params.iter().map(|p| self.normalize(p, 0)).collect(),
+                ret: self.normalize(&sig.ret, 0),
+                param_bounds: sig
+                    .param_bounds
+                    .into_iter()
+                    .map(|(s, b)| (self.normalize(&s, 0), b.fold(&mut |t| self.normalize(t, 0))))
+                    .collect(),
+            },
         }
     }
 
@@ -713,27 +832,69 @@ impl<'a> Solver<'a> {
     }
 }
 
-fn primitive_implements_lang_trait(
-    index: &mut WorkspaceIndex,
-    p: PrimTy,
-    trait_def: DefRef,
-) -> bool {
-    let any = |index: &mut WorkspaceIndex, names: &[&str]| {
-        names.iter().any(|n| lang_item(index, n) == Some(trait_def))
+fn is_builtin_marker_trait(index: &mut WorkspaceIndex, trait_def: DefRef) -> bool {
+    let Some(tr) = index.def_node::<ast::Trait>(trait_def) else {
+        return false;
     };
-    any(index, &["Debug", "PartialEq", "PartialOrd"])
-        || (p != PrimTy::STR && any(index, &["Clone", "Copy", "Default"]))
-        || (!p.is_float() && any(index, &["Eq", "Ord", "Hash"]))
+    if tr.auto_token().is_some() {
+        return true;
+    }
+    let empty = tr
+        .assoc_item_list()
+        .is_none_or(|l| l.assoc_items().next().is_none());
+    empty
+        && tr.attrs().any(|a| {
+            let t = a.syntax().text().to_string();
+            t.contains("lang =") || t.contains("rustc_deny_explicit_impl")
+        })
 }
 
-fn impl_method_def(index: &WorkspaceIndex, iref: ImplRef, name: &str) -> Option<DefRef> {
+fn trait_assoc_bound_asts(tr: &ast::Trait, assoc_name: &str) -> Vec<ast::Type> {
+    let mut out = Vec::new();
+    for item in tr
+        .assoc_item_list()
+        .into_iter()
+        .flat_map(|l| l.assoc_items())
+    {
+        if let ast::AssocItem::TypeAlias(ta) = item
+            && ta
+                .name()
+                .is_some_and(|n| clean_ident(&n.text()) == assoc_name)
+        {
+            out.extend(bound_types(ta.type_bound_list()));
+        }
+    }
+    for pred in tr.where_clause().into_iter().flat_map(|w| w.predicates()) {
+        if let Some(ast::Type::PathType(pt)) = pred.ty()
+            && let Some(p) = pt.path()
+        {
+            let segs = path_segments(&p);
+            if segs.len() == 2 && segs[0] == "Self" && segs[1] == assoc_name {
+                out.extend(bound_types(pred.type_bound_list()));
+            }
+        }
+    }
+    out
+}
+
+fn impl_assoc_ty_ast(index: &mut WorkspaceIndex, iref: ImplRef, name: &str) -> Option<ast::Type> {
+    let r = impl_item_def(index, iref, DefKind::TypeAlias, name)?;
+    index.def_node::<ast::TypeAlias>(r)?.ty()
+}
+
+fn impl_item_def(
+    index: &WorkspaceIndex,
+    iref: ImplRef,
+    kind: DefKind,
+    name: &str,
+) -> Option<DefRef> {
     index.get_impl(iref).items.iter().copied().find_map(|idx| {
         let r = DefRef {
             file_id: iref.file_id,
             def_idx: idx,
         };
         let d = index.get_def(r);
-        (d.kind == DefKind::Method && d.name == name).then_some(r)
+        (d.kind == kind && d.name == name).then_some(r)
     })
 }
 
@@ -745,6 +906,8 @@ fn trait_method_def(
 ) -> Option<DefRef> {
     index.children_of(trait_def).into_iter().find(|&c| {
         let d = index.get_def(c);
-        d.kind == DefKind::Method && d.name == name && (!require_self || d.has_self)
+        d.name == name
+            && (d.kind == DefKind::Method && (!require_self || d.has_self)
+                || (!require_self && d.kind == DefKind::Const))
     })
 }

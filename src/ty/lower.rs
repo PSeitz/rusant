@@ -100,16 +100,6 @@ impl LoweringCtx {
         }
     }
 
-    pub fn with_self_ty(mut self, self_ty: Option<Ty>) -> Self {
-        self.self_ty = self_ty;
-        self
-    }
-
-    pub fn with_trait_context(mut self, trait_ctx: Option<(DefRef, Vec<Ty>)>) -> Self {
-        self.trait_context = trait_ctx;
-        self
-    }
-
     pub fn bind_generics(
         &mut self,
         table: &mut UnifyTable,
@@ -322,10 +312,35 @@ impl<'a> Solver<'a> {
                 ResolvedItem::Primitive(p) => return Ty::Primitive(p),
                 ResolvedItem::Def(def_ref) => match self.index.get_def(def_ref).kind {
                     DefKind::Struct | DefKind::Enum | DefKind::Union => {
-                        let args = self.fill_default_args(def_ref, args, depth + 1);
+                        let (gpl, _) = def_generics(self.index, def_ref);
+                        let mut def_ctx = LoweringCtx::new(self.index.def_mod_id(def_ref));
+                        let args = self.bind_generics_with_defaults(
+                            &mut def_ctx,
+                            gpl.as_ref(),
+                            &args,
+                            depth + 1,
+                        );
                         return Ty::Adt { def: def_ref, args };
                     }
-                    DefKind::TypeAlias => return self.expand_type_alias(def_ref, &args, depth + 1),
+                    DefKind::TypeAlias => {
+                        if depth > 14 {
+                            return Ty::Unknown;
+                        }
+                        let Some(ta) = self.index.def_node::<ast::TypeAlias>(def_ref) else {
+                            return Ty::Unknown;
+                        };
+                        let Some(rhs) = ta.ty() else {
+                            return Ty::Unknown;
+                        };
+                        let mut alias_ctx = LoweringCtx::new(self.index.def_mod_id(def_ref));
+                        self.bind_generics_with_defaults(
+                            &mut alias_ctx,
+                            ta.generic_param_list().as_ref(),
+                            &args,
+                            depth + 1,
+                        );
+                        return self.lower_ty_inner(&alias_ctx, &rhs, depth + 1);
+                    }
                     DefKind::Trait => {
                         return Ty::Opaque {
                             is_dyn: true,
@@ -435,93 +450,34 @@ impl<'a> Solver<'a> {
         ty: &ast::Type,
         depth: u8,
     ) -> Option<TraitBound> {
-        if depth > 16 {
-            return None;
-        }
-        match ty {
-            ast::Type::ParenType(pt) => self.lower_trait_bound(ctx, &pt.ty()?, depth + 1),
-            ast::Type::ForType(ft) => self.lower_trait_bound(ctx, &ft.ty()?, depth + 1),
-            ast::Type::PathType(pt) => {
-                let path = pt.path()?;
-                let trait_def = resolve_path(
-                    self.index,
-                    &ctx.mod_id,
-                    &path_segments(&path),
-                    Namespace::Type,
-                )
-                .into_iter()
-                .find_map(|r| match r {
-                    ResolvedItem::Def(d) if self.index.get_def(d).kind == DefKind::Trait => Some(d),
-                    _ => None,
-                })?;
-                let (args, assoc_bindings) = path
-                    .segment()
-                    .map(|s| self.lower_segment_args(&s, ctx, depth + 1))
-                    .unwrap_or_default();
-                Some(TraitBound {
-                    trait_def,
-                    args,
-                    assoc_bindings,
-                })
-            }
+        match self.lower_ty_inner(ctx, ty, depth) {
+            Ty::Opaque { bounds, .. } => bounds.into_iter().next(),
             _ => None,
         }
     }
 
-    fn fill_default_args(&mut self, def_ref: DefRef, mut lowered: Vec<Ty>, depth: u8) -> Vec<Ty> {
-        let (gpl, _) = def_generics(self.index, def_ref);
-        let tps = type_params_of(gpl.as_ref());
-        if lowered.len() >= tps.len() {
-            return lowered;
-        }
-        let mut def_ctx = LoweringCtx::new(self.index.def_mod_id(def_ref));
-        for (tp, ty) in tps.iter().zip(lowered.iter()) {
-            if let Some(n) = tp.name() {
-                def_ctx.params.insert(clean_ident(&n.text()), ty.clone());
-            }
-        }
-        for tp in tps.iter().skip(lowered.len()) {
-            let arg_ty = match tp.default_type() {
-                Some(dt) => self.lower_ty_inner(&def_ctx, &dt, depth + 1),
-                None => self.table.new_var(),
-            };
-            if let Some(n) = tp.name() {
-                def_ctx
-                    .params
-                    .insert(clean_ident(&n.text()), arg_ty.clone());
-            }
-            lowered.push(arg_ty);
-        }
-        lowered
-    }
-
-    fn expand_type_alias(&mut self, alias_def: DefRef, explicit_args: &[Ty], depth: u8) -> Ty {
-        if depth > 14 {
-            return Ty::Unknown;
-        }
-        let Some(ta) = self.index.def_node::<ast::TypeAlias>(alias_def) else {
-            return Ty::Unknown;
-        };
-        let Some(rhs) = ta.ty() else {
-            return Ty::Unknown;
-        };
-        let mut alias_ctx = LoweringCtx::new(self.index.def_mod_id(alias_def));
-        for (i, tp) in type_params_of(ta.generic_param_list().as_ref())
-            .into_iter()
-            .enumerate()
-        {
-            let arg_ty = match explicit_args.get(i).cloned() {
+    fn bind_generics_with_defaults(
+        &mut self,
+        ctx: &mut LoweringCtx,
+        gpl: Option<&ast::GenericParamList>,
+        explicit: &[Ty],
+        depth: u8,
+    ) -> Vec<Ty> {
+        let mut out = Vec::new();
+        for (i, tp) in type_params_of(gpl).into_iter().enumerate() {
+            let arg_ty = match explicit.get(i).cloned() {
                 Some(t) => t,
                 None => match tp.default_type() {
-                    Some(dt) => self.lower_ty_inner(&alias_ctx, &dt, depth + 1),
+                    Some(dt) => self.lower_ty_inner(ctx, &dt, depth),
                     None => self.table.new_var(),
                 },
             };
             if let Some(n) = tp.name() {
-                alias_ctx.params.insert(clean_ident(&n.text()), arg_ty);
+                ctx.params.insert(clean_ident(&n.text()), arg_ty.clone());
             }
+            out.push(arg_ty);
         }
-        self.lower_ty_inner(&alias_ctx, &rhs, depth + 1)
+        out
     }
 
     pub fn fn_signature(
@@ -540,9 +496,9 @@ impl<'a> Solver<'a> {
             };
         };
         let impl_idx = self.index.get_def(fn_def).impl_idx;
-        let mut ctx = LoweringCtx::new(self.index.def_mod_id(fn_def))
-            .with_self_ty(self_ty.clone())
-            .with_trait_context(trait_context);
+        let mut ctx = LoweringCtx::new(self.index.def_mod_id(fn_def));
+        ctx.self_ty = self_ty.clone();
+        ctx.trait_context = trait_context;
 
         if let Some(bindings) = impl_bindings {
             ctx.params

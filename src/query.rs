@@ -8,7 +8,7 @@ use ra_ap_syntax::{
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::index::{DefRef, FileId, ImplRef, ModId, WorkspaceIndex};
+use crate::index::{DefRef, FileId, ImplRef, WorkspaceIndex};
 use crate::parse::{
     DefKind, LineIndex, Pos, Span, TypeHead, clean_ident, contains_ident_word,
     extract_doc_comments, item_header, path_segments,
@@ -457,6 +457,19 @@ fn resolve_cursor(
         if !hits.is_empty() {
             return Some(CursorRes::Items(hits));
         }
+        if is_last
+            && let Some(qual) = full_path.qualifier()
+            && let Some(last) = segs.last()
+        {
+            let mut table = UnifyTable::new();
+            let mut s = Solver::new(index, &mut table);
+            let recv = s.lower_path(&LoweringCtx::new(mod_id.clone()), &qual);
+            if !recv.is_unknown()
+                && let Some(mres) = s.resolve_assoc_fn(&mod_id, &recv, last, &[], false, &mut None)
+            {
+                return Some(CursorRes::Items(vec![ResolvedItem::Def(mres.def)]));
+            }
+        }
     }
     None
 }
@@ -527,30 +540,40 @@ fn matching_trait_impls(index: &mut WorkspaceIndex, trait_def: DefRef) -> Vec<Im
         .collect()
 }
 
+fn trait_impl_methods(index: &mut WorkspaceIndex, trait_def: DefRef, mname: &str) -> Vec<DefRef> {
+    let mut out = Vec::new();
+    for iref in matching_trait_impls(index, trait_def) {
+        for &idx in &index.get_impl(iref).items {
+            let r = DefRef {
+                file_id: iref.file_id,
+                def_idx: idx,
+            };
+            if index.get_def(r).name == mname {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
 fn impls_of_trait(
     index: &mut WorkspaceIndex,
     trait_def: DefRef,
     method: Option<&str>,
 ) -> Vec<Location> {
-    let mut locs = Vec::new();
-    for iref in matching_trait_impls(index, trait_def) {
-        if let Some(mname) = method {
-            for &idx in &index.get_impl(iref).items {
-                let r = DefRef {
-                    file_id: iref.file_id,
-                    def_idx: idx,
-                };
-                if index.get_def(r).name == mname {
-                    locs.push(def_location(index, r));
-                }
-            }
-        } else {
-            locs.push(Location {
+    let locs = match method {
+        Some(mname) => trait_impl_methods(index, trait_def, mname)
+            .into_iter()
+            .map(|r| def_location(index, r))
+            .collect(),
+        None => matching_trait_impls(index, trait_def)
+            .into_iter()
+            .map(|iref| Location {
                 path: index.get_file(iref.file_id).path.clone(),
                 span: index.get_impl(iref).header_span,
-            });
-        }
-    }
+            })
+            .collect(),
+    };
     dedup_locations(locs)
 }
 
@@ -583,30 +606,11 @@ fn impls_for_adt(index: &mut WorkspaceIndex, adt_def: DefRef) -> Vec<Location> {
     dedup_locations(locs)
 }
 
-#[derive(Debug, Clone)]
-enum RefTarget {
-    Defs(FxHashSet<DefRef>),
-    Module(ModId),
-}
-
-impl RefTarget {
-    fn matches_def(&self, d: DefRef) -> bool {
-        matches!(self, RefTarget::Defs(s) if s.contains(&d))
-    }
-    fn matches_item(&self, item: &ResolvedItem) -> bool {
-        match (self, item) {
-            (RefTarget::Defs(s), ResolvedItem::Def(d)) => s.contains(d),
-            (RefTarget::Module(m), ResolvedItem::Module(im)) => m == im,
-            _ => false,
-        }
-    }
-    fn is_member(&self, index: &WorkspaceIndex) -> bool {
-        matches!(self, RefTarget::Defs(s) if s.iter().any(|&d| matches!(index.get_def(d).kind, DefKind::Method | DefKind::Field | DefKind::Variant)))
-    }
-}
-
-fn expand_trait_method_targets(index: &mut WorkspaceIndex, defs: &mut FxHashSet<DefRef>) {
-    for dref in defs.iter().copied().collect::<Vec<_>>() {
+fn expand_trait_method_targets(index: &mut WorkspaceIndex, items: &mut FxHashSet<ResolvedItem>) {
+    for item in items.iter().cloned().collect::<Vec<_>>() {
+        let ResolvedItem::Def(dref) = item else {
+            continue;
+        };
         let def = index.get_def(dref).clone();
         if def.kind == DefKind::Method
             && let Some(pidx) = def.parent_def
@@ -616,44 +620,34 @@ fn expand_trait_method_targets(index: &mut WorkspaceIndex, defs: &mut FxHashSet<
                 def_idx: pidx,
             };
             if index.get_def(parent).kind == DefKind::Trait {
-                for iref in matching_trait_impls(index, parent) {
-                    for &idx in &index.get_impl(iref).items {
-                        let mref = DefRef {
-                            file_id: iref.file_id,
-                            def_idx: idx,
-                        };
-                        if index.get_def(mref).name == def.name {
-                            defs.insert(mref);
-                        }
-                    }
+                for mref in trait_impl_methods(index, parent, &def.name) {
+                    items.insert(ResolvedItem::Def(mref));
                 }
             }
         }
     }
 }
 
-fn file_can_reference_target(index: &WorkspaceIndex, fid: FileId, target: &RefTarget) -> bool {
-    let RefTarget::Defs(defs) = target else {
-        return true;
-    };
-    if defs.is_empty() {
-        return true;
-    }
+fn file_can_reference_target(
+    index: &WorkspaceIndex,
+    fid: FileId,
+    target: &FxHashSet<ResolvedItem>,
+) -> bool {
     let file = index.get_file(fid);
-    defs.iter().any(|&dref| {
-        let def = index.get_def(dref);
-        if def.is_pub || def.kind == DefKind::Variant {
-            return true;
+    target.iter().any(|item| match item {
+        ResolvedItem::Def(dref) => {
+            let def = index.get_def(*dref);
+            if def.is_pub || def.kind == DefKind::Variant {
+                return true;
+            }
+            let tmod = index.def_mod_id(*dref);
+            file.crate_id == tmod.crate_id
+                && (def.parent_def.is_some()
+                    || def.impl_idx.is_some()
+                    || fid == dref.file_id
+                    || file.mod_path.starts_with(&tmod.path))
         }
-        let tmod = index.def_mod_id(dref);
-        if file.crate_id != tmod.crate_id {
-            return false;
-        }
-        if def.parent_def.is_none() && def.impl_idx.is_none() {
-            fid == dref.file_id || file.mod_path.starts_with(&tmod.path)
-        } else {
-            true
-        }
+        _ => true,
     })
 }
 
@@ -703,35 +697,29 @@ pub fn references(
         return dedup_locations(locs);
     }
 
-    let target = match cursor_res {
+    let target: Option<FxHashSet<ResolvedItem>> = match cursor_res {
         Some(CursorRes::OnDef(dref)) => {
-            let mut set: FxHashSet<DefRef> = [dref].into_iter().collect();
+            let mut set: FxHashSet<ResolvedItem> = [ResolvedItem::Def(dref)].into_iter().collect();
             expand_trait_method_targets(index, &mut set);
-            Some(RefTarget::Defs(set))
+            Some(set)
         }
         Some(CursorRes::Items(items)) => {
-            let (mut defs, mut mod_hit) = (FxHashSet::default(), None);
-            for it in items {
-                match it {
-                    ResolvedItem::Def(d) => {
-                        defs.insert(d);
-                    }
-                    ResolvedItem::Module(m) => {
-                        mod_hit = Some(m);
-                    }
-                    ResolvedItem::Primitive(_) => {}
-                }
-            }
-            if !defs.is_empty() {
-                expand_trait_method_targets(index, &mut defs);
-                Some(RefTarget::Defs(defs))
-            } else {
-                mod_hit.map(RefTarget::Module)
-            }
+            let mut set: FxHashSet<ResolvedItem> = items
+                .into_iter()
+                .filter(|it| !matches!(it, ResolvedItem::Primitive(_)))
+                .collect();
+            expand_trait_method_targets(index, &mut set);
+            (!set.is_empty()).then_some(set)
         }
         Some(CursorRes::Local { .. }) => unreachable!(),
         None => None,
     };
+    let is_member_target = target.as_ref().is_some_and(|set| {
+        set.iter().any(|it| {
+            matches!(it, ResolvedItem::Def(d)
+                if matches!(index.get_def(*d).kind, DefKind::Method | DefKind::Field | DefKind::Variant))
+        })
+    });
 
     let (cur_crate, cur_ext) = (
         index.get_file(cur_fid).crate_id,
@@ -802,13 +790,15 @@ pub fn references(
             let matched = match &target {
                 None => include_declaration || !(fid == cur_fid && span == cur_span),
                 Some(tgt) => match resolve_cursor(index, fid, &tok, &ftext, &fline, bcache) {
-                    Some(CursorRes::OnDef(d)) => include_declaration && tgt.matches_def(d),
-                    Some(CursorRes::Items(items)) => items.iter().any(|it| tgt.matches_item(it)),
+                    Some(CursorRes::OnDef(d)) => {
+                        include_declaration && tgt.contains(&ResolvedItem::Def(d))
+                    }
+                    Some(CursorRes::Items(items)) => items.iter().any(|it| tgt.contains(it)),
                     Some(CursorRes::Local { .. }) => false,
                     None => {
                         tok.parent_ancestors()
                             .any(|n| n.kind() == SyntaxKind::MACRO_CALL)
-                            && !tgt.is_member(index)
+                            && !is_member_target
                             && tok.parent().is_some_and(|p| {
                                 let mid = index.enclosing_mod_id(fid, &p);
                                 resolve_path(
@@ -818,7 +808,7 @@ pub fn references(
                                     Namespace::Any,
                                 )
                                 .iter()
-                                .any(|it| tgt.matches_item(it))
+                                .any(|it| tgt.contains(it))
                             })
                     }
                 },

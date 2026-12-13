@@ -3,17 +3,24 @@ mod infer_expr;
 pub mod lower;
 pub mod solve;
 
+use rustc_hash::FxHashSet;
+
 use crate::index::{DefRef, WorkspaceIndex};
 use crate::parse::{PrimTy, TypeHead};
 
 pub struct Solver<'a> {
     pub index: &'a mut WorkspaceIndex,
     pub table: &'a mut UnifyTable,
+    pub(crate) active_assoc_traits: FxHashSet<DefRef>,
 }
 
 impl<'a> Solver<'a> {
     pub fn new(index: &'a mut WorkspaceIndex, table: &'a mut UnifyTable) -> Self {
-        Self { index, table }
+        Self {
+            index,
+            table,
+            active_assoc_traits: FxHashSet::default(),
+        }
     }
 }
 
