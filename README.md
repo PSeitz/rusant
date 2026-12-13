@@ -13,8 +13,8 @@ It focuses on navigation queries and leaves diagnostics, completions, refactorin
 
 It's opinionated, since I have very good opinions:
 * It ignores test code by default. Tests just add noise, when you read the code.
-* It ignores proc macros and build scripts, since you shouldn't use them.
-* It enables code navigation for all the code, since you should be able to read all code, not just the code that happens to compile on your machine.
+* It ignores macros, since you shouldn't use them.
+* It enables code navigation for all code, not just the code that happens to compile on your machine.
 
 ## Supported LSP features
 
