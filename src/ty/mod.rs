@@ -6,17 +6,43 @@ pub mod solve;
 use crate::index::{DefRef, WorkspaceIndex};
 use crate::parse::{PrimTy, TypeHead};
 
+pub struct Solver<'a> {
+    pub index: &'a mut WorkspaceIndex,
+    pub table: &'a mut UnifyTable,
+}
+
+impl<'a> Solver<'a> {
+    pub fn new(index: &'a mut WorkspaceIndex, table: &'a mut UnifyTable) -> Self {
+        Self { index, table }
+    }
+}
+
 pub use infer::{InferResult, infer_body};
-pub use lower::{
-    FnSig, LoweringCtx, const_or_static_type, field_type, fn_signature, lower_ast_type,
-    lower_syntax_type,
-};
+pub use lower::FnSig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitBound {
     pub trait_def: DefRef,
     pub args: Vec<Ty>,
     pub assoc_bindings: Vec<(String, Ty)>,
+}
+
+impl TraitBound {
+    pub fn fold(&self, f: &mut impl FnMut(&Ty) -> Ty) -> Self {
+        Self {
+            trait_def: self.trait_def,
+            args: self.args.iter().map(&mut *f).collect(),
+            assoc_bindings: self
+                .assoc_bindings
+                .iter()
+                .map(|(k, v)| (k.clone(), f(v)))
+                .collect(),
+        }
+    }
+
+    pub fn any_ty(&self, f: &mut impl FnMut(&Ty) -> bool) -> bool {
+        self.args.iter().any(&mut *f) || self.assoc_bindings.iter().any(|(_, v)| f(v))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,22 +63,20 @@ pub enum Ty {
     Slice(Box<Ty>),
     Array(Box<Ty>),
     Tuple(Vec<Ty>),
-    FnPtr {
+    Fn {
         params: Vec<Ty>,
         ret: Box<Ty>,
+        is_closure: bool,
     },
-    Closure {
-        params: Vec<Ty>,
-        ret: Box<Ty>,
-    },
-    /// In-scope generic parameter of the item being analyzed (does not unify with arbitrary types).
     RigidParam {
         id: u32,
         name: String,
         bounds: Vec<TraitBound>,
     },
-    DynTrait(Vec<TraitBound>),
-    ImplTrait(Vec<TraitBound>),
+    Opaque {
+        is_dyn: bool,
+        bounds: Vec<TraitBound>,
+    },
     Projection {
         self_ty: Box<Ty>,
         trait_def: DefRef,
@@ -60,8 +84,6 @@ pub enum Ty {
         assoc: String,
     },
     Infer(u32),
-    IntVar(u32),
-    FloatVar(u32),
     Never,
     Unknown,
 }
@@ -93,8 +115,10 @@ impl Ty {
             Ty::Array(_) => Some(TypeHead::Array),
             Ty::Tuple(elems) => Some(TypeHead::Tuple(elems.len())),
             Ty::Ptr { .. } => Some(TypeHead::Ptr),
-            Ty::FnPtr { .. } => Some(TypeHead::FnPtr),
-            Ty::DynTrait(bounds) | Ty::ImplTrait(bounds) => bounds
+            Ty::Fn {
+                is_closure: false, ..
+            } => Some(TypeHead::FnPtr),
+            Ty::Opaque { bounds, .. } => bounds
                 .first()
                 .map(|b| TypeHead::DynTrait(index.get_def(b.trait_def).name.clone())),
             _ => None,
@@ -105,12 +129,82 @@ impl Ty {
     pub fn primary_def(&self) -> Option<DefRef> {
         match self {
             Ty::Adt { def, .. } => Some(*def),
-            Ty::Ref { inner, .. }
-            | Ty::Ptr { inner, .. }
-            | Ty::Slice(inner)
-            | Ty::Array(inner) => inner.primary_def(),
-            Ty::DynTrait(bounds) | Ty::ImplTrait(bounds) => bounds.first().map(|b| b.trait_def),
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Slice(inner) | Ty::Array(inner) => {
+                inner.primary_def()
+            }
+            Ty::Opaque { bounds, .. } => bounds.first().map(|b| b.trait_def),
             _ => None,
+        }
+    }
+
+    /// Map immediate child `Ty`s through `f`.
+    pub fn fold(&self, f: &mut impl FnMut(&Ty) -> Ty) -> Ty {
+        match self {
+            Ty::Adt { def, args } => Ty::Adt {
+                def: *def,
+                args: args.iter().map(f).collect(),
+            },
+            Ty::Ref { mutable, inner } => Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(f(inner)),
+            },
+            Ty::Ptr { mutable, inner } => Ty::Ptr {
+                mutable: *mutable,
+                inner: Box::new(f(inner)),
+            },
+            Ty::Slice(inner) => Ty::Slice(Box::new(f(inner))),
+            Ty::Array(inner) => Ty::Array(Box::new(f(inner))),
+            Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(f).collect()),
+            Ty::Fn {
+                params,
+                ret,
+                is_closure,
+            } => Ty::Fn {
+                params: params.iter().map(&mut *f).collect(),
+                ret: Box::new(f(ret)),
+                is_closure: *is_closure,
+            },
+            Ty::Opaque { is_dyn, bounds } => Ty::Opaque {
+                is_dyn: *is_dyn,
+                bounds: bounds.iter().map(|b| b.fold(f)).collect(),
+            },
+            Ty::RigidParam { id, name, bounds } => Ty::RigidParam {
+                id: *id,
+                name: name.clone(),
+                bounds: bounds.iter().map(|b| b.fold(f)).collect(),
+            },
+            Ty::Projection {
+                self_ty,
+                trait_def,
+                trait_args,
+                assoc,
+            } => Ty::Projection {
+                self_ty: Box::new(f(self_ty)),
+                trait_def: *trait_def,
+                trait_args: trait_args.iter().map(f).collect(),
+                assoc: assoc.clone(),
+            },
+            leaf => leaf.clone(),
+        }
+    }
+
+    /// True if `f` returns true for any immediate child `Ty`.
+    pub fn any_child(&self, f: &mut impl FnMut(&Ty) -> bool) -> bool {
+        match self {
+            Ty::Adt { args, .. } | Ty::Tuple(args) => args.iter().any(f),
+            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Slice(inner) | Ty::Array(inner) => {
+                f(inner)
+            }
+            Ty::Fn { params, ret, .. } => params.iter().any(&mut *f) || f(ret),
+            Ty::Opaque { bounds, .. } | Ty::RigidParam { bounds, .. } => {
+                bounds.iter().any(|b| b.any_ty(f))
+            }
+            Ty::Projection {
+                self_ty,
+                trait_args,
+                ..
+            } => f(self_ty) || trait_args.iter().any(f),
+            _ => false,
         }
     }
 
@@ -121,45 +215,51 @@ impl Ty {
                 if args.is_empty() {
                     name.clone()
                 } else {
-                    let rendered: Vec<String> = args.iter().map(|a| a.format(index)).collect();
-                    format!("{name}<{}>", rendered.join(", "))
+                    format!("{name}<{}>", join_tys(args, index))
                 }
             }
             Ty::Primitive(p) => p.as_str().to_string(),
-            Ty::Ref { mutable: false, inner } => format!("&{}", inner.format(index)),
-            Ty::Ref { mutable: true, inner } => format!("&mut {}", inner.format(index)),
-            Ty::Ptr { mutable: false, inner } => format!("*const {}", inner.format(index)),
-            Ty::Ptr { mutable: true, inner } => format!("*mut {}", inner.format(index)),
+            Ty::Ref {
+                mutable: false,
+                inner,
+            } => format!("&{}", inner.format(index)),
+            Ty::Ref {
+                mutable: true,
+                inner,
+            } => format!("&mut {}", inner.format(index)),
+            Ty::Ptr {
+                mutable: false,
+                inner,
+            } => format!("*const {}", inner.format(index)),
+            Ty::Ptr {
+                mutable: true,
+                inner,
+            } => format!("*mut {}", inner.format(index)),
             Ty::Slice(inner) => format!("[{}]", inner.format(index)),
             Ty::Array(inner) => format!("[{}; _]", inner.format(index)),
-            Ty::Tuple(elems) => {
-                if elems.is_empty() {
-                    "()".to_string()
-                } else {
-                    let rendered: Vec<String> = elems.iter().map(|e| e.format(index)).collect();
-                    if elems.len() == 1 {
-                        format!("({},)", rendered[0])
-                    } else {
-                        format!("({})", rendered.join(", "))
-                    }
-                }
-            }
-            Ty::FnPtr { params, ret } => {
-                let p: Vec<String> = params.iter().map(|t| t.format(index)).collect();
+            Ty::Tuple(es) if es.is_empty() => "()".to_string(),
+            Ty::Tuple(es) if es.len() == 1 => format!("({},)", es[0].format(index)),
+            Ty::Tuple(es) => format!("({})", join_tys(es, index)),
+            Ty::Fn {
+                params,
+                ret,
+                is_closure,
+            } => {
+                let p = join_tys(params, index);
                 let r = ret.format(index);
-                if r == "()" {
-                    format!("fn({})", p.join(", "))
+                if *is_closure {
+                    format!("impl Fn({p}) -> {r}")
+                } else if r == "()" {
+                    format!("fn({p})")
                 } else {
-                    format!("fn({}) -> {r}", p.join(", "))
+                    format!("fn({p}) -> {r}")
                 }
-            }
-            Ty::Closure { params, ret } => {
-                let p: Vec<String> = params.iter().map(|t| t.format(index)).collect();
-                format!("impl Fn({}) -> {}", p.join(", "), ret.format(index))
             }
             Ty::RigidParam { name, .. } => name.clone(),
-            Ty::DynTrait(bounds) => format!("dyn {}", format_bounds(bounds, index)),
-            Ty::ImplTrait(bounds) => format!("impl {}", format_bounds(bounds, index)),
+            Ty::Opaque { is_dyn, bounds } => {
+                let kw = if *is_dyn { "dyn" } else { "impl" };
+                format!("{kw} {}", format_bounds(bounds, index))
+            }
             Ty::Projection {
                 self_ty,
                 trait_def,
@@ -170,16 +270,21 @@ impl Ty {
                 self_ty.format(index),
                 index.get_def(*trait_def).name
             ),
-            Ty::IntVar(_) => "{integer}".to_string(),
-            Ty::FloatVar(_) => "{float}".to_string(),
             Ty::Infer(_) | Ty::Unknown => "{unknown}".to_string(),
             Ty::Never => "!".to_string(),
         }
     }
 }
 
+fn join_tys(tys: &[Ty], index: &WorkspaceIndex) -> String {
+    tys.iter()
+        .map(|t| t.format(index))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn format_bounds(bounds: &[TraitBound], index: &WorkspaceIndex) -> String {
-    let parts: Vec<String> = bounds
+    bounds
         .iter()
         .map(|b| {
             let name = &index.get_def(b.trait_def).name;
@@ -193,15 +298,20 @@ fn format_bounds(bounds: &[TraitBound], index: &WorkspaceIndex) -> String {
                 format!("{name}<{}>", items.join(", "))
             }
         })
-        .collect();
-    parts.join(" + ")
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VarKind {
+    General,
+    Int,
+    Float,
 }
 
 #[derive(Debug, Clone)]
 enum VarState {
-    Unbound,
-    IntUnbound,
-    FloatUnbound,
+    Unbound(VarKind),
     Bound(Ty),
 }
 
@@ -221,22 +331,22 @@ impl UnifyTable {
         Self::default()
     }
 
-    pub fn new_var(&mut self) -> Ty {
+    fn alloc(&mut self, kind: VarKind) -> Ty {
         let id = self.vars.len() as u32;
-        self.vars.push(VarState::Unbound);
+        self.vars.push(VarState::Unbound(kind));
         Ty::Infer(id)
     }
 
+    pub fn new_var(&mut self) -> Ty {
+        self.alloc(VarKind::General)
+    }
+
     pub fn new_int_var(&mut self) -> Ty {
-        let id = self.vars.len() as u32;
-        self.vars.push(VarState::IntUnbound);
-        Ty::IntVar(id)
+        self.alloc(VarKind::Int)
     }
 
     pub fn new_float_var(&mut self) -> Ty {
-        let id = self.vars.len() as u32;
-        self.vars.push(VarState::FloatUnbound);
-        Ty::FloatVar(id)
+        self.alloc(VarKind::Float)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -249,29 +359,32 @@ impl UnifyTable {
     pub fn rollback(&mut self, snap: Snapshot) {
         while self.undo.len() > snap.undo_len {
             let (idx, prev) = self.undo.pop().unwrap();
-            if idx < self.vars.len() {
-                self.vars[idx] = prev;
-            }
+            self.vars[idx] = prev;
         }
         self.vars.truncate(snap.vars_len);
     }
 
     fn bind(&mut self, id: u32, ty: Ty) {
         let idx = id as usize;
-        if idx >= self.vars.len() {
-            return;
-        }
         let prev = std::mem::replace(&mut self.vars[idx], VarState::Bound(ty));
         self.undo.push((idx, prev));
+    }
+
+    fn var_kind(&self, id: u32) -> VarKind {
+        match self.vars.get(id as usize) {
+            Some(VarState::Unbound(k)) => *k,
+            _ => VarKind::General,
+        }
+    }
+
+    pub fn is_int_var(&self, ty: &Ty) -> bool {
+        matches!(self.resolve_shallow(ty), Ty::Infer(id) if self.var_kind(id) == VarKind::Int)
     }
 
     pub fn resolve_shallow(&self, ty: &Ty) -> Ty {
         let mut cur = ty.clone();
         for _ in 0..32 {
-            let id = match cur {
-                Ty::Infer(id) | Ty::IntVar(id) | Ty::FloatVar(id) => id,
-                _ => return cur,
-            };
+            let Ty::Infer(id) = cur else { return cur };
             match self.vars.get(id as usize) {
                 Some(VarState::Bound(next)) => cur = next.clone(),
                 _ => return cur,
@@ -284,8 +397,7 @@ impl UnifyTable {
         self.resolve_deep_inner(ty, false, 0)
     }
 
-    /// Resolve all bound variables; default remaining `IntVar` -> `i32`, `FloatVar` -> `f64`,
-    /// and unbound `Infer` -> `Unknown`.
+    /// Resolve all bound variables; default remaining int -> `i32`, float -> `f64`, general -> `Unknown`.
     pub fn finalize(&self, ty: &Ty) -> Ty {
         self.resolve_deep_inner(ty, true, 0)
     }
@@ -295,159 +407,70 @@ impl UnifyTable {
             return Ty::Unknown;
         }
         let shallow = self.resolve_shallow(ty);
-        match shallow {
-            Ty::Adt { def, args } => Ty::Adt {
-                def,
-                args: args
-                    .iter()
-                    .map(|a| self.resolve_deep_inner(a, default_vars, depth + 1))
-                    .collect(),
-            },
-            Ty::Ref { mutable, inner } => Ty::Ref {
-                mutable,
-                inner: Box::new(self.resolve_deep_inner(&inner, default_vars, depth + 1)),
-            },
-            Ty::Ptr { mutable, inner } => Ty::Ptr {
-                mutable,
-                inner: Box::new(self.resolve_deep_inner(&inner, default_vars, depth + 1)),
-            },
-            Ty::Slice(inner) => {
-                Ty::Slice(Box::new(self.resolve_deep_inner(&inner, default_vars, depth + 1)))
-            }
-            Ty::Array(inner) => {
-                Ty::Array(Box::new(self.resolve_deep_inner(&inner, default_vars, depth + 1)))
-            }
-            Ty::Tuple(elems) => Ty::Tuple(
-                elems
-                    .iter()
-                    .map(|e| self.resolve_deep_inner(e, default_vars, depth + 1))
-                    .collect(),
-            ),
-            Ty::FnPtr { params, ret } => Ty::FnPtr {
-                params: params
-                    .iter()
-                    .map(|p| self.resolve_deep_inner(p, default_vars, depth + 1))
-                    .collect(),
-                ret: Box::new(self.resolve_deep_inner(&ret, default_vars, depth + 1)),
-            },
-            Ty::Closure { params, ret } => Ty::Closure {
-                params: params
-                    .iter()
-                    .map(|p| self.resolve_deep_inner(p, default_vars, depth + 1))
-                    .collect(),
-                ret: Box::new(self.resolve_deep_inner(&ret, default_vars, depth + 1)),
-            },
-            Ty::DynTrait(bounds) => Ty::DynTrait(
-                bounds
-                    .iter()
-                    .map(|b| self.resolve_bound(b, default_vars, depth + 1))
-                    .collect(),
-            ),
-            Ty::ImplTrait(bounds) => Ty::ImplTrait(
-                bounds
-                    .iter()
-                    .map(|b| self.resolve_bound(b, default_vars, depth + 1))
-                    .collect(),
-            ),
-            Ty::RigidParam { id, name, bounds } => Ty::RigidParam {
-                id,
-                name,
-                bounds: bounds
-                    .iter()
-                    .map(|b| self.resolve_bound(b, default_vars, depth + 1))
-                    .collect(),
-            },
-            Ty::Projection {
-                self_ty,
-                trait_def,
-                trait_args,
-                assoc,
-            } => Ty::Projection {
-                self_ty: Box::new(self.resolve_deep_inner(&self_ty, default_vars, depth + 1)),
-                trait_def,
-                trait_args: trait_args
-                    .iter()
-                    .map(|a| self.resolve_deep_inner(a, default_vars, depth + 1))
-                    .collect(),
-                assoc,
-            },
-            Ty::IntVar(id) => {
-                if default_vars {
-                    Ty::Primitive(PrimTy::I32)
-                } else {
-                    Ty::IntVar(id)
+        if let Ty::Infer(id) = shallow {
+            return if !default_vars {
+                Ty::Infer(id)
+            } else {
+                match self.var_kind(id) {
+                    VarKind::Int => Ty::Primitive(PrimTy::I32),
+                    VarKind::Float => Ty::Primitive(PrimTy::F64),
+                    VarKind::General => Ty::Unknown,
                 }
-            }
-            Ty::FloatVar(id) => {
-                if default_vars {
-                    Ty::Primitive(PrimTy::F64)
-                } else {
-                    Ty::FloatVar(id)
-                }
-            }
-            Ty::Infer(id) => {
-                if default_vars {
-                    Ty::Unknown
-                } else {
-                    Ty::Infer(id)
-                }
-            }
-            other => other,
+            };
         }
+        shallow.fold(&mut |child| self.resolve_deep_inner(child, default_vars, depth + 1))
     }
 
-    fn resolve_bound(&self, b: &TraitBound, default_vars: bool, depth: u8) -> TraitBound {
-        TraitBound {
-            trait_def: b.trait_def,
-            args: b
-                .args
-                .iter()
-                .map(|a| self.resolve_deep_inner(a, default_vars, depth + 1))
-                .collect(),
-            assoc_bindings: b
-                .assoc_bindings
-                .iter()
-                .map(|(k, v)| (k.clone(), self.resolve_deep_inner(v, default_vars, depth + 1)))
-                .collect(),
-        }
-    }
-
-    fn occurs(&self, var_id: u32, ty: &Ty, depth: u8) -> bool {
+    fn occurs(&self, id: u32, ty: &Ty, depth: u8) -> bool {
         if depth > 24 {
             return true;
         }
-        match self.resolve_shallow(ty) {
-            Ty::Infer(id) | Ty::IntVar(id) | Ty::FloatVar(id) => id == var_id,
-            Ty::Adt { args, .. } => args.iter().any(|a| self.occurs(var_id, a, depth + 1)),
-            Ty::Ref { inner, .. }
-            | Ty::Ptr { inner, .. }
-            | Ty::Slice(inner)
-            | Ty::Array(inner) => self.occurs(var_id, &inner, depth + 1),
-            Ty::Tuple(elems) => elems.iter().any(|e| self.occurs(var_id, e, depth + 1)),
-            Ty::FnPtr { params, ret } | Ty::Closure { params, ret } => {
-                params.iter().any(|p| self.occurs(var_id, p, depth + 1))
-                    || self.occurs(var_id, &ret, depth + 1)
-            }
-            Ty::Projection {
-                self_ty,
-                trait_args,
-                ..
-            } => {
-                self.occurs(var_id, &self_ty, depth + 1)
-                    || trait_args.iter().any(|a| self.occurs(var_id, a, depth + 1))
-            }
-            _ => false,
+        let t = self.resolve_shallow(ty);
+        if let Ty::Infer(other) = t {
+            return other == id;
         }
+        t.any_child(&mut |child| self.occurs(id, child, depth + 1))
     }
 
-    /// Permissive unification used during local inference (`Unknown` and `Never` unify with anything).
+    /// Lenient unification for local type inference (`Unknown` and `Never` succeed).
     pub fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
         self.unify_inner(a, b, false, 0)
     }
 
-    /// Strict unification used for impl header matching (`Unknown` does not match concrete types).
+    /// Strict unification for trait/inherent impl matching (`Unknown` does NOT match).
     pub fn unify_strict(&mut self, a: &Ty, b: &Ty) -> bool {
         self.unify_inner(a, b, true, 0)
+    }
+
+    fn unify_var(&mut self, id: u32, other: Ty) -> bool {
+        let k1 = self.var_kind(id);
+        if let Ty::Infer(id2) = other {
+            let k2 = self.var_kind(id2);
+            return match (k1, k2) {
+                (_, VarKind::General) => {
+                    self.bind(id2, Ty::Infer(id));
+                    true
+                }
+                (VarKind::General, _) => {
+                    self.bind(id, other);
+                    true
+                }
+                _ if k1 == k2 => {
+                    self.bind(id, other);
+                    true
+                }
+                _ => false,
+            };
+        }
+        let ok = match k1 {
+            VarKind::General => true,
+            VarKind::Int => matches!(other, Ty::Primitive(p) if p.is_integer()),
+            VarKind::Float => matches!(other, Ty::Primitive(p) if p.is_float()),
+        };
+        if ok && !self.occurs(id, &other, 0) {
+            self.bind(id, other);
+        }
+        ok
     }
 
     fn unify_inner(&mut self, a: &Ty, b: &Ty, strict: bool, depth: u8) -> bool {
@@ -459,62 +482,14 @@ impl UnifyTable {
         if a == b {
             return true;
         }
-
         match (&a, &b) {
-            (Ty::Unknown, _) | (_, Ty::Unknown) => !strict,
-            (Ty::Never, _) | (_, Ty::Never) => !strict,
-
-            (Ty::Infer(id), _) => {
-                if !self.occurs(*id, &b, 0) {
-                    self.bind(*id, b);
-                }
-                true
-            }
-            (_, Ty::Infer(id)) => {
-                if !self.occurs(*id, &a, 0) {
-                    self.bind(*id, a);
-                }
-                true
-            }
-
-            (Ty::IntVar(id), Ty::Primitive(p)) if p.is_integer() => {
-                self.bind(*id, b);
-                true
-            }
-            (Ty::Primitive(p), Ty::IntVar(id)) if p.is_integer() => {
-                self.bind(*id, a);
-                true
-            }
-            (Ty::IntVar(id1), Ty::IntVar(_)) => {
-                self.bind(*id1, b);
-                true
-            }
-
-            (Ty::FloatVar(id), Ty::Primitive(p)) if p.is_float() => {
-                self.bind(*id, b);
-                true
-            }
-            (Ty::Primitive(p), Ty::FloatVar(id)) if p.is_float() => {
-                self.bind(*id, a);
-                true
-            }
-            (Ty::FloatVar(id1), Ty::FloatVar(_)) => {
-                self.bind(*id1, b);
-                true
-            }
-
-            (Ty::Adt { def: d1, args: a1 }, Ty::Adt { def: d2, args: a2 }) => {
-                if d1 != d2 {
-                    return false;
-                }
-                let n = a1.len().min(a2.len());
-                for i in 0..n {
-                    if !self.unify_inner(&a1[i], &a2[i], strict, depth + 1) {
-                        return false;
-                    }
-                }
-                true
-            }
+            (Ty::Unknown | Ty::Never, _) | (_, Ty::Unknown | Ty::Never) => !strict,
+            (Ty::Infer(id), _) => self.unify_var(*id, b),
+            (_, Ty::Infer(id)) => self.unify_var(*id, a),
+            (Ty::Adt { def: d1, args: a1 }, Ty::Adt { def: d2, args: a2 }) if d1 == d2 => a1
+                .iter()
+                .zip(a2)
+                .all(|(x, y)| self.unify_inner(x, y, strict, depth + 1)),
             (Ty::Primitive(p1), Ty::Primitive(p2)) => p1 == p2,
             (
                 Ty::Ref {
@@ -525,66 +500,49 @@ impl UnifyTable {
                     mutable: m2,
                     inner: i2,
                 },
-            ) => {
-                // In strict impl matching (`&mut T` vs `&T`), require mutability equality unless
-                // coercing during local inference (where `&mut T` coerces to `&T`).
-                if strict && m1 != m2 {
-                    return false;
-                }
-                self.unify_inner(i1, i2, strict, depth + 1)
-            }
-            (Ty::Ptr { inner: i1, .. }, Ty::Ptr { inner: i2, .. }) => {
-                self.unify_inner(i1, i2, strict, depth + 1)
-            }
-            (Ty::Slice(i1), Ty::Slice(i2)) | (Ty::Array(i1), Ty::Array(i2)) => {
-                self.unify_inner(i1, i2, strict, depth + 1)
-            }
-            (Ty::Tuple(e1), Ty::Tuple(e2)) => {
-                if e1.len() != e2.len() {
-                    return false;
-                }
-                e1.iter()
-                    .zip(e2.iter())
-                    .all(|(x, y)| self.unify_inner(x, y, strict, depth + 1))
-            }
+            ) => (!strict || m1 == m2) && self.unify_inner(i1, i2, strict, depth + 1),
+            (Ty::Ptr { inner: i1, .. }, Ty::Ptr { inner: i2, .. })
+            | (Ty::Slice(i1), Ty::Slice(i2))
+            | (Ty::Array(i1), Ty::Array(i2)) => self.unify_inner(i1, i2, strict, depth + 1),
+            (Ty::Tuple(e1), Ty::Tuple(e2)) if e1.len() == e2.len() => e1
+                .iter()
+                .zip(e2)
+                .all(|(x, y)| self.unify_inner(x, y, strict, depth + 1)),
             (
-                Ty::FnPtr {
+                Ty::Fn {
                     params: p1,
                     ret: r1,
+                    is_closure: c1,
                 },
-                Ty::FnPtr {
+                Ty::Fn {
                     params: p2,
                     ret: r2,
+                    is_closure: c2,
                 },
-            )
-            | (
-                Ty::Closure {
-                    params: p1,
-                    ret: r1,
-                },
-                Ty::Closure {
-                    params: p2,
-                    ret: r2,
-                },
-            ) => {
-                if p1.len() != p2.len() {
-                    return false;
-                }
+            ) if c1 == c2 && p1.len() == p2.len() => {
                 p1.iter()
-                    .zip(p2.iter())
+                    .zip(p2)
                     .all(|(x, y)| self.unify_inner(x, y, strict, depth + 1))
                     && self.unify_inner(r1, r2, strict, depth + 1)
             }
             (Ty::RigidParam { id: i1, .. }, Ty::RigidParam { id: i2, .. }) => i1 == i2,
-            (Ty::DynTrait(b1), Ty::DynTrait(b2)) | (Ty::ImplTrait(b1), Ty::ImplTrait(b2)) => {
-                match (b1.first(), b2.first()) {
-                    (Some(x), Some(y)) if x.trait_def == y.trait_def => {
-                        let n = x.args.len().min(y.args.len());
-                        (0..n).all(|i| self.unify_inner(&x.args[i], &y.args[i], strict, depth + 1))
-                    }
-                    _ => false,
-                }
-            }
+            (
+                Ty::Opaque {
+                    is_dyn: d1,
+                    bounds: b1,
+                },
+                Ty::Opaque {
+                    is_dyn: d2,
+                    bounds: b2,
+                },
+            ) if d1 == d2 => match (b1.first(), b2.first()) {
+                (Some(x), Some(y)) if x.trait_def == y.trait_def => x
+                    .args
+                    .iter()
+                    .zip(&y.args)
+                    .all(|(u, v)| self.unify_inner(u, v, strict, depth + 1)),
+                _ => false,
+            },
             _ => false,
         }
     }

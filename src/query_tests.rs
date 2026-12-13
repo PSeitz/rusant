@@ -218,7 +218,7 @@ pub fn test_wip(e: &Engine) {
         "{}\nimpl Engine {{ pub fn stop(&self) {{}} }}\nfn caller(e: &Engine) {{ e.stop(); }}\n",
         broken_src
     );
-    idx.change_file(&path, edited.clone());
+    idx.set_file_text(&path, edited.clone());
     let p_stop = find_pos_in(&edited, "e.stop()", "stop");
     let stop_locs = definition(&mut idx, &path, p_stop);
     assert_eq!(stop_locs.len(), 1);
@@ -425,12 +425,20 @@ pub fn test_all(xs: Vec<Foo>, opt: Option<(Foo, Bar)>) {
     let foo_make = find_pos(src, "make_bar(&self)");
 
     // 1. `for f in &xs` -> `f: &Foo` -> `f.make_bar()`
-    let l1 = definition(&mut idx, &path, find_pos_in(src, "f.make_bar()", "make_bar"));
+    let l1 = definition(
+        &mut idx,
+        &path,
+        find_pos_in(src, "f.make_bar()", "make_bar"),
+    );
     assert_eq!(l1.len(), 1);
     assert_eq!(l1[0].span.start, foo_make);
 
     // 2. `xs.iter().map(|x| x.make_bar())` -> closure param `x: &Foo` -> `x.make_bar()`
-    let l2 = definition(&mut idx, &path, find_pos_in(src, "x.make_bar()", "make_bar"));
+    let l2 = definition(
+        &mut idx,
+        &path,
+        find_pos_in(src, "x.make_bar()", "make_bar"),
+    );
     assert_eq!(l2.len(), 1);
     assert_eq!(l2[0].span.start, foo_make);
 
@@ -624,7 +632,12 @@ fn caller_b() {
     assert_eq!(refs_from_call[0].span.start, find_pos(src_a, "helper();"));
 
     // 3. `gr` on `Alpha::run` -> ONLY `a.run()`, NOT `b.run()` or `Beta::run`.
-    let refs_alpha_run = references(&mut idx, &bin_a, find_pos_in(src_a, "a.run()", "run"), false);
+    let refs_alpha_run = references(
+        &mut idx,
+        &bin_a,
+        find_pos_in(src_a, "a.run()", "run"),
+        false,
+    );
     assert_eq!(refs_alpha_run.len(), 1);
     assert_eq!(
         refs_alpha_run[0].span.start,
@@ -632,7 +645,12 @@ fn caller_b() {
     );
 
     // 4. `gr` on shadowed local `let x = 2u32` -> ONLY the 2 uses on `let _ = x + x;`.
-    let refs_x2 = references(&mut idx, &bin_a, find_pos_in(src_a, "let x = 2u32", "x"), false);
+    let refs_x2 = references(
+        &mut idx,
+        &bin_a,
+        find_pos_in(src_a, "let x = 2u32", "x"),
+        false,
+    );
     assert_eq!(refs_x2.len(), 2);
 }
 
@@ -693,13 +711,21 @@ pub fn check(tag: u8, o: Other) {
     // 3. `gr` on `Boxed::value` finds `xs[0].value()` inside `println!` and excludes `o.value()`.
     let gr_val = references(&mut idx, &path, boxed_val, false);
     assert_eq!(gr_val.len(), 1);
-    assert_eq!(gr_val[0].span.start, find_pos_in(src, "xs[0].value()", "value"));
+    assert_eq!(
+        gr_val[0].span.start,
+        find_pos_in(src, "xs[0].value()", "value")
+    );
 
     // 4. Hover on `&self` in method signature shows `&Boxed`.
-    let h_self = hover(&mut idx, &path, find_pos_in(src, "value(&self) -> u64 { 1 }", "self"))
-        .expect("hover on &self");
-    assert!(h_self.markdown.contains("&Boxed"), "got: {}", h_self.markdown);
+    let h_self = hover(
+        &mut idx,
+        &path,
+        find_pos_in(src, "value(&self) -> u64 { 1 }", "self"),
+    )
+    .expect("hover on &self");
+    assert!(
+        h_self.markdown.contains("&Boxed"),
+        "got: {}",
+        h_self.markdown
+    );
 }
-
-
-

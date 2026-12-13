@@ -42,7 +42,12 @@ fn run_bench(dir: &std::path::Path) {
 
     let def_count: usize = idx.files.iter().map(|f| f.summary.defs.len()).sum();
     let impl_count: usize = idx.files.iter().map(|f| f.summary.impls.len()).sum();
-    let trait_count: usize = idx.files.iter().map(|f| f.summary.traits.len()).sum();
+    let trait_count: usize = idx
+        .files
+        .iter()
+        .flat_map(|f| f.summary.defs.iter())
+        .filter(|d| d.kind == parse::DefKind::Trait)
+        .count();
 
     let t_sym = Instant::now();
     let syms = query::workspace_symbols(&idx, "search");

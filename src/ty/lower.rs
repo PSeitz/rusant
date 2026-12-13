@@ -1,34 +1,92 @@
-use ra_ap_syntax::ast;
+use ra_ap_syntax::AstNode;
+use ra_ap_syntax::ast::{self, HasGenericArgs, HasGenericParams, HasName, HasTypeBounds};
 use rustc_hash::FxHashMap;
 
 use crate::index::{DefRef, ImplRef, ModId, WorkspaceIndex};
-use crate::parse::{DefKind, GenericsDef, SyntaxType, extract_syntax_type};
-use crate::resolve::{Namespace, ResolvedItem, ensure_lang_items, resolve_path};
-use crate::ty::solve::trait_supertraits;
-use crate::ty::{TraitBound, Ty, UnifyTable};
+use crate::parse::{DefKind, clean_ident, path_segments};
+use crate::resolve::{Namespace, ResolvedItem, lang_item, resolve_path};
+use crate::ty::{Solver, TraitBound, Ty, UnifyTable};
 
 #[derive(Debug, Clone)]
 pub struct FnSig {
     pub params: Vec<Ty>,
     pub ret: Ty,
-    /// Trait bounds on generic parameters referenced in `params` (e.g. `F: FnMut(Self::Item) -> B`),
-    /// used to propagate closure parameter/return types at call sites.
     pub param_bounds: Vec<(Ty, TraitBound)>,
+}
+
+pub enum BoundSubject {
+    Param(String),
+    Type(ast::Type),
+}
+
+pub fn generic_bounds(
+    gpl: Option<&ast::GenericParamList>,
+    wc: Option<&ast::WhereClause>,
+) -> Vec<(BoundSubject, Vec<ast::Type>)> {
+    let mut out = Vec::new();
+    for tp in type_params_of(gpl) {
+        if let Some(n) = tp.name() {
+            let bs = bound_types(tp.type_bound_list());
+            if !bs.is_empty() {
+                out.push((BoundSubject::Param(clean_ident(&n.text())), bs));
+            }
+        }
+    }
+    for pred in wc.into_iter().flat_map(|w| w.predicates()) {
+        let Some(ty) = pred.ty() else { continue };
+        let bs = bound_types(pred.type_bound_list());
+        if bs.is_empty() {
+            continue;
+        }
+        if let ast::Type::PathType(pt) = &ty
+            && let Some(p) = pt.path()
+        {
+            let segs = path_segments(&p);
+            if segs.len() == 1 {
+                out.push((BoundSubject::Param(segs[0].clone()), bs));
+                continue;
+            }
+        }
+        out.push((BoundSubject::Type(ty), bs));
+    }
+    out
+}
+
+pub fn type_params_of(gpl: Option<&ast::GenericParamList>) -> Vec<ast::TypeParam> {
+    gpl.into_iter()
+        .flat_map(|g| g.generic_params())
+        .filter_map(|p| match p {
+            ast::GenericParam::TypeParam(tp) => Some(tp),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn bound_types(list: Option<ast::TypeBoundList>) -> Vec<ast::Type> {
+    list.into_iter()
+        .flat_map(|l| l.bounds())
+        .filter(|b| b.question_mark_token().is_none())
+        .filter_map(|b| b.ty())
+        .collect()
+}
+
+pub fn def_generics(
+    index: &mut WorkspaceIndex,
+    dref: DefRef,
+) -> (Option<ast::GenericParamList>, Option<ast::WhereClause>) {
+    index
+        .def_node::<ast::AnyHasGenericParams>(dref)
+        .map(|n| (n.generic_param_list(), n.where_clause()))
+        .unwrap_or((None, None))
 }
 
 #[derive(Debug, Clone)]
 pub struct LoweringCtx {
     pub mod_id: ModId,
     pub self_ty: Option<Ty>,
-    /// Enclosing trait (when lowering a trait method signature), so `Self::Assoc` lowers to
-    /// `<Self as Trait>::Assoc`.
     pub trait_context: Option<(DefRef, Vec<Ty>)>,
     pub params: FxHashMap<String, Ty>,
-    /// Raw syntax bounds per generic param name (from an `impl` header's generics/`where`),
-    /// allowing `T::Assoc` in `where` clauses or assoc type RHS to lower to `<T as Trait>::Assoc`.
-    pub param_syntax_bounds: FxHashMap<String, Vec<SyntaxType>>,
-    /// Extra trait bounds gathered from `where` clauses (e.g. `where T::Item: Foo`).
-    pub extra_bounds: Vec<(Ty, TraitBound)>,
+    pub param_ast_bounds: FxHashMap<String, Vec<ast::Type>>,
 }
 
 impl LoweringCtx {
@@ -38,8 +96,7 @@ impl LoweringCtx {
             self_ty: None,
             trait_context: None,
             params: FxHashMap::default(),
-            param_syntax_bounds: FxHashMap::default(),
-            extra_bounds: Vec::new(),
+            param_ast_bounds: FxHashMap::default(),
         }
     }
 
@@ -53,650 +110,556 @@ impl LoweringCtx {
         self
     }
 
-    /// Record syntax bounds from `generics` so `T::Assoc` lowers cleanly even when `T` is
-    /// already instantiated to a concrete type or inference variable.
-    pub fn record_syntax_bounds(&mut self, generics: &GenericsDef) {
-        for p in &generics.params {
-            if !p.bounds.is_empty() {
-                self.param_syntax_bounds
-                    .entry(p.name.clone())
-                    .or_default()
-                    .extend(p.bounds.iter().cloned());
-            }
-        }
-        for wb in &generics.where_bounds {
-            if let SyntaxType::Path { segments, .. } = &wb.ty
-                && segments.len() == 1
-                && !wb.bounds.is_empty()
-            {
-                self.param_syntax_bounds
-                    .entry(segments[0].clone())
-                    .or_default()
-                    .extend(wb.bounds.iter().cloned());
+    pub fn bind_generics(
+        &mut self,
+        table: &mut UnifyTable,
+        gpl: Option<&ast::GenericParamList>,
+        args: &[Ty],
+    ) {
+        for (i, tp) in type_params_of(gpl).into_iter().enumerate() {
+            if let Some(n) = tp.name() {
+                let ty = args.get(i).cloned().unwrap_or_else(|| table.new_var());
+                self.params.insert(clean_ident(&n.text()), ty);
             }
         }
     }
 
-    /// Populate rigid generic parameters (with their bounds and `where` bounds) for an item
-    /// body being analyzed (function, method, impl block).
+    pub fn record_ast_bounds(
+        &mut self,
+        gpl: Option<&ast::GenericParamList>,
+        wc: Option<&ast::WhereClause>,
+    ) {
+        for (subj, bs) in generic_bounds(gpl, wc) {
+            if let BoundSubject::Param(name) = subj {
+                self.param_ast_bounds.entry(name).or_default().extend(bs);
+            }
+        }
+    }
+}
+
+impl<'a> Solver<'a> {
     pub fn add_rigid_generics(
         &mut self,
-        index: &mut WorkspaceIndex,
-        table: &mut UnifyTable,
-        generics: &GenericsDef,
-        next_rigid_id: &mut u32,
+        ctx: &mut LoweringCtx,
+        gpl: Option<&ast::GenericParamList>,
+        wc: Option<&ast::WhereClause>,
+        next_rigid: &mut u32,
     ) {
-        // First pass: register all rigid param identities so bounds can reference sibling params.
-        let mut ids = Vec::with_capacity(generics.params.len());
-        for p in &generics.params {
-            let id = *next_rigid_id;
-            *next_rigid_id += 1;
-            self.params.insert(
-                p.name.clone(),
-                Ty::RigidParam {
-                    id,
-                    name: p.name.clone(),
-                    bounds: Vec::new(),
-                },
-            );
-            ids.push((p.name.clone(), id));
-        }
-
-        // Second pass: lower inline bounds `T: Trait + Other`.
-        for (p, (name, id)) in generics.params.iter().zip(ids.iter()) {
-            let mut lowered_bounds = Vec::new();
-            for b in &p.bounds {
-                if let Some(tb) = lower_trait_bound(index, table, self, b, 0) {
-                    lowered_bounds.push(tb);
-                }
-            }
-            if !lowered_bounds.is_empty() {
-                self.params.insert(
+        for tp in type_params_of(gpl) {
+            if let Some(n) = tp.name() {
+                let name = clean_ident(&n.text());
+                let id = *next_rigid;
+                *next_rigid += 1;
+                ctx.params.insert(
                     name.clone(),
                     Ty::RigidParam {
-                        id: *id,
-                        name: name.clone(),
-                        bounds: lowered_bounds,
+                        id,
+                        name,
+                        bounds: Vec::new(),
                     },
                 );
             }
         }
-
-        // Third pass: lower `where` clause bounds and attach them to matching rigid params.
-        for wb in &generics.where_bounds {
-            let mut bounds = Vec::new();
-            for b in &wb.bounds {
-                if let Some(tb) = lower_trait_bound(index, table, self, b, 0) {
-                    bounds.push(tb);
+        for (subj, bs) in generic_bounds(gpl, wc) {
+            if let BoundSubject::Param(name) = subj
+                && ctx.params.contains_key(&name)
+            {
+                let lowered: Vec<TraitBound> = bs
+                    .iter()
+                    .filter_map(|b| self.lower_trait_bound(ctx, b, 0))
+                    .collect();
+                if let Some(Ty::RigidParam { bounds, .. }) = ctx.params.get_mut(&name) {
+                    bounds.extend(lowered);
                 }
             }
-            if bounds.is_empty() {
-                continue;
-            }
-            if let SyntaxType::Path { segments, .. } = &wb.ty
-                && segments.len() == 1
-                && let Some(Ty::RigidParam {
-                    id,
-                    name,
-                    bounds: existing,
-                }) = self.params.get_mut(&segments[0])
-            {
-                let _ = (id, name);
-                existing.extend(bounds);
-                continue;
-            }
-            let subject = lower_syntax_type(index, table, self, &wb.ty, 0);
-            for tb in bounds {
-                self.extra_bounds.push((subject.clone(), tb));
-            }
         }
     }
-}
 
-pub fn lower_ast_type(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    ctx: &LoweringCtx,
-    ast_ty: &ast::Type,
-) -> Ty {
-    let Some(st) = extract_syntax_type(ast_ty) else {
-        return Ty::Unknown;
-    };
-    lower_syntax_type(index, table, ctx, &st, 0)
-}
-
-pub fn lower_syntax_type(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    ctx: &LoweringCtx,
-    st: &SyntaxType,
-    depth: u8,
-) -> Ty {
-    if depth > 16 {
-        return Ty::Unknown;
+    pub fn lower_ty(&mut self, ctx: &LoweringCtx, ty: &ast::Type) -> Ty {
+        self.lower_ty_inner(ctx, ty, 0)
     }
-    match st {
-        SyntaxType::Never => Ty::Never,
-        SyntaxType::Infer => table.new_var(),
-        SyntaxType::Ref { mutable, inner } => Ty::Ref {
-            mutable: *mutable,
-            inner: Box::new(lower_syntax_type(index, table, ctx, inner, depth + 1)),
-        },
-        SyntaxType::Ptr { mutable, inner } => Ty::Ptr {
-            mutable: *mutable,
-            inner: Box::new(lower_syntax_type(index, table, ctx, inner, depth + 1)),
-        },
-        SyntaxType::Slice(inner) => {
-            Ty::Slice(Box::new(lower_syntax_type(index, table, ctx, inner, depth + 1)))
+
+    pub fn lower_path(&mut self, ctx: &LoweringCtx, path: &ast::Path) -> Ty {
+        self.lower_path_inner(ctx, path, 0)
+    }
+
+    fn lower_opt(&mut self, ctx: &LoweringCtx, ty: Option<ast::Type>, depth: u8) -> Ty {
+        ty.map_or(Ty::Unknown, |t| self.lower_ty_inner(ctx, &t, depth))
+    }
+
+    fn lower_ty_inner(&mut self, ctx: &LoweringCtx, ty: &ast::Type, depth: u8) -> Ty {
+        if depth > 16 {
+            return Ty::Unknown;
         }
-        SyntaxType::Array(inner) => {
-            Ty::Array(Box::new(lower_syntax_type(index, table, ctx, inner, depth + 1)))
-        }
-        SyntaxType::Tuple(elems) => Ty::Tuple(
-            elems
-                .iter()
-                .map(|e| lower_syntax_type(index, table, ctx, e, depth + 1))
-                .collect(),
-        ),
-        SyntaxType::FnPtr { params, ret } => Ty::FnPtr {
-            params: params
-                .iter()
-                .map(|p| lower_syntax_type(index, table, ctx, p, depth + 1))
-                .collect(),
-            ret: Box::new(
-                ret.as_ref()
-                    .map(|r| lower_syntax_type(index, table, ctx, r, depth + 1))
-                    .unwrap_or_else(Ty::unit),
+        let d = depth + 1;
+        match ty {
+            ast::Type::NeverType(_) => Ty::Never,
+            ast::Type::InferType(_) => self.table.new_var(),
+            ast::Type::ParenType(pt) => self.lower_opt(ctx, pt.ty(), d),
+            ast::Type::ForType(ft) => self.lower_opt(ctx, ft.ty(), d),
+            ast::Type::RefType(rt) => Ty::Ref {
+                mutable: rt.mut_token().is_some(),
+                inner: Box::new(self.lower_opt(ctx, rt.ty(), d)),
+            },
+            ast::Type::PtrType(pt) => Ty::Ptr {
+                mutable: pt.mut_token().is_some(),
+                inner: Box::new(self.lower_opt(ctx, pt.ty(), d)),
+            },
+            ast::Type::SliceType(st) => Ty::Slice(Box::new(self.lower_opt(ctx, st.ty(), d))),
+            ast::Type::ArrayType(at) => Ty::Array(Box::new(self.lower_opt(ctx, at.ty(), d))),
+            ast::Type::TupleType(tt) => Ty::Tuple(
+                tt.fields()
+                    .map(|f| self.lower_ty_inner(ctx, &f, d))
+                    .collect(),
             ),
-        },
-        SyntaxType::DynTrait(bounds) => {
-            let lowered: Vec<TraitBound> = bounds
-                .iter()
-                .filter_map(|b| lower_trait_bound(index, table, ctx, b, depth + 1))
-                .collect();
-            if lowered.is_empty() {
-                Ty::Unknown
-            } else {
-                Ty::DynTrait(lowered)
+            ast::Type::FnPtrType(ft) => {
+                let params = ft
+                    .param_list()
+                    .map(|pl| {
+                        pl.params()
+                            .filter_map(|p| p.ty())
+                            .map(|t| self.lower_ty_inner(ctx, &t, d))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ret = ft
+                    .ret_type()
+                    .and_then(|r| r.ty())
+                    .map_or_else(Ty::unit, |t| self.lower_ty_inner(ctx, &t, d));
+                Ty::Fn {
+                    params,
+                    ret: Box::new(ret),
+                    is_closure: false,
+                }
             }
+            ast::Type::DynTraitType(dt) => self.lower_opaque(ctx, dt.type_bound_list(), true, d),
+            ast::Type::ImplTraitType(it) => self.lower_opaque(ctx, it.type_bound_list(), false, d),
+            ast::Type::PathType(pt) => pt
+                .path()
+                .map_or(Ty::Unknown, |p| self.lower_path_inner(ctx, &p, depth)),
+            _ => Ty::Unknown,
         }
-        SyntaxType::ImplTrait(bounds) => {
-            let lowered: Vec<TraitBound> = bounds
-                .iter()
-                .filter_map(|b| lower_trait_bound(index, table, ctx, b, depth + 1))
-                .collect();
-            if lowered.is_empty() {
-                Ty::Unknown
-            } else {
-                Ty::ImplTrait(lowered)
-            }
+    }
+
+    fn lower_opaque(
+        &mut self,
+        ctx: &LoweringCtx,
+        list: Option<ast::TypeBoundList>,
+        is_dyn: bool,
+        depth: u8,
+    ) -> Ty {
+        let bounds: Vec<TraitBound> = bound_types(list)
+            .into_iter()
+            .filter_map(|t| self.lower_trait_bound(ctx, &t, depth))
+            .collect();
+        if bounds.is_empty() {
+            Ty::Unknown
+        } else {
+            Ty::Opaque { is_dyn, bounds }
         }
-        SyntaxType::QualifiedPath {
-            self_ty,
-            trait_segments,
-            trait_args,
-            assoc,
-        } => {
-            let lowered_self = lower_syntax_type(index, table, ctx, self_ty, depth + 1);
-            if trait_segments.is_empty() {
-                return lower_assoc_on_ty(index, table, ctx, &lowered_self, assoc, false);
-            }
-            let trait_def = resolve_path(index, &ctx.mod_id, trait_segments, Namespace::Type)
-                .into_iter()
-                .find_map(|r| match r {
-                    ResolvedItem::Def(d) if index.get_def(d).kind == DefKind::Trait => Some(d),
-                    _ => None,
-                });
-            let Some(trait_def) = trait_def else {
+    }
+
+    fn lower_path_inner(&mut self, ctx: &LoweringCtx, path: &ast::Path, depth: u8) -> Ty {
+        if let Some((self_ast, trait_ast, assoc)) = split_qualified_path(path) {
+            let lself = self.lower_ty_inner(ctx, &self_ast, depth + 1);
+            let Some(trait_ast) = trait_ast else {
+                return self.lower_assoc_on_ty(ctx, &lself, &assoc, false);
+            };
+            let Some(tb) = self.lower_trait_bound(ctx, &trait_ast, depth + 1) else {
                 return Ty::Unknown;
             };
-            let lowered_args = trait_args
-                .iter()
-                .map(|a| lower_syntax_type(index, table, ctx, a, depth + 1))
-                .collect();
-            Ty::Projection {
-                self_ty: Box::new(lowered_self),
-                trait_def,
-                trait_args: lowered_args,
-                assoc: assoc.clone(),
+            return Ty::Projection {
+                self_ty: Box::new(lself),
+                trait_def: tb.trait_def,
+                trait_args: tb.args,
+                assoc,
+            };
+        }
+
+        let segs = path_segments(path);
+        if segs.is_empty() {
+            return Ty::Unknown;
+        }
+        if segs[0] == "Self" {
+            let self_ty = ctx.self_ty.clone().unwrap_or(Ty::Unknown);
+            return match segs.len() {
+                1 => self_ty,
+                2 => self.lower_assoc_on_ty(ctx, &self_ty, &segs[1], true),
+                _ => Ty::Unknown,
+            };
+        }
+        if let Some(param_ty) = ctx.params.get(&segs[0]).cloned() {
+            if segs.len() == 1 {
+                return param_ty;
             }
-        }
-        SyntaxType::Path {
-            segments,
-            args,
-            assoc_bindings,
-        } => lower_path_type(index, table, ctx, segments, args, assoc_bindings, depth),
-    }
-}
-
-fn lower_path_type(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    ctx: &LoweringCtx,
-    segments: &[String],
-    args: &[SyntaxType],
-    assoc_bindings: &[(String, SyntaxType)],
-    depth: u8,
-) -> Ty {
-    if segments.is_empty() {
-        return Ty::Unknown;
-    }
-
-    // `Self` or `Self::Assoc`.
-    if segments[0] == "Self" {
-        let self_ty = ctx.self_ty.clone().unwrap_or(Ty::Unknown);
-        if segments.len() == 1 {
-            return self_ty;
-        }
-        if segments.len() == 2 {
-            return lower_assoc_on_ty(index, table, ctx, &self_ty, &segments[1], true);
-        }
-    }
-
-    // In-scope generic parameter `T` or `T::Assoc`.
-    if let Some(param_ty) = ctx.params.get(&segments[0]).cloned() {
-        if segments.len() == 1 {
-            return param_ty;
-        }
-        if segments.len() == 2 {
-            let direct = lower_assoc_on_ty(index, table, ctx, &param_ty, &segments[1], false);
-            if !direct.is_unknown() {
-                return direct;
-            }
-            if let Some(st_bounds) = ctx.param_syntax_bounds.get(&segments[0]).cloned() {
-                for st_b in st_bounds {
-                    if let Some(tb) = lower_trait_bound(index, table, ctx, &st_b, depth + 1) {
-                        let all = std::iter::once(tb.clone()).chain(trait_supertraits(
-                            index,
-                            table,
-                            tb.trait_def,
-                            &tb.args,
-                        ));
-                        for b in all {
-                            for (k, v) in &b.assoc_bindings {
-                                if k == &segments[1] {
-                                    return v.clone();
-                                }
-                            }
-                            if trait_declares_assoc(index, b.trait_def, &segments[1]) {
-                                return Ty::Projection {
-                                    self_ty: Box::new(param_ty),
-                                    trait_def: b.trait_def,
-                                    trait_args: b.args,
-                                    assoc: segments[1].clone(),
-                                };
-                            }
-                        }
+            if segs.len() == 2 {
+                let direct = self.lower_assoc_on_ty(ctx, &param_ty, &segs[1], false);
+                if !direct.is_unknown() {
+                    return direct;
+                }
+                for bty in ctx
+                    .param_ast_bounds
+                    .get(&segs[0])
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    if let Some(tb) = self.lower_trait_bound(ctx, &bty, depth + 1)
+                        && let Some(ty) = self.project_from_bound(&param_ty, &tb, &segs[1])
+                    {
+                        return ty;
                     }
                 }
             }
             return Ty::Unknown;
         }
-    }
 
-    let resolved = resolve_path(index, &ctx.mod_id, segments, Namespace::Type);
-    for item in resolved {
-        match item {
-            ResolvedItem::Primitive(p) => return Ty::Primitive(p),
-            ResolvedItem::Def(def_ref) => {
-                let kind = index.get_def(def_ref).kind;
-                match kind {
+        let (args, assoc_bindings) = path
+            .segment()
+            .map(|s| self.lower_segment_args(&s, ctx, depth + 1))
+            .unwrap_or_default();
+        for item in resolve_path(self.index, &ctx.mod_id, &segs, Namespace::Type) {
+            match item {
+                ResolvedItem::Primitive(p) => return Ty::Primitive(p),
+                ResolvedItem::Def(def_ref) => match self.index.get_def(def_ref).kind {
                     DefKind::Struct | DefKind::Enum | DefKind::Union => {
-                        let lowered_args =
-                            lower_generic_args_for_def(index, table, ctx, def_ref, args, depth + 1);
-                        return Ty::Adt {
-                            def: def_ref,
-                            args: lowered_args,
+                        let args = self.fill_default_args(def_ref, args, depth + 1);
+                        return Ty::Adt { def: def_ref, args };
+                    }
+                    DefKind::TypeAlias => return self.expand_type_alias(def_ref, &args, depth + 1),
+                    DefKind::Trait => {
+                        return Ty::Opaque {
+                            is_dyn: true,
+                            bounds: vec![TraitBound {
+                                trait_def: def_ref,
+                                args,
+                                assoc_bindings,
+                            }],
                         };
                     }
-                    DefKind::TypeAlias => {
-                        return expand_type_alias(index, table, ctx, def_ref, args, depth + 1);
-                    }
-                    DefKind::Trait => {
-                        let lowered_args = args
-                            .iter()
-                            .map(|a| lower_syntax_type(index, table, ctx, a, depth + 1))
-                            .collect();
-                        let lowered_assoc = assoc_bindings
-                            .iter()
-                            .map(|(k, v)| {
-                                (k.clone(), lower_syntax_type(index, table, ctx, v, depth + 1))
-                            })
-                            .collect();
-                        return Ty::DynTrait(vec![TraitBound {
-                            trait_def: def_ref,
-                            args: lowered_args,
-                            assoc_bindings: lowered_assoc,
-                        }]);
-                    }
                     _ => {}
-                }
-            }
-            ResolvedItem::Module(_) => {}
-        }
-    }
-    Ty::Unknown
-}
-
-fn lower_assoc_on_ty(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    ctx: &LoweringCtx,
-    ty: &Ty,
-    assoc: &str,
-    is_self: bool,
-) -> Ty {
-    let resolved = table.resolve_shallow(ty);
-
-    // Inside a trait definition/method, `Self::Assoc` projects from the enclosing trait (or supertrait).
-    if is_self && let Some((trait_def, trait_args)) = &ctx.trait_context {
-        let root = TraitBound {
-            trait_def: *trait_def,
-            args: trait_args.clone(),
-            assoc_bindings: Vec::new(),
-        };
-        let all = std::iter::once(root).chain(trait_supertraits(index, table, *trait_def, trait_args));
-        for tb in all {
-            if trait_declares_assoc(index, tb.trait_def, assoc) {
-                return Ty::Projection {
-                    self_ty: Box::new(resolved),
-                    trait_def: tb.trait_def,
-                    trait_args: tb.args,
-                    assoc: assoc.to_string(),
-                };
+                },
+                ResolvedItem::Module(_) => {}
             }
         }
+        Ty::Unknown
     }
 
-    let bounds: Vec<TraitBound> = match &resolved {
-        Ty::RigidParam { bounds, .. } | Ty::DynTrait(bounds) | Ty::ImplTrait(bounds) => {
-            bounds.clone()
-        }
-        _ => Vec::new(),
-    };
-
-    for b in &bounds {
-        for (k, v) in &b.assoc_bindings {
-            if k == assoc {
-                return v.clone();
-            }
-        }
-        let all_traits = std::iter::once(b.clone())
-            .chain(trait_supertraits(index, table, b.trait_def, &b.args));
-        for tb in all_traits {
-            for (k, v) in &tb.assoc_bindings {
-                if k == assoc {
-                    return v.clone();
-                }
-            }
-            if trait_declares_assoc(index, tb.trait_def, assoc) {
-                return Ty::Projection {
-                    self_ty: Box::new(resolved),
-                    trait_def: tb.trait_def,
-                    trait_args: tb.args,
-                    assoc: assoc.to_string(),
-                };
-            }
-        }
-    }
-
-    Ty::Unknown
-}
-
-pub fn trait_declares_assoc(index: &WorkspaceIndex, trait_def: DefRef, assoc: &str) -> bool {
-    index
-        .children_by_parent
-        .get(&trait_def)
-        .is_some_and(|children| {
-            children.iter().any(|&c| {
-                let d = index.get_def(c);
-                d.kind == DefKind::TypeAlias && d.name == assoc
-            })
-        })
-}
-
-pub fn lower_trait_bound(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    ctx: &LoweringCtx,
-    st: &SyntaxType,
-    depth: u8,
-) -> Option<TraitBound> {
-    if depth > 16 {
-        return None;
-    }
-    let SyntaxType::Path {
-        segments,
-        args,
-        assoc_bindings,
-    } = st
-    else {
-        return None;
-    };
-    let resolved = resolve_path(index, &ctx.mod_id, segments, Namespace::Type);
-    let trait_def = resolved.into_iter().find_map(|r| match r {
-        ResolvedItem::Def(d) if index.get_def(d).kind == DefKind::Trait => Some(d),
-        _ => None,
-    })?;
-    let lowered_args = args
-        .iter()
-        .map(|a| lower_syntax_type(index, table, ctx, a, depth + 1))
-        .collect();
-    let lowered_assoc = assoc_bindings
-        .iter()
-        .map(|(k, v)| (k.clone(), lower_syntax_type(index, table, ctx, v, depth + 1)))
-        .collect();
-    Some(TraitBound {
-        trait_def,
-        args: lowered_args,
-        assoc_bindings: lowered_assoc,
-    })
-}
-
-fn lower_generic_args_for_def(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    caller_ctx: &LoweringCtx,
-    def_ref: DefRef,
-    explicit_args: &[SyntaxType],
-    depth: u8,
-) -> Vec<Ty> {
-    let mut lowered: Vec<Ty> = explicit_args
-        .iter()
-        .map(|a| lower_syntax_type(index, table, caller_ctx, a, depth + 1))
-        .collect();
-
-    let generics = index.get_def(def_ref).generics.clone();
-    let Some(generics) = generics else {
-        return lowered;
-    };
-    if lowered.len() >= generics.params.len() {
-        return lowered;
-    }
-
-    // Fill omitted type parameters using default type arguments (e.g. `Vec<T, A = Global>`),
-    // or fresh inference variables when no default is declared.
-    let mut def_ctx = LoweringCtx::new(index.def_mod_id(def_ref));
-    for (p, ty) in generics.params.iter().zip(lowered.iter()) {
-        def_ctx.params.insert(p.name.clone(), ty.clone());
-    }
-    for p in generics.params.iter().skip(lowered.len()) {
-        let arg_ty = if let Some(default_st) = &p.default {
-            lower_syntax_type(index, table, &def_ctx, default_st, depth + 1)
-        } else {
-            table.new_var()
-        };
-        def_ctx.params.insert(p.name.clone(), arg_ty.clone());
-        lowered.push(arg_ty);
-    }
-    lowered
-}
-
-fn expand_type_alias(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    caller_ctx: &LoweringCtx,
-    alias_def: DefRef,
-    explicit_args: &[SyntaxType],
-    depth: u8,
-) -> Ty {
-    if depth > 14 {
-        return Ty::Unknown;
-    }
-    let Some(rhs) = index.get_def(alias_def).return_type.clone() else {
-        return Ty::Unknown;
-    };
-    let generics = index.get_def(alias_def).generics.clone();
-    let mut alias_ctx = LoweringCtx::new(index.def_mod_id(alias_def));
-    if let Some(g) = generics {
-        for (i, p) in g.params.iter().enumerate() {
-            let arg_ty = if let Some(st) = explicit_args.get(i) {
-                lower_syntax_type(index, table, caller_ctx, st, depth + 1)
-            } else if let Some(default_st) = &p.default {
-                lower_syntax_type(index, table, &alias_ctx, default_st, depth + 1)
-            } else {
-                table.new_var()
-            };
-            alias_ctx.params.insert(p.name.clone(), arg_ty);
-        }
-    }
-    lower_syntax_type(index, table, &alias_ctx, &rhs, depth + 1)
-}
-
-/// Lower a function or method signature with optional `self_ty`, impl generic bindings,
-/// enclosing trait context, and explicit turbofish generic arguments.
-pub fn fn_signature(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    fn_def: DefRef,
-    self_ty: Option<Ty>,
-    impl_bindings: Option<&FxHashMap<String, Ty>>,
-    trait_context: Option<(DefRef, Vec<Ty>)>,
-    explicit_args: &[Ty],
-) -> FnSig {
-    let def = index.get_def(fn_def).clone();
-    let mod_id = index.def_mod_id(fn_def);
-    let mut ctx = LoweringCtx::new(mod_id)
-        .with_self_ty(self_ty.clone())
-        .with_trait_context(trait_context);
-
-    if let Some(bindings) = impl_bindings {
-        for (k, v) in bindings {
-            ctx.params.insert(k.clone(), v.clone());
-        }
-    } else if let Some(impl_idx) = def.impl_idx {
-        let iref = ImplRef {
-            file_id: fn_def.file_id,
-            impl_idx,
-        };
-        let imp = index.get_impl(iref).clone();
-        if let Some(g) = &imp.generics {
-            for p in &g.params {
-                ctx.params.insert(p.name.clone(), table.new_var());
-            }
-        }
-        if let Some(sty) = &self_ty {
-            let imp_self = lower_syntax_type(index, table, &ctx, &imp.self_ty, 0);
-            table.unify(&imp_self, sty);
-        }
-    }
-
-    // Bind function's own generic params to `explicit_args` or fresh inference vars.
-    if let Some(g) = &def.generics {
-        for (i, p) in g.params.iter().enumerate() {
-            let ty = explicit_args
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| table.new_var());
-            ctx.params.insert(p.name.clone(), ty);
-        }
-    }
-
-    // Collect generic parameter bounds (inline + `where`) so call sites can infer closure args.
-    let mut param_bounds = Vec::new();
-    if let Some(g) = &def.generics {
-        for p in &g.params {
-            if let Some(pty) = ctx.params.get(&p.name).cloned() {
-                for b in &p.bounds {
-                    if let Some(tb) = lower_trait_bound(index, table, &ctx, b, 0) {
-                        param_bounds.push((pty.clone(), tb));
+    fn lower_segment_args(
+        &mut self,
+        seg: &ast::PathSegment,
+        ctx: &LoweringCtx,
+        depth: u8,
+    ) -> (Vec<Ty>, Vec<(String, Ty)>) {
+        let (mut args, mut assoc) = (Vec::new(), Vec::new());
+        for arg in seg
+            .generic_arg_list()
+            .into_iter()
+            .flat_map(|g| g.generic_args())
+        {
+            match arg {
+                ast::GenericArg::TypeArg(ta) => {
+                    if let Some(t) = ta.ty() {
+                        args.push(self.lower_ty_inner(ctx, &t, depth));
                     }
                 }
+                ast::GenericArg::AssocTypeArg(a) => {
+                    if let (Some(n), Some(t)) = (a.name_ref(), a.ty()) {
+                        assoc.push((clean_ident(&n.text()), self.lower_ty_inner(ctx, &t, depth)));
+                    }
+                }
+                _ => {}
             }
         }
-        for wb in &g.where_bounds {
-            let subject = lower_syntax_type(index, table, &ctx, &wb.ty, 0);
-            for b in &wb.bounds {
-                if let Some(tb) = lower_trait_bound(index, table, &ctx, b, 0) {
-                    param_bounds.push((subject.clone(), tb));
+        if let Some(ppl) = seg.parenthesized_arg_list() {
+            args.push(Ty::Tuple(
+                ppl.type_args()
+                    .filter_map(|ta| ta.ty())
+                    .map(|t| self.lower_ty_inner(ctx, &t, depth))
+                    .collect(),
+            ));
+            let ret = seg
+                .ret_type()
+                .and_then(|r| r.ty())
+                .map_or_else(Ty::unit, |t| self.lower_ty_inner(ctx, &t, depth));
+            assoc.push(("Output".into(), ret));
+        }
+        (args, assoc)
+    }
+
+    fn project_from_bound(&mut self, self_ty: &Ty, tb: &TraitBound, assoc: &str) -> Option<Ty> {
+        for b in self.expand_bound(tb) {
+            if let Some((_, v)) = b.assoc_bindings.iter().find(|(k, _)| k == assoc) {
+                return Some(v.clone());
+            }
+            let has_assoc = self.index.children_of(b.trait_def).into_iter().any(|c| {
+                let d = self.index.get_def(c);
+                d.kind == DefKind::TypeAlias && d.name == assoc
+            });
+            if has_assoc {
+                return Some(Ty::Projection {
+                    self_ty: Box::new(self_ty.clone()),
+                    trait_def: b.trait_def,
+                    trait_args: b.args,
+                    assoc: assoc.into(),
+                });
+            }
+        }
+        None
+    }
+
+    fn lower_assoc_on_ty(&mut self, ctx: &LoweringCtx, ty: &Ty, assoc: &str, is_self: bool) -> Ty {
+        let resolved = self.table.resolve_shallow(ty);
+        if is_self && let Some((tdef, targs)) = &ctx.trait_context {
+            let root = TraitBound {
+                trait_def: *tdef,
+                args: targs.clone(),
+                assoc_bindings: Vec::new(),
+            };
+            if let Some(proj) = self.project_from_bound(&resolved, &root, assoc) {
+                return proj;
+            }
+        }
+        if let Ty::RigidParam { bounds, .. } | Ty::Opaque { bounds, .. } = &resolved {
+            for b in bounds.clone() {
+                if let Some(proj) = self.project_from_bound(&resolved, &b, assoc) {
+                    return proj;
                 }
             }
         }
+        Ty::Unknown
     }
 
-    let params: Vec<Ty> = def
-        .params
-        .iter()
-        .map(|p| lower_syntax_type(index, table, &ctx, p, 0))
-        .collect();
-
-    let mut ret = def
-        .return_type
-        .as_ref()
-        .map(|r| lower_syntax_type(index, table, &ctx, r, 0))
-        .unwrap_or_else(Ty::unit);
-
-    // `async fn f() -> T` returns `impl Future<Output = T>`.
-    if def.is_async {
-        ensure_lang_items(index);
-        if let Some(future_def) = index.lang_items.future {
-            ret = Ty::ImplTrait(vec![TraitBound {
-                trait_def: future_def,
-                args: Vec::new(),
-                assoc_bindings: vec![("Output".to_string(), ret)],
-            }]);
+    pub fn lower_trait_bound(
+        &mut self,
+        ctx: &LoweringCtx,
+        ty: &ast::Type,
+        depth: u8,
+    ) -> Option<TraitBound> {
+        if depth > 16 {
+            return None;
+        }
+        match ty {
+            ast::Type::ParenType(pt) => self.lower_trait_bound(ctx, &pt.ty()?, depth + 1),
+            ast::Type::ForType(ft) => self.lower_trait_bound(ctx, &ft.ty()?, depth + 1),
+            ast::Type::PathType(pt) => {
+                let path = pt.path()?;
+                let trait_def = resolve_path(
+                    self.index,
+                    &ctx.mod_id,
+                    &path_segments(&path),
+                    Namespace::Type,
+                )
+                .into_iter()
+                .find_map(|r| match r {
+                    ResolvedItem::Def(d) if self.index.get_def(d).kind == DefKind::Trait => Some(d),
+                    _ => None,
+                })?;
+                let (args, assoc_bindings) = path
+                    .segment()
+                    .map(|s| self.lower_segment_args(&s, ctx, depth + 1))
+                    .unwrap_or_default();
+                Some(TraitBound {
+                    trait_def,
+                    args,
+                    assoc_bindings,
+                })
+            }
+            _ => None,
         }
     }
 
-    FnSig {
-        params,
-        ret,
-        param_bounds,
+    fn fill_default_args(&mut self, def_ref: DefRef, mut lowered: Vec<Ty>, depth: u8) -> Vec<Ty> {
+        let (gpl, _) = def_generics(self.index, def_ref);
+        let tps = type_params_of(gpl.as_ref());
+        if lowered.len() >= tps.len() {
+            return lowered;
+        }
+        let mut def_ctx = LoweringCtx::new(self.index.def_mod_id(def_ref));
+        for (tp, ty) in tps.iter().zip(lowered.iter()) {
+            if let Some(n) = tp.name() {
+                def_ctx.params.insert(clean_ident(&n.text()), ty.clone());
+            }
+        }
+        for tp in tps.iter().skip(lowered.len()) {
+            let arg_ty = match tp.default_type() {
+                Some(dt) => self.lower_ty_inner(&def_ctx, &dt, depth + 1),
+                None => self.table.new_var(),
+            };
+            if let Some(n) = tp.name() {
+                def_ctx
+                    .params
+                    .insert(clean_ident(&n.text()), arg_ty.clone());
+            }
+            lowered.push(arg_ty);
+        }
+        lowered
     }
-}
 
-/// Lower a struct/union/variant field type given the owner ADT's generic arguments.
-pub fn field_type(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    adt_def: DefRef,
-    adt_args: &[Ty],
-    field_def: DefRef,
-) -> Ty {
-    let Some(st) = index.get_def(field_def).field_type.clone() else {
-        return Ty::Unknown;
-    };
-    let mut ctx = LoweringCtx::new(index.def_mod_id(adt_def));
-    if let Some(g) = index.get_def(adt_def).generics.clone() {
-        for (i, p) in g.params.iter().enumerate() {
-            let ty = adt_args
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| table.new_var());
-            ctx.params.insert(p.name.clone(), ty);
+    fn expand_type_alias(&mut self, alias_def: DefRef, explicit_args: &[Ty], depth: u8) -> Ty {
+        if depth > 14 {
+            return Ty::Unknown;
+        }
+        let Some(ta) = self.index.def_node::<ast::TypeAlias>(alias_def) else {
+            return Ty::Unknown;
+        };
+        let Some(rhs) = ta.ty() else {
+            return Ty::Unknown;
+        };
+        let mut alias_ctx = LoweringCtx::new(self.index.def_mod_id(alias_def));
+        for (i, tp) in type_params_of(ta.generic_param_list().as_ref())
+            .into_iter()
+            .enumerate()
+        {
+            let arg_ty = match explicit_args.get(i).cloned() {
+                Some(t) => t,
+                None => match tp.default_type() {
+                    Some(dt) => self.lower_ty_inner(&alias_ctx, &dt, depth + 1),
+                    None => self.table.new_var(),
+                },
+            };
+            if let Some(n) = tp.name() {
+                alias_ctx.params.insert(clean_ident(&n.text()), arg_ty);
+            }
+        }
+        self.lower_ty_inner(&alias_ctx, &rhs, depth + 1)
+    }
+
+    pub fn fn_signature(
+        &mut self,
+        fn_def: DefRef,
+        self_ty: Option<Ty>,
+        impl_bindings: Option<&FxHashMap<String, Ty>>,
+        trait_context: Option<(DefRef, Vec<Ty>)>,
+        explicit_args: &[Ty],
+    ) -> FnSig {
+        let Some(fn_node) = self.index.def_node::<ast::Fn>(fn_def) else {
+            return FnSig {
+                params: Vec::new(),
+                ret: Ty::Unknown,
+                param_bounds: Vec::new(),
+            };
+        };
+        let impl_idx = self.index.get_def(fn_def).impl_idx;
+        let mut ctx = LoweringCtx::new(self.index.def_mod_id(fn_def))
+            .with_self_ty(self_ty.clone())
+            .with_trait_context(trait_context);
+
+        if let Some(bindings) = impl_bindings {
+            ctx.params
+                .extend(bindings.iter().map(|(k, v)| (k.clone(), v.clone())));
+        } else if let Some(impl_idx) = impl_idx
+            && let Some(imp) = self.index.impl_node(ImplRef {
+                file_id: fn_def.file_id,
+                impl_idx,
+            })
+        {
+            ctx.bind_generics(self.table, imp.generic_param_list().as_ref(), &[]);
+            if let (Some(sty), Some(imp_self)) = (&self_ty, imp.self_ty()) {
+                let ls = self.lower_ty(&ctx, &imp_self);
+                self.table.unify(&ls, sty);
+            }
+        }
+
+        let (gpl, wc) = (fn_node.generic_param_list(), fn_node.where_clause());
+        ctx.bind_generics(self.table, gpl.as_ref(), explicit_args);
+
+        let mut param_bounds = Vec::new();
+        for (subj, bs) in generic_bounds(gpl.as_ref(), wc.as_ref()) {
+            let subj_ty = match subj {
+                BoundSubject::Param(name) => match ctx.params.get(&name).cloned() {
+                    Some(t) => t,
+                    None => continue,
+                },
+                BoundSubject::Type(ty) => self.lower_ty(&ctx, &ty),
+            };
+            for b in bs {
+                if let Some(tb) = self.lower_trait_bound(&ctx, &b, 0) {
+                    param_bounds.push((subj_ty.clone(), tb));
+                }
+            }
+        }
+
+        let params = fn_node
+            .param_list()
+            .map(|pl| {
+                pl.params()
+                    .map(|p| p.ty().map_or(Ty::Unknown, |t| self.lower_ty(&ctx, &t)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut ret = fn_node
+            .ret_type()
+            .and_then(|r| r.ty())
+            .map_or_else(Ty::unit, |t| self.lower_ty(&ctx, &t));
+
+        if fn_node.async_token().is_some()
+            && let Some(future_def) = lang_item(self.index, "Future")
+        {
+            ret = Ty::Opaque {
+                is_dyn: false,
+                bounds: vec![TraitBound {
+                    trait_def: future_def,
+                    args: Vec::new(),
+                    assoc_bindings: vec![("Output".into(), ret)],
+                }],
+            };
+        }
+        FnSig {
+            params,
+            ret,
+            param_bounds,
         }
     }
-    lower_syntax_type(index, table, &ctx, &st, 0)
+
+    pub fn field_type(&mut self, adt_def: DefRef, adt_args: &[Ty], field_def: DefRef) -> Ty {
+        let ast_ty = self
+            .index
+            .def_node::<ast::RecordField>(field_def)
+            .and_then(|f| f.ty())
+            .or_else(|| {
+                self.index
+                    .def_node::<ast::TupleField>(field_def)
+                    .and_then(|f| f.ty())
+            });
+        let Some(ast_ty) = ast_ty else {
+            return Ty::Unknown;
+        };
+        let mut ctx = LoweringCtx::new(self.index.def_mod_id(adt_def));
+        let (gpl, _) = def_generics(self.index, adt_def);
+        ctx.bind_generics(self.table, gpl.as_ref(), adt_args);
+        self.lower_ty(&ctx, &ast_ty)
+    }
+
+    pub fn const_or_static_type(&mut self, def_ref: DefRef) -> Ty {
+        let ast_ty = self
+            .index
+            .def_node::<ast::Const>(def_ref)
+            .and_then(|c| c.ty())
+            .or_else(|| {
+                self.index
+                    .def_node::<ast::Static>(def_ref)
+                    .and_then(|s| s.ty())
+            });
+        let Some(ast_ty) = ast_ty else {
+            return Ty::Unknown;
+        };
+        let ctx = LoweringCtx::new(self.index.def_mod_id(def_ref));
+        self.lower_ty(&ctx, &ast_ty)
+    }
 }
 
-pub fn const_or_static_type(
-    index: &mut WorkspaceIndex,
-    table: &mut UnifyTable,
-    def_ref: DefRef,
-) -> Ty {
-    let Some(st) = index.get_def(def_ref).return_type.clone() else {
-        return Ty::Unknown;
-    };
-    let ctx = LoweringCtx::new(index.def_mod_id(def_ref));
-    lower_syntax_type(index, table, &ctx, &st, 0)
+fn split_qualified_path(path: &ast::Path) -> Option<(ast::Type, Option<ast::Type>, String)> {
+    let assoc = path
+        .segment()
+        .and_then(|s| s.name_ref())
+        .map(|n| clean_ident(&n.text()))?;
+    let mut cur = path.qualifier();
+    while let Some(p) = cur {
+        if let Some(ta) = p.segment().and_then(|s| s.type_anchor()) {
+            let mut tys = ta.syntax().children().filter_map(ast::Type::cast);
+            return Some((tys.next()?, tys.next(), assoc));
+        }
+        cur = p.qualifier();
+    }
+    None
 }
