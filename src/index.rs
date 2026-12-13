@@ -83,7 +83,9 @@ pub struct WorkspaceIndex {
     pub files: Vec<FileEntry>,
     pub path_to_id: FxHashMap<PathBuf, FileId>,
     pub modules: FxHashMap<ModId, ModuleScope>,
-    path_attr_links: FxHashMap<PathBuf, Vec<(ModId, String)>>,
+    path_attr_links: FxHashMap<PathBuf, Vec<(ModId, String, bool)>>,
+    lazy_mods: FxHashMap<ModId, (PathBuf, bool)>,
+    test_mods: FxHashSet<ModId>,
     pub impls_by_head: FxHashMap<TypeHead, Vec<ImplRef>>,
     pub impls_by_trait: FxHashMap<String, Vec<ImplRef>>,
     pub assoc_bounds_by_trait: FxHashMap<String, Vec<(DefRef, String)>>,
@@ -169,6 +171,32 @@ impl WorkspaceIndex {
         }
         release_unused_memory();
         index
+    }
+
+    pub fn ensure_lazy_mod(&mut self, mod_id: &ModId) {
+        let mut cur = ModId::crate_root(mod_id.crate_id);
+        for seg in &mod_id.path {
+            cur = cur.child(seg.clone());
+            if let Some((path, is_external)) = self.lazy_mods.remove(&cur) {
+                if self.path_to_id.contains_key(&path) {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let summary = parse_file(&text);
+                let fid = FileId(self.files.len() as u32);
+                self.path_to_id.insert(path.clone(), fid);
+                self.files.push(FileEntry {
+                    path,
+                    crate_id: cur.crate_id,
+                    mod_path: cur.path.clone(),
+                    is_external,
+                    summary,
+                });
+                self.index_file_entries(fid);
+            }
+        }
     }
 
     pub fn ensure_external_crate(&mut self, crate_ident: &str) -> bool {
@@ -353,6 +381,30 @@ impl WorkspaceIndex {
         mod_id
     }
 
+    pub fn is_test_file(&self, fid: FileId) -> bool {
+        let f = self.get_file(fid);
+        let base = f
+            .crate_id
+            .map(|cid| self.crates[cid].root_dir.as_path())
+            .unwrap_or(&self.root);
+        if let Ok(rel) = f.path.strip_prefix(base)
+            && rel
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "tests")
+        {
+            return true;
+        }
+        let mut cur = ModId::crate_root(f.crate_id);
+        for seg in &f.mod_path {
+            cur = cur.child(seg.clone());
+            if self.test_mods.contains(&cur) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn file_id(&self, path: &Path) -> Option<FileId> {
         self.path_to_id
             .get(path)
@@ -474,7 +526,10 @@ impl WorkspaceIndex {
         }
 
         if let Some(links) = self.path_attr_links.get(&file_path).cloned() {
-            for (parent_mod, child_name) in links {
+            for (parent_mod, child_name, is_cfg_test) in links {
+                if is_cfg_test {
+                    self.test_mods.insert(file_mod_id.clone());
+                }
                 self.modules
                     .entry(parent_mod.clone())
                     .or_default()
@@ -550,14 +605,22 @@ impl WorkspaceIndex {
                 .insert(local, ec.name);
         }
 
+        let is_external = self.files[file_id.0 as usize].is_external;
         for md in self.files[file_id.0 as usize].summary.mod_decls.clone() {
+            let parent_mod = sub_mod(&md.mod_path);
+            let child_mod = parent_mod.child(md.name.clone());
+            if md.is_cfg_test {
+                self.test_mods.insert(child_mod.clone());
+            }
             if let Some(attr) = md.path_attr
                 && let Some(dir) = file_path.parent()
             {
-                let parent_mod = sub_mod(&md.mod_path);
                 let target_path = canonicalize_or_keep(&dir.join(&attr));
                 if let Some(&tfid) = self.path_to_id.get(&target_path) {
                     let tmod = self.file_mod_id(tfid);
+                    if md.is_cfg_test {
+                        self.test_mods.insert(tmod.clone());
+                    }
                     self.modules
                         .entry(parent_mod.clone())
                         .or_default()
@@ -565,11 +628,38 @@ impl WorkspaceIndex {
                         .insert(md.name, tmod.clone());
                     self.modules.entry(tmod).or_default().parent = Some(parent_mod);
                 } else {
-                    self.path_attr_links
-                        .entry(target_path)
-                        .or_default()
-                        .push((parent_mod, md.name));
+                    if target_path.is_file() {
+                        self.modules
+                            .entry(parent_mod.clone())
+                            .or_default()
+                            .children
+                            .insert(md.name.clone(), child_mod.clone());
+                        self.modules.entry(child_mod.clone()).or_default().parent =
+                            Some(parent_mod.clone());
+                        self.lazy_mods
+                            .insert(child_mod, (target_path.clone(), is_external));
+                    }
+                    self.path_attr_links.entry(target_path).or_default().push((
+                        parent_mod,
+                        md.name,
+                        md.is_cfg_test,
+                    ));
                 }
+            } else if crate_id.is_none_or(|cid| !file_path.starts_with(&self.crates[cid].src_dir))
+                && !self
+                    .modules
+                    .get(&child_mod)
+                    .is_some_and(|s| !s.files.is_empty())
+                && let Some(target_path) = resolve_mod_decl_file(&file_path, &md.mod_path, &md.name)
+                && !self.path_to_id.contains_key(&target_path)
+            {
+                self.modules
+                    .entry(parent_mod.clone())
+                    .or_default()
+                    .children
+                    .insert(md.name, child_mod.clone());
+                self.modules.entry(child_mod.clone()).or_default().parent = Some(parent_mod);
+                self.lazy_mods.insert(child_mod, (target_path, is_external));
             }
         }
 
@@ -684,4 +774,30 @@ fn compute_file_mod_path(path: &Path, krate: Option<&CrateInfo>, root: &Path) ->
         segs.pop();
     }
     segs
+}
+
+fn resolve_mod_decl_file(
+    file_path: &Path,
+    inline_mod_path: &[String],
+    name: &str,
+) -> Option<PathBuf> {
+    let dir = file_path.parent()?;
+    let stem = file_path.file_stem()?.to_str()?;
+    let mut base = if matches!(stem, "mod" | "lib" | "main") {
+        dir.to_path_buf()
+    } else {
+        dir.join(stem)
+    };
+    for seg in inline_mod_path {
+        base.push(seg);
+    }
+    for cand in [
+        base.join(format!("{name}.rs")),
+        base.join(name).join("mod.rs"),
+    ] {
+        if cand.is_file() {
+            return Some(canonicalize_or_keep(&cand));
+        }
+    }
+    None
 }

@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use crate::index::WorkspaceIndex;
 use crate::parse::{LineIndex, Pos};
-use crate::query::{definition, hover, implementation, references, type_definition};
+use crate::query::{
+    RefOptions, RenameEdit, definition, hover, implementation, prepare_rename, references, rename,
+    type_definition,
+};
 
 fn find_pos(src: &str, needle: &str) -> Pos {
     let idx = src.find(needle).expect("needle not found");
@@ -240,7 +243,15 @@ pub fn needle() {
         vec![(path.clone(), src.to_string())],
     );
     let pos = find_pos_in(src, "pub fn needle", "needle");
-    let refs = references(&mut idx, &path, pos, true);
+    let refs = references(
+        &mut idx,
+        &path,
+        pos,
+        RefOptions {
+            include_declaration: true,
+            exclude_tests: false,
+        },
+    );
     assert_eq!(refs.len(), 2);
 }
 
@@ -620,13 +631,23 @@ fn caller_b() {
     );
 
     // 1. `gr` on `fn helper()` in bin_a (include_declaration = false) -> ONLY `helper();` in bin_a.
-    let refs_from_def = references(&mut idx, &bin_a, find_pos(src_a, "helper() {}"), false);
+    let refs_from_def = references(
+        &mut idx,
+        &bin_a,
+        find_pos(src_a, "helper() {}"),
+        RefOptions::default(),
+    );
     assert_eq!(refs_from_def.len(), 1);
     assert_eq!(refs_from_def[0].path, bin_a);
     assert_eq!(refs_from_def[0].span.start, find_pos(src_a, "helper();"));
 
     // 2. `gr` on call `helper();` in bin_a (include_declaration = false) -> ONLY call site, no def, no bin_b.
-    let refs_from_call = references(&mut idx, &bin_a, find_pos(src_a, "helper();"), false);
+    let refs_from_call = references(
+        &mut idx,
+        &bin_a,
+        find_pos(src_a, "helper();"),
+        RefOptions::default(),
+    );
     assert_eq!(refs_from_call.len(), 1);
     assert_eq!(refs_from_call[0].path, bin_a);
     assert_eq!(refs_from_call[0].span.start, find_pos(src_a, "helper();"));
@@ -636,7 +657,7 @@ fn caller_b() {
         &mut idx,
         &bin_a,
         find_pos_in(src_a, "a.run()", "run"),
-        false,
+        RefOptions::default(),
     );
     assert_eq!(refs_alpha_run.len(), 1);
     assert_eq!(
@@ -649,7 +670,7 @@ fn caller_b() {
         &mut idx,
         &bin_a,
         find_pos_in(src_a, "let x = 2u32", "x"),
-        false,
+        RefOptions::default(),
     );
     assert_eq!(refs_x2.len(), 2);
 }
@@ -698,7 +719,7 @@ pub fn check(tag: u8, o: Other) {
     let gd_magic = definition(&mut idx, &path, magic_arm);
     assert_eq!(gd_magic.len(), 1);
     assert_eq!(gd_magic[0].span.start, magic_def);
-    let gr_magic = references(&mut idx, &path, magic_def, false);
+    let gr_magic = references(&mut idx, &path, magic_def, RefOptions::default());
     assert_eq!(gr_magic.len(), 1);
     assert_eq!(gr_magic[0].span.start, magic_arm);
 
@@ -709,7 +730,7 @@ pub fn check(tag: u8, o: Other) {
     assert_eq!(gd_in_macro[0].span.start, boxed_val);
 
     // 3. `gr` on `Boxed::value` finds `xs[0].value()` inside `println!` and excludes `o.value()`.
-    let gr_val = references(&mut idx, &path, boxed_val, false);
+    let gr_val = references(&mut idx, &path, boxed_val, RefOptions::default());
     assert_eq!(gr_val.len(), 1);
     assert_eq!(
         gr_val[0].span.start,
@@ -787,4 +808,250 @@ pub fn demo(c: MacroCursor<Payload>, r: Record) {
     let gd_b = definition(&mut idx, &path, find_pos_in(src, "b.inspect()", "inspect"));
     assert_eq!(gd_b.len(), 1);
     assert_eq!(gd_b[0].span.start, inspect_def);
+}
+
+#[test]
+fn references_exclude_tests_filters_test_files_modules_and_attrs() {
+    let lib_path = PathBuf::from("/ws/src/lib.rs");
+    let sub_tests_path = PathBuf::from("/ws/src/sub_tests.rs");
+    let integ_path = PathBuf::from("/ws/tests/integration.rs");
+
+    let lib_src = r#"
+#[cfg(test)]
+mod sub_tests;
+
+pub fn work() {}
+
+pub fn prod_caller() {
+    work();
+}
+
+#[cfg(not(test))]
+pub fn non_test_caller() {
+    work();
+}
+
+#[test]
+fn unit_test_fn() {
+    work();
+}
+
+#[tokio::test]
+async fn async_test_fn() {
+    work();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::work;
+    fn helper() {
+        work();
+    }
+    #[test]
+    fn t() {
+        helper();
+    }
+}
+"#;
+    let sub_tests_src = r#"
+use crate::work;
+fn from_cfg_test_file() {
+    work();
+}
+"#;
+    let integ_src = r#"
+fn from_integration_test() {
+    crate::work();
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![
+            (lib_path.clone(), lib_src.to_string()),
+            (sub_tests_path.clone(), sub_tests_src.to_string()),
+            (integ_path.clone(), integ_src.to_string()),
+        ],
+    );
+
+    let work_def = find_pos_in(lib_src, "pub fn work()", "work");
+
+    // With exclude_tests = false: all usages (prod + not(test) + unit_test + async_test + inline cfg(test) + sub_tests.rs + tests/integration.rs).
+    let all = references(
+        &mut idx,
+        &lib_path,
+        work_def,
+        RefOptions {
+            include_declaration: false,
+            exclude_tests: false,
+        },
+    );
+    assert!(all.len() >= 7, "expected >= 7 refs, got {all:?}");
+
+    // With exclude_tests = true: ONLY `prod_caller` and `#[cfg(not(test))] non_test_caller`.
+    let prod_only = references(
+        &mut idx,
+        &lib_path,
+        work_def,
+        RefOptions {
+            include_declaration: false,
+            exclude_tests: true,
+        },
+    );
+    assert_eq!(prod_only.len(), 2, "got {prod_only:?}");
+    assert_eq!(
+        prod_only[0].span.start,
+        find_pos_in(lib_src, "prod_caller() {\n    work();", "work")
+    );
+    assert_eq!(
+        prod_only[1].span.start,
+        find_pos_in(lib_src, "non_test_caller() {\n    work();", "work")
+    );
+
+    // Target defined inside `#[cfg(test)]` still finds its test references even with exclude_tests = true.
+    let helper_def = find_pos_in(lib_src, "fn helper()", "helper");
+    let helper_refs = references(
+        &mut idx,
+        &lib_path,
+        helper_def,
+        RefOptions {
+            include_declaration: false,
+            exclude_tests: true,
+        },
+    );
+    assert_eq!(helper_refs.len(), 1);
+}
+
+fn apply_edits(src: &str, edits: &[RenameEdit]) -> String {
+    let li = LineIndex::new(src);
+    let mut byte_edits: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let s = li.byte_offset(src, e.span.start).unwrap() as usize;
+            let en = li.byte_offset(src, e.span.end).unwrap() as usize;
+            (s, en, e.new_text.as_str())
+        })
+        .collect();
+    byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = src.to_string();
+    for (s, en, rep) in byte_edits {
+        out.replace_range(s..en, rep);
+    }
+    out
+}
+
+#[test]
+fn rename_handles_shorthand_fields_locals_trait_impls_and_tests() {
+    let path = PathBuf::from("/ws/src/lib.rs");
+    let src = r#"
+pub struct Foo {
+    pub bar: i32,
+}
+
+pub trait Greeter {
+    fn greet(&self) -> i32;
+}
+
+impl Greeter for Foo {
+    fn greet(&self) -> i32 {
+        self.bar
+    }
+}
+
+pub fn make(bar: i32) -> i32 {
+    let f = Foo { bar };
+    let Foo { mut bar } = f;
+    bar += 1;
+    let g = Foo { bar: bar };
+    g.greet() + g.bar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Foo, Greeter};
+    #[test]
+    fn t() {
+        let f = Foo { bar: 1 };
+        let _ = f.greet();
+    }
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(path.clone(), src.to_string())],
+    );
+
+    // 1. Rename field `Foo::bar` -> `count` preserves shorthand in both expr and pat.
+    let field_pos = find_pos_in(src, "pub bar: i32", "bar");
+    assert_eq!(
+        prepare_rename(&mut idx, &path, field_pos).map(|(_, n)| n),
+        Some("bar".to_string())
+    );
+    let edits = rename(&mut idx, &path, field_pos, "count").unwrap();
+    assert_eq!(edits.len(), 1);
+    let after_field = apply_edits(src, &edits[0].1);
+    assert!(after_field.contains("pub count: i32,"), "{after_field}");
+    assert!(after_field.contains("self.count"), "{after_field}");
+    assert!(
+        after_field.contains("let f = Foo { count: bar };"),
+        "{after_field}"
+    );
+    assert!(
+        after_field.contains("let Foo { count: mut bar } = f;"),
+        "{after_field}"
+    );
+    assert!(
+        after_field.contains("let g = Foo { count: bar };"),
+        "{after_field}"
+    );
+    assert!(after_field.contains("g.greet() + g.count"), "{after_field}");
+    // Test block was also updated!
+    assert!(
+        after_field.contains("let f = Foo { count: 1 };"),
+        "{after_field}"
+    );
+
+    // 2. Rename local param `bar` -> `val` turns `Foo { bar }` into `Foo { bar: val }`.
+    let param_pos = find_pos_in(src, "make(bar: i32)", "bar");
+    let edits = rename(&mut idx, &path, param_pos, "val").unwrap();
+    let after_param = apply_edits(src, &edits[0].1);
+    assert!(after_param.contains("make(val: i32)"), "{after_param}");
+    assert!(
+        after_param.contains("let f = Foo { bar: val };"),
+        "{after_param}"
+    );
+    assert!(
+        after_param.contains("let Foo { mut bar } = f;"),
+        "{after_param}"
+    );
+
+    // 3. Rename shadowed pattern binding `bar += 1` -> `n` turns `Foo { mut bar }` into `Foo { bar: mut n }`.
+    let pat_use_pos = find_pos_in(src, "bar += 1", "bar");
+    let edits = rename(&mut idx, &path, pat_use_pos, "n").unwrap();
+    let after_pat = apply_edits(src, &edits[0].1);
+    assert!(
+        after_pat.contains("let Foo { bar: mut n } = f;"),
+        "{after_pat}"
+    );
+    assert!(after_pat.contains("n += 1;"), "{after_pat}");
+    assert!(after_pat.contains("let g = Foo { bar: n };"), "{after_pat}");
+
+    // 4. Rename trait method starting from `impl Greeter for Foo` updates trait, impl, prod call, AND test call.
+    let impl_greet = find_pos_in(src, "fn greet(&self) -> i32 {", "greet");
+    let edits = rename(&mut idx, &path, impl_greet, "hello").unwrap();
+    let after_trait = apply_edits(src, &edits[0].1);
+    assert!(
+        after_trait.contains("fn hello(&self) -> i32;"),
+        "{after_trait}"
+    );
+    assert!(
+        after_trait.contains("fn hello(&self) -> i32 {"),
+        "{after_trait}"
+    );
+    assert!(after_trait.contains("g.hello() + g.bar"), "{after_trait}");
+    assert!(after_trait.contains("let _ = f.hello();"), "{after_trait}");
+
+    // 5. Reject keywords and invalid identifiers.
+    assert!(rename(&mut idx, &path, field_pos, "fn").is_err());
+    assert!(rename(&mut idx, &path, field_pos, "123").is_err());
+    assert!(prepare_rename(&mut idx, &path, find_pos_in(src, "self.bar", "self")).is_none());
 }

@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
+    let mut config = lsp::ServerConfig::default();
     let mut args = std::env::args().skip(1);
-    if let Some(arg) = args.next() {
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" | "-V" => {
                 println!("rusant {}", env!("CARGO_PKG_VERSION"));
@@ -25,11 +26,13 @@ fn main() {
                 run_bench(&dir);
                 return;
             }
+            "--exclude-tests" => config.exclude_tests = true,
+            "--include-tests" => config.exclude_tests = false,
             _ => {}
         }
     }
 
-    if let Err(err) = lsp::run_stdio() {
+    if let Err(err) = lsp::run_stdio(config) {
         eprintln!("rusant error: {err}");
         std::process::exit(1);
     }

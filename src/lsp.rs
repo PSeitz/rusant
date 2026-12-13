@@ -3,20 +3,22 @@ use std::str::FromStr;
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
-    DidSaveTextDocument, Notification as LspNotification,
+    DidChangeConfiguration, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
+    DidOpenTextDocument, DidSaveTextDocument, Notification as LspNotification,
 };
 use lsp_types::request::{
     DocumentSymbolRequest, GotoDeclaration, GotoDefinition, GotoImplementation, GotoTypeDefinition,
-    HoverRequest, References, Request as LspRequest, WorkspaceSymbolRequest,
+    HoverRequest, PrepareRenameRequest, References, Rename, Request as LspRequest,
+    WorkspaceSymbolRequest,
 };
 use lsp_types::{
     DeclarationCapability, DocumentSymbol, DocumentSymbolResponse, GotoDefinitionResponse, Hover,
     HoverContents, HoverProviderCapability, ImplementationProviderCapability, InitializeParams,
-    Location as LspLocation, MarkupContent, MarkupKind, OneOf, Position, Range, SaveOptions,
-    ServerCapabilities, SymbolInformation, SymbolKind, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions,
-    TypeDefinitionProviderCapability, Uri, WorkspaceSymbolResponse,
+    Location as LspLocation, MarkupContent, MarkupKind, OneOf, Position, PrepareRenameResponse,
+    Range, RenameOptions, SaveOptions, ServerCapabilities, SymbolInformation, SymbolKind,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    TextDocumentSyncSaveOptions, TextEdit, TypeDefinitionProviderCapability, Uri, WorkspaceEdit,
+    WorkspaceSymbolResponse,
 };
 
 use crate::index::{FileId, WorkspaceIndex};
@@ -43,15 +45,46 @@ pub fn server_capabilities() -> ServerCapabilities {
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
         ..Default::default()
     }
 }
 
-pub fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
+#[derive(Debug, Clone, Copy)]
+pub struct ServerConfig {
+    pub exclude_tests: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            exclude_tests: true,
+        }
+    }
+}
+
+fn apply_settings(config: &mut ServerConfig, val: &serde_json::Value) {
+    let flag = val
+        .pointer("/rusant/references/excludeTests")
+        .or_else(|| val.pointer("/references/excludeTests"))
+        .or_else(|| val.pointer("/excludeTests"))
+        .and_then(|v| v.as_bool());
+    if let Some(b) = flag {
+        config.exclude_tests = b;
+    }
+}
+
+pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let (connection, io_threads) = Connection::stdio();
     let init_params: InitializeParams = serde_json::from_value(
         connection.initialize(serde_json::to_value(server_capabilities())?)?,
     )?;
+    if let Some(opts) = &init_params.initialization_options {
+        apply_settings(&mut config, opts);
+    }
     let root = extract_workspace_root(&init_params)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut index = WorkspaceIndex::scan(&root);
@@ -64,9 +97,9 @@ pub fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 connection
                     .sender
-                    .send(Message::Response(handle_request(&mut index, req)))?;
+                    .send(Message::Response(handle_request(&mut index, &config, req)))?;
             }
-            Message::Notification(not) => handle_notification(&mut index, not),
+            Message::Notification(not) => handle_notification(&mut index, &mut config, not),
             Message::Response(_) => {}
         }
     }
@@ -86,8 +119,15 @@ fn extract_workspace_root(params: &InitializeParams) -> Option<PathBuf> {
         .or_else(|| params.root_path.as_ref().map(PathBuf::from))
 }
 
-fn handle_notification(index: &mut WorkspaceIndex, not: Notification) {
+fn handle_notification(index: &mut WorkspaceIndex, config: &mut ServerConfig, not: Notification) {
     match not.method.as_str() {
+        DidChangeConfiguration::METHOD => {
+            if let Ok(p) =
+                serde_json::from_value::<lsp_types::DidChangeConfigurationParams>(not.params)
+            {
+                apply_settings(config, &p.settings);
+            }
+        }
         DidOpenTextDocument::METHOD => {
             if let Ok(p) =
                 serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(not.params)
@@ -142,7 +182,7 @@ fn handle_notification(index: &mut WorkspaceIndex, not: Notification) {
     }
 }
 
-fn handle_request(index: &mut WorkspaceIndex, req: Request) -> Response {
+fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Request) -> Response {
     let id = req.id.clone();
     match req.method.as_str() {
         GotoDefinition::METHOD | GotoDeclaration::METHOD => {
@@ -160,7 +200,17 @@ fn handle_request(index: &mut WorkspaceIndex, req: Request) -> Response {
             };
             let pos = from_lsp_pos(p.text_document_position.position);
             let locs: Vec<LspLocation> = uri_to_path(&p.text_document_position.text_document.uri)
-                .map(|path| query::references(index, &path, pos, p.context.include_declaration))
+                .map(|path| {
+                    query::references(
+                        index,
+                        &path,
+                        pos,
+                        query::RefOptions {
+                            include_declaration: p.context.include_declaration,
+                            exclude_tests: config.exclude_tests,
+                        },
+                    )
+                })
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(to_lsp_location)
@@ -214,6 +264,58 @@ fn handle_request(index: &mut WorkspaceIndex, req: Request) -> Response {
                     range: info.span.map(to_lsp_range),
                 });
             ok_response(id, hover)
+        }
+        PrepareRenameRequest::METHOD => {
+            let Ok(p) = serde_json::from_value::<lsp_types::TextDocumentPositionParams>(req.params)
+            else {
+                return invalid_params(id);
+            };
+            let pos = from_lsp_pos(p.position);
+            let resp = uri_to_path(&p.text_document.uri)
+                .and_then(|path| query::prepare_rename(index, &path, pos))
+                .map(
+                    |(span, placeholder)| PrepareRenameResponse::RangeWithPlaceholder {
+                        range: to_lsp_range(span),
+                        placeholder,
+                    },
+                );
+            ok_response(id, resp)
+        }
+        Rename::METHOD => {
+            let Ok(p) = serde_json::from_value::<lsp_types::RenameParams>(req.params) else {
+                return invalid_params(id);
+            };
+            let pos = from_lsp_pos(p.text_document_position.position);
+            let Some(path) = uri_to_path(&p.text_document_position.text_document.uri) else {
+                return invalid_params(id);
+            };
+            match query::rename(index, &path, pos, &p.new_name) {
+                Ok(file_edits) => {
+                    let mut changes = std::collections::HashMap::new();
+                    for (fpath, edits) in file_edits {
+                        if let Some(uri) = path_to_uri(&fpath) {
+                            changes.insert(
+                                uri,
+                                edits
+                                    .into_iter()
+                                    .map(|e| TextEdit {
+                                        range: to_lsp_range(e.span),
+                                        new_text: e.new_text,
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                    ok_response(
+                        id,
+                        WorkspaceEdit {
+                            changes: Some(changes),
+                            ..Default::default()
+                        },
+                    )
+                }
+                Err(msg) => Response::new_err(id, ErrorCode::InvalidParams as i32, msg),
+            }
         }
         _ => Response::new_err(
             id,

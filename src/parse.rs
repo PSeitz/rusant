@@ -190,6 +190,7 @@ pub struct ModDeclInfo {
     pub mod_path: Vec<String>,
     pub name: String,
     pub path_attr: Option<String>,
+    pub is_cfg_test: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -546,6 +547,7 @@ impl<'a> Collector<'a> {
                         mod_path: self.mod_path.clone(),
                         name,
                         path_attr: extract_path_attr(m),
+                        is_cfg_test: node_is_test(m.syntax()),
                     });
                 }
             }
@@ -869,6 +871,52 @@ pub fn item_header(node: &SyntaxNode) -> String {
         }
     }
     out.trim().to_string()
+}
+
+pub fn node_is_test(node: &SyntaxNode) -> bool {
+    node.ancestors().any(|anc| {
+        anc.children()
+            .filter_map(ast::Attr::cast)
+            .any(|a| is_cfg_test(&a) || is_test_attr(&a))
+    })
+}
+
+fn is_cfg_test(attr: &ast::Attr) -> bool {
+    let Some(ast::Meta::CfgMeta(cm)) = attr.meta() else {
+        return false;
+    };
+    cm.cfg_predicate().is_some_and(|p| cfg_pred_is_test(&p))
+}
+
+fn cfg_pred_is_test(pred: &ast::CfgPredicate) -> bool {
+    match pred {
+        ast::CfgPredicate::CfgAtom(a) => {
+            a.eq_token().is_none() && a.ident_token().is_some_and(|t| t.text() == "test")
+        }
+        ast::CfgPredicate::CfgComposite(c) => {
+            c.keyword().is_none_or(|k| k.text() != "not")
+                && c.cfg_predicates().any(|p| cfg_pred_is_test(&p))
+        }
+    }
+}
+
+fn is_test_attr(attr: &ast::Attr) -> bool {
+    let Some(meta) = attr.meta() else {
+        return false;
+    };
+    let path = match meta {
+        ast::Meta::PathMeta(m) => m.path(),
+        ast::Meta::TokenTreeMeta(m) => m.path(),
+        ast::Meta::KeyValueMeta(m) => m.path(),
+        _ => return false,
+    };
+    let Some(last) = path.and_then(|p| path_segments(&p).pop()) else {
+        return false;
+    };
+    matches!(
+        last.as_str(),
+        "test" | "rstest" | "test_case" | "proptest" | "quickcheck"
+    ) || last.ends_with("_test")
 }
 
 pub fn clean_ident(raw: &str) -> String {

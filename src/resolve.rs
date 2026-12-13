@@ -264,6 +264,7 @@ impl<'a> Resolver<'a> {
         pub_only: bool,
         depth: u8,
     ) -> Vec<ResolvedItem> {
+        self.index.ensure_lazy_mod(mod_id);
         let mut out = Vec::new();
         if let Some(scope) = self.index.modules.get(mod_id) {
             for &dref in scope.items.get(name).into_iter().flatten() {
