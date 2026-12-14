@@ -63,6 +63,19 @@ vim.lsp.config("rusant", {
 vim.lsp.enable("rusant")
 ```
 
+To show inline type annotations (inlay hints) when `rusant` attaches:
+
+```lua
+vim.api.nvim_create_autocmd("LspAttach", {
+	callback = function(ev)
+		local client = vim.lsp.get_client_by_id(ev.data.client_id)
+		if client and client:supports_method("textDocument/inlayHint", ev.buf) then
+			vim.lsp.inlay_hint.enable(true, { bufnr = ev.buf })
+		end
+	end,
+})
+```
+
 ### Helix
 
 In `~/.config/helix/languages.toml`:
@@ -81,7 +94,7 @@ language-servers = ["rusant"]
 Download `rusant-<version>.vsix` from [GitHub Releases](https://github.com/PSeitz/rusant/releases) and install it:
 
 ```sh
-code --install-extension rusant-0.1.0.vsix
+code --install-extension rusant-0.2.0.vsix
 ```
 
 Or build the `.vsix` locally from `editors/vscode`:
@@ -90,7 +103,7 @@ Or build the `.vsix` locally from `editors/vscode`:
 cd editors/vscode
 npm install
 npm run package
-code --install-extension rusant-0.1.0.vsix
+code --install-extension rusant-0.2.0.vsix
 ```
 
 Disable `rust-analyzer` in workspaces where you use `rusant` to avoid duplicate navigation results.
@@ -160,7 +173,7 @@ end, {})
 
 ## Benchmark: `rusant` vs `rust-analyzer` on Quickwit
 
-Measured on Quickwit `main` (`7e8ddb7e1`, 35 crates, 703 `.rs` files) on Apple M4 Max (64 GiB RAM) comparing `rusant` against `rust-analyzer 0.3.2929-standalone` over real stdio LSP requests.
+Measured on Quickwit `main` (`7e8ddb7e1`, 35 crates, 703 `.rs` files) on Apple M4 Max (64 GiB RAM) comparing `rusant 0.2.0` against `rust-analyzer 0.3.2929-standalone` over real stdio LSP requests.
 
 Both servers opened `quickwit-search/src/leaf.rs` and resolved the same cross-crate method definition (`caching_directory.with_memory_reserver` → `quickwit-directories/src/caching_directory.rs:168`).
 
@@ -176,6 +189,7 @@ Both servers opened `quickwit-search/src/leaf.rs` and resolved the same cross-cr
 | Disk written to `target/` | **0 MiB** | **2.74 GiB** (2,807 MiB) |
 | Warm `textDocument/definition` | **4.7 ms** | **0.17 ms** |
 | Warm `textDocument/hover` | **4.5 ms** | **0.36 ms** |
+| Warm `textDocument/inlayHint` (80-line viewport) | **5.9 ms** | — |
 | Warm `textDocument/references` (`SearcherContext`) | **13.0 ms** (46 non-test / 115 all) | **6.0 ms** (119) |
 | Warm `workspace/symbol` (`"SearcherContext"`) | **0.54 ms** | **3.7 ms** |
 
