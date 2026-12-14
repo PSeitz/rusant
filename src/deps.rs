@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use serde::Deserialize;
 
 #[derive(Debug, Clone)]
-pub enum ExternalSource {
+pub enum CrateSource {
     Registry {
         pkg_name: String,
         version: String,
@@ -34,7 +34,7 @@ struct LockPackage {
 
 #[derive(Deserialize, Default)]
 struct CargoManifest {
-    package: Option<NameOnly>,
+    package: Option<ManifestPackage>,
     #[serde(flatten)]
     deps: DepTables,
     #[serde(default)]
@@ -43,7 +43,7 @@ struct CargoManifest {
 }
 
 #[derive(Deserialize)]
-struct NameOnly {
+struct ManifestPackage {
     name: String,
 }
 
@@ -73,13 +73,13 @@ enum DepSpec {
         package: Option<String>,
         path: Option<String>,
     },
-    Other(#[allow(dead_code)] serde::de::IgnoredAny),
+    Ignored(#[allow(dead_code)] serde::de::IgnoredAny),
 }
 
 #[derive(Default)]
 pub struct ExternalCrateCatalog {
-    sources: FxHashMap<String, Vec<ExternalSource>>,
-    manifest_deps: FxHashMap<String, String>,
+    sources: FxHashMap<String, Vec<CrateSource>>,
+    crate_to_package: FxHashMap<String, String>,
     cargo_home: Option<PathBuf>,
     sysroot_library: Option<Option<PathBuf>>,
 }
@@ -88,7 +88,7 @@ impl ExternalCrateCatalog {
     pub fn build(cargo_locks: &[PathBuf]) -> Self {
         let mut catalog = Self {
             sources: FxHashMap::default(),
-            manifest_deps: FxHashMap::default(),
+            crate_to_package: FxHashMap::default(),
             cargo_home: detect_cargo_home(),
             sysroot_library: None,
         };
@@ -100,20 +100,49 @@ impl ExternalCrateCatalog {
         catalog
     }
 
-    pub fn is_known(&self, crate_ident: &str) -> bool {
+    pub fn has_crate(&self, crate_ident: &str) -> bool {
         matches!(crate_ident, "std" | "core" | "alloc")
             || self.sources.contains_key(crate_ident)
-            || self.manifest_deps.contains_key(crate_ident)
+            || self.crate_to_package.contains_key(crate_ident)
     }
 
-    pub fn resolve_dir(&mut self, crate_ident: &str) -> Option<PathBuf> {
+    pub fn crate_for_path(&mut self, canon_file: &Path) -> Option<String> {
+        if let Some(sysroot) = self.sysroot_library_dir() {
+            let canon_sysroot = fs::canonicalize(&sysroot).unwrap_or(sysroot);
+            if let Ok(rel) = canon_file.strip_prefix(&canon_sysroot) {
+                let first = rel.components().next()?.as_os_str().to_str()?;
+                return match first {
+                    "std" | "core" | "alloc" => Some(first.to_string()),
+                    "stdarch" => Some("core".to_string()),
+                    _ => None,
+                };
+            }
+        }
+        let manifest = canon_file
+            .ancestors()
+            .skip(1)
+            .map(|d| d.join("Cargo.toml"))
+            .find(|p| p.is_file())?;
+        let content = fs::read_to_string(&manifest).ok()?;
+        let parsed: CargoManifest = toml::from_str(&content).ok()?;
+        let pkg_name = parsed.package?.name;
+        let crate_ident = pkg_name.replace('-', "_");
+        if !self.has_crate(&crate_ident) {
+            return None;
+        }
+        let dir = self.crate_dir(&crate_ident)?;
+        let canon_dir = fs::canonicalize(&dir).unwrap_or(dir);
+        canon_file.starts_with(&canon_dir).then_some(crate_ident)
+    }
+
+    pub fn crate_dir(&mut self, crate_ident: &str) -> Option<PathBuf> {
         if matches!(crate_ident, "std" | "core" | "alloc") {
             let dir = self.sysroot_library_dir()?.join(crate_ident);
             return dir.is_dir().then_some(dir);
         }
         if let Some(candidates) = self.sources.get(crate_ident) {
             for src in candidates.iter().rev() {
-                if let ExternalSource::Path(p) = src
+                if let CrateSource::Path(p) = src
                     && p.is_dir()
                 {
                     return Some(p.clone());
@@ -122,12 +151,12 @@ impl ExternalCrateCatalog {
             if let Some(cargo_home) = self.cargo_home.as_ref() {
                 for src in candidates.iter().rev() {
                     match src {
-                        ExternalSource::Registry { pkg_name, version } => {
+                        CrateSource::Registry { pkg_name, version } => {
                             if let Some(d) = find_registry_dir(cargo_home, pkg_name, version) {
                                 return Some(d);
                             }
                         }
-                        ExternalSource::Git {
+                        CrateSource::Git {
                             pkg_name,
                             repo_hint,
                             rev_prefix,
@@ -138,14 +167,14 @@ impl ExternalCrateCatalog {
                                 return Some(d);
                             }
                         }
-                        ExternalSource::Path(_) => {}
+                        CrateSource::Path(_) => {}
                     }
                 }
             }
         }
-        // Fallback when no `Cargo.lock` is present (e.g. spawned directly in `~/.cargo/registry/src/...`).
-        let pkg_name = self.manifest_deps.get(crate_ident)?;
-        find_latest_registry_dir(self.cargo_home.as_ref()?, pkg_name)
+        // Without `Cargo.lock` (e.g. a crate opened under `~/.cargo/registry/src/`), pick the newest cached version.
+        let pkg_name = self.crate_to_package.get(crate_ident)?;
+        find_newest_registry_dir(self.cargo_home.as_ref()?, pkg_name)
     }
 
     fn sysroot_library_dir(&mut self) -> Option<PathBuf> {
@@ -177,7 +206,7 @@ impl ExternalCrateCatalog {
                 self.sources
                     .entry(ident)
                     .or_default()
-                    .push(ExternalSource::Registry {
+                    .push(CrateSource::Registry {
                         pkg_name: pkg.name,
                         version: pkg.version,
                     });
@@ -199,7 +228,7 @@ impl ExternalCrateCatalog {
                     self.sources
                         .entry(ident)
                         .or_default()
-                        .push(ExternalSource::Git {
+                        .push(CrateSource::Git {
                             pkg_name: pkg.name,
                             repo_hint,
                             rev_prefix,
@@ -209,7 +238,7 @@ impl ExternalCrateCatalog {
         }
     }
 
-    pub fn parse_manifest(
+    pub fn register_manifest(
         &mut self,
         crate_dir: &Path,
     ) -> (Option<String>, FxHashMap<String, String>) {
@@ -233,25 +262,25 @@ impl ExternalCrateCatalog {
         for (key, spec) in all_deps {
             let (package, path) = match spec {
                 DepSpec::Detailed { package, path } => (package, path),
-                DepSpec::Other(_) => (None, None),
+                DepSpec::Ignored(_) => (None, None),
             };
-            let dep_ident = key.replace('-', "_");
+            let alias_ident = key.replace('-', "_");
             let pkg_name = package.unwrap_or(key);
-            let real_ident = pkg_name.replace('-', "_");
-            if real_ident != dep_ident {
-                aliases.insert(dep_ident.clone(), real_ident.clone());
+            let package_ident = pkg_name.replace('-', "_");
+            if package_ident != alias_ident {
+                aliases.insert(alias_ident.clone(), package_ident.clone());
             }
-            self.manifest_deps
-                .entry(real_ident.clone())
+            self.crate_to_package
+                .entry(package_ident.clone())
                 .or_insert_with(|| pkg_name.clone());
             if let Some(pv) = path {
                 let resolved = crate_dir.join(pv);
                 if resolved.is_dir() {
-                    for ident in [dep_ident, real_ident] {
+                    for ident in [alias_ident, package_ident] {
                         self.sources
                             .entry(ident)
                             .or_default()
-                            .push(ExternalSource::Path(resolved.clone()));
+                            .push(CrateSource::Path(resolved.clone()));
                     }
                 }
             }
@@ -274,44 +303,44 @@ fn find_registry_dir(cargo_home: &Path, pkg_name: &str, version: &str) -> Option
     fs::read_dir(cargo_home.join("registry/src"))
         .ok()?
         .flatten()
-        .find_map(|e| {
-            let c = e.path().join(&target);
-            c.is_dir().then_some(c)
+        .find_map(|registry_dir| {
+            let crate_dir = registry_dir.path().join(&target);
+            crate_dir.is_dir().then_some(crate_dir)
         })
 }
 
-fn find_latest_registry_dir(cargo_home: &Path, pkg_name: &str) -> Option<PathBuf> {
+fn find_newest_registry_dir(cargo_home: &Path, pkg_name: &str) -> Option<PathBuf> {
     let prefix = format!("{pkg_name}-");
-    let mut best: Option<(Vec<u32>, PathBuf)> = None;
-    for idx_dir in fs::read_dir(cargo_home.join("registry/src"))
+    let mut newest: Option<(Vec<u32>, PathBuf)> = None;
+    for registry_dir in fs::read_dir(cargo_home.join("registry/src"))
         .ok()?
         .flatten()
     {
-        let Ok(entries) = fs::read_dir(idx_dir.path()) else {
+        let Ok(dirs) = fs::read_dir(registry_dir.path()) else {
             continue;
         };
-        for e in entries.flatten() {
-            let p = e.path();
-            if !p.is_dir() {
+        for dir in dirs.flatten() {
+            let path = dir.path();
+            if !path.is_dir() {
                 continue;
             }
-            let name = e.file_name();
+            let name = dir.file_name();
             let Some(rest) = name.to_str().and_then(|s| s.strip_prefix(&prefix)) else {
                 continue;
             };
             if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 continue;
             }
-            let ver: Vec<u32> = rest
+            let version_parts: Vec<u32> = rest
                 .split(|c: char| !c.is_ascii_digit())
                 .filter_map(|part| part.parse().ok())
                 .collect();
-            if best.as_ref().is_none_or(|(b, _)| ver > *b) {
-                best = Some((ver, p));
+            if newest.as_ref().is_none_or(|(b, _)| version_parts > *b) {
+                newest = Some((version_parts, path));
             }
         }
     }
-    best.map(|(_, p)| p)
+    newest.map(|(_, p)| p)
 }
 
 fn find_git_checkout_dir(
@@ -321,14 +350,18 @@ fn find_git_checkout_dir(
     rev_prefix: &str,
 ) -> Option<PathBuf> {
     let prefix = format!("{repo_hint}-");
-    for entry in fs::read_dir(cargo_home.join("git/checkouts"))
+    for checkout_dir in fs::read_dir(cargo_home.join("git/checkouts"))
         .ok()?
         .flatten()
     {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if !checkout_dir
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&prefix)
+        {
             continue;
         }
-        let rev_dir = entry.path().join(rev_prefix);
+        let rev_dir = checkout_dir.path().join(rev_prefix);
         if !rev_dir.is_dir() {
             continue;
         }

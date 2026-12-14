@@ -21,7 +21,7 @@ use lsp_types::{
     WorkspaceSymbolResponse,
 };
 
-use crate::index::{FileId, WorkspaceIndex};
+use crate::index::{FileId, WorkspaceIndex, canonicalize_or_keep, resolve_workspace_root};
 use crate::parse::{DefKind, LineIndex, Pos, Span};
 use crate::query;
 
@@ -85,7 +85,14 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     if let Some(opts) = &init_params.initialization_options {
         apply_settings(&mut config, opts);
     }
-    let mut index = extract_workspace_root(&init_params).map(|r| WorkspaceIndex::scan(&r));
+    let mut workspaces = WorkspaceSet::default();
+    if let Some(root) = extract_workspace_root(&init_params).or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| find_project_root(&cwd))
+    }) {
+        workspaces.add_root(&root);
+    }
 
     for msg in &connection.receiver {
         match msg {
@@ -93,7 +100,8 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                 if connection.handle_shutdown(&req)? {
                     break;
                 }
-                let idx = ensure_index(&mut index, extract_doc_path(&req.params).as_deref());
+                let doc_path = request_doc_path(&req.params);
+                let idx = workspaces.for_doc(doc_path.as_deref());
                 connection
                     .sender
                     .send(Message::Response(handle_request(idx, &config, req)))?;
@@ -107,11 +115,32 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                     }
                     continue;
                 }
-                if let Some(path) = extract_doc_path(&not.params) {
-                    let idx = ensure_index(&mut index, Some(&path));
-                    handle_notification(idx, &mut config, not);
-                } else if let Some(idx) = index.as_mut() {
-                    handle_notification(idx, &mut config, not);
+                if not.method == DidChangeWatchedFiles::METHOD {
+                    if let Ok(p) =
+                        serde_json::from_value::<lsp_types::DidChangeWatchedFilesParams>(not.params)
+                    {
+                        for ev in p.changes {
+                            if let Some(path) = uri_to_path(&ev.uri)
+                                && path.extension().and_then(|e| e.to_str()) == Some("rs")
+                                && let Some(idx) = workspaces.existing_for_doc(&path)
+                            {
+                                idx.reload_from_disk(&path);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if not.method == DidCloseTextDocument::METHOD {
+                    if let Some(path) = request_doc_path(&not.params)
+                        && let Some(idx) = workspaces.existing_for_doc(&path)
+                    {
+                        idx.close_file(&path);
+                    }
+                    continue;
+                }
+                if let Some(path) = request_doc_path(&not.params) {
+                    let idx = workspaces.for_doc(Some(&path));
+                    handle_doc_notification(idx, not);
                 }
             }
             Message::Response(_) => {}
@@ -122,24 +151,88 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-fn ensure_index<'a>(
-    index: &'a mut Option<WorkspaceIndex>,
-    doc_path: Option<&Path>,
-) -> &'a mut WorkspaceIndex {
-    index.get_or_insert_with(|| {
-        let cwd = std::env::current_dir().ok();
-        let root = cwd
-            .as_deref()
-            .filter(|d| d.join("Cargo.toml").is_file())
-            .map(Path::to_path_buf)
-            .or_else(|| doc_path.and_then(find_root_from_file))
-            .or(cwd)
-            .unwrap_or_else(|| PathBuf::from("."));
-        WorkspaceIndex::scan(&root)
-    })
+#[derive(Default)]
+struct WorkspaceSet {
+    workspaces: Vec<WorkspaceIndex>,
+    active: Option<usize>,
 }
 
-fn extract_doc_path(params: &serde_json::Value) -> Option<PathBuf> {
+impl WorkspaceSet {
+    fn add_root(&mut self, root: &Path) -> usize {
+        let resolved = resolve_workspace_root(&canonicalize_or_keep(root));
+        if let Some(idx) = self.workspaces.iter().position(|w| w.root == resolved) {
+            return idx;
+        }
+        self.workspaces.push(WorkspaceIndex::scan(&resolved));
+        self.workspaces.len() - 1
+    }
+
+    fn find_existing(&self, canon: &Path) -> Option<usize> {
+        // Prefer the most specific workspace root containing this file.
+        if let Some((idx, _)) = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| canon.starts_with(&w.root))
+            .max_by_key(|(_, w)| w.root.as_os_str().len())
+        {
+            return Some(idx);
+        }
+        // Otherwise reuse a workspace that already loaded this file (e.g. a dependency or stdlib).
+        self.workspaces
+            .iter()
+            .position(|w| w.has_indexed_file(canon))
+    }
+
+    fn existing_for_doc(&mut self, doc_path: &Path) -> Option<&mut WorkspaceIndex> {
+        let canon = canonicalize_or_keep(doc_path);
+        let idx = self.find_existing(&canon)?;
+        Some(&mut self.workspaces[idx])
+    }
+
+    fn for_doc(&mut self, doc_path: Option<&Path>) -> &mut WorkspaceIndex {
+        if let Some(path) = doc_path {
+            let canon = canonicalize_or_keep(path);
+            let idx = if let Some(existing) = self.find_existing(&canon) {
+                existing
+            } else if let Some(connected) = self.connect_to_existing(&canon) {
+                connected
+            } else {
+                let raw_root = find_project_root(&canon)
+                    .or_else(|| canon.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                self.add_root(&raw_root)
+            };
+            self.active = Some(idx);
+            return &mut self.workspaces[idx];
+        }
+
+        if let Some(idx) = self.active {
+            return &mut self.workspaces[idx];
+        }
+        if self.workspaces.is_empty() {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let root = find_project_root(&cwd).unwrap_or(cwd);
+            self.add_root(&root);
+        }
+        self.active = Some(0);
+        &mut self.workspaces[0]
+    }
+
+    fn connect_to_existing(&mut self, canon: &Path) -> Option<usize> {
+        // Check the active workspace first, then the remaining workspaces in order.
+        let order: Vec<usize> = self
+            .active
+            .into_iter()
+            .chain((0..self.workspaces.len()).filter(|&i| Some(i) != self.active))
+            .collect();
+        order
+            .into_iter()
+            .find(|&i| self.workspaces[i].connect_external_file(canon))
+    }
+}
+
+fn request_doc_path(params: &serde_json::Value) -> Option<PathBuf> {
     let uri_str = params
         .pointer("/textDocument/uri")
         .and_then(|v| v.as_str())?;
@@ -147,7 +240,7 @@ fn extract_doc_path(params: &serde_json::Value) -> Option<PathBuf> {
     uri_to_path(&uri)
 }
 
-fn find_root_from_file(path: &Path) -> Option<PathBuf> {
+fn find_project_root(path: &Path) -> Option<PathBuf> {
     let start = if path.is_dir() { path } else { path.parent()? };
     for dir in start.ancestors() {
         if dir.join("Cargo.toml").is_file() {
@@ -159,7 +252,7 @@ fn find_root_from_file(path: &Path) -> Option<PathBuf> {
             return Some(dir.to_path_buf());
         }
     }
-    Some(start.to_path_buf())
+    None
 }
 
 #[allow(deprecated)]
@@ -173,15 +266,8 @@ fn extract_workspace_root(params: &InitializeParams) -> Option<PathBuf> {
         .or_else(|| params.root_path.as_ref().map(PathBuf::from))
 }
 
-fn handle_notification(index: &mut WorkspaceIndex, config: &mut ServerConfig, not: Notification) {
+fn handle_doc_notification(index: &mut WorkspaceIndex, not: Notification) {
     match not.method.as_str() {
-        DidChangeConfiguration::METHOD => {
-            if let Ok(p) =
-                serde_json::from_value::<lsp_types::DidChangeConfigurationParams>(not.params)
-            {
-                apply_settings(config, &p.settings);
-            }
-        }
         DidOpenTextDocument::METHOD => {
             if let Ok(p) =
                 serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(not.params)
@@ -199,14 +285,6 @@ fn handle_notification(index: &mut WorkspaceIndex, config: &mut ServerConfig, no
                 index.set_file_text(&path, ch.text);
             }
         }
-        DidCloseTextDocument::METHOD => {
-            if let Ok(p) =
-                serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(not.params)
-                && let Some(path) = uri_to_path(&p.text_document.uri)
-            {
-                index.close_file(&path);
-            }
-        }
         DidSaveTextDocument::METHOD => {
             if let Ok(p) =
                 serde_json::from_value::<lsp_types::DidSaveTextDocumentParams>(not.params)
@@ -215,20 +293,7 @@ fn handle_notification(index: &mut WorkspaceIndex, config: &mut ServerConfig, no
                 if let Some(text) = p.text {
                     index.set_file_text(&path, text);
                 } else {
-                    index.reload_file_from_disk(&path);
-                }
-            }
-        }
-        DidChangeWatchedFiles::METHOD => {
-            if let Ok(p) =
-                serde_json::from_value::<lsp_types::DidChangeWatchedFilesParams>(not.params)
-            {
-                for ev in p.changes {
-                    if let Some(path) = uri_to_path(&ev.uri)
-                        && path.extension().and_then(|e| e.to_str()) == Some("rs")
-                    {
-                        index.reload_file_from_disk(&path);
-                    }
+                    index.reload_from_disk(&path);
                 }
             }
         }
@@ -259,7 +324,7 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
                         index,
                         &path,
                         pos,
-                        query::RefOptions {
+                        query::ReferenceOptions {
                             include_declaration: p.context.include_declaration,
                             exclude_tests: config.exclude_tests,
                         },
@@ -310,12 +375,12 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
             let pos = from_lsp_pos(p.text_document_position_params.position);
             let hover = uri_to_path(&p.text_document_position_params.text_document.uri)
                 .and_then(|path| query::hover(index, &path, pos))
-                .map(|info| Hover {
+                .map(|content| Hover {
                     contents: HoverContents::Markup(MarkupContent {
                         kind: MarkupKind::Markdown,
-                        value: info.markdown,
+                        value: content.markdown,
                     }),
-                    range: info.span.map(to_lsp_range),
+                    range: content.span.map(to_lsp_range),
                 });
             ok_response(id, hover)
         }

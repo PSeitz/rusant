@@ -2,12 +2,12 @@ use ra_ap_syntax::ast::{self, HasArgList, HasGenericArgs, HasLoopBody, RangeItem
 use ra_ap_syntax::{AstNode, Edition, SourceFile};
 
 use crate::index::{DefRef, ModId};
-use crate::parse::{DefKind, PrimTy, clean_ident, path_segments};
-use crate::resolve::{Namespace, ResolvedItem, lang_item, resolve_path, resolve_path_no_prelude};
-use crate::ty::infer::InferCtx;
+use crate::parse::{DefKind, PrimTy, path_segments, strip_raw_ident};
+use crate::resolve::{Namespace, ResolvedItem, core_trait, resolve_path, resolve_path_no_prelude};
+use crate::ty::infer::BodyInferer;
 use crate::ty::{FnSig, Ty};
 
-impl<'a> InferCtx<'a> {
+impl<'a> BodyInferer<'a> {
     pub(crate) fn infer_block(&mut self, block: &ast::BlockExpr, expected: Option<&Ty>) -> Ty {
         self.push_scope();
         let mut last = Ty::unit();
@@ -131,7 +131,7 @@ impl<'a> InferCtx<'a> {
                 let iter_ty = fe
                     .iterable()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                let item_ty = self.project_lang(iter_ty, "IntoIterator", Vec::new(), "Item");
+                let item_ty = self.project_core_trait(iter_ty, "IntoIterator", Vec::new(), "Item");
                 self.push_scope();
                 if let Some(p) = fe.pat() {
                     self.bind_pat(&p, &item_ty);
@@ -144,11 +144,11 @@ impl<'a> InferCtx<'a> {
             }
             ast::Expr::TryExpr(te) => {
                 let norm = te.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                self.project_lang(norm, "Try", Vec::new(), "Output")
+                self.project_core_trait(norm, "Try", Vec::new(), "Output")
             }
             ast::Expr::AwaitExpr(ae) => {
                 let norm = ae.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                self.project_lang(norm, "Future", Vec::new(), "Output")
+                self.project_core_trait(norm, "Future", Vec::new(), "Output")
             }
             ast::Expr::IndexExpr(ie) => self.infer_index_expr(ie),
             ast::Expr::RangeExpr(re) => self.infer_range_expr(re),
@@ -204,7 +204,7 @@ impl<'a> InferCtx<'a> {
         })
     }
 
-    fn with_synth_parse<R>(
+    fn parse_macro_snippet<R>(
         &mut self,
         prefix: &str,
         inner: &str,
@@ -234,11 +234,11 @@ impl<'a> InferCtx<'a> {
             .path()
             .and_then(|p| p.segment())
             .and_then(|s| s.name_ref())
-            .map(|n| clean_ident(&n.text()));
+            .map(|n| strip_raw_ident(&n.text()));
 
         if mname.as_deref() == Some("vec") {
             let elem_ty =
-                self.with_synth_parse("fn _(){let _=[", inner, "];}", start, |this, sf| {
+                self.parse_macro_snippet("fn _(){let _=[", inner, "];}", start, |this, sf| {
                     sf.syntax()
                         .descendants()
                         .find_map(ast::ArrayExpr::cast)
@@ -262,7 +262,7 @@ impl<'a> InferCtx<'a> {
             });
         }
 
-        let arg_tys = self.with_synth_parse("fn _(){_m(", inner, ");}", start, |this, sf| {
+        let arg_tys = self.parse_macro_snippet("fn _(){_m(", inner, ");}", start, |this, sf| {
             sf.syntax()
                 .descendants()
                 .find_map(ast::CallExpr::cast)
@@ -339,7 +339,7 @@ impl<'a> InferCtx<'a> {
         }
         let turbofish = self.lower_generic_args(path.segment().and_then(|s| s.generic_arg_list()));
         if let Some((sig, item)) = self.resolve_callable_path(&path) {
-            self.record_res(pr, item.clone());
+            self.set_resolution(pr, item.clone());
             return match item {
                 ResolvedItem::Def(d) => self.value_type_for_def(d, &turbofish),
                 _ => Ty::Fn {
@@ -353,7 +353,7 @@ impl<'a> InferCtx<'a> {
             .into_iter()
             .next()
         {
-            self.record_res(pr, item.clone());
+            self.set_resolution(pr, item.clone());
             if let ResolvedItem::Def(d) = item {
                 return self.value_type_for_def(d, &turbofish);
             }
@@ -371,7 +371,7 @@ impl<'a> InferCtx<'a> {
             let segs = path_segments(&path);
             let is_local = segs.len() == 1 && self.lookup_local(&segs[0]).is_some();
             if !is_local && let Some((sig, item)) = self.resolve_callable_path(&path) {
-                self.record_res(pe.syntax().text_range(), item);
+                self.set_resolution(pe.syntax().text_range(), item);
                 self.infer_call_args(&sig, ce.arg_list());
                 let ret = self.normalize(&sig.ret);
                 if let Some(exp) = expected {
@@ -385,15 +385,15 @@ impl<'a> InferCtx<'a> {
             Ty::Fn { params, ret, .. } => (params.clone(), (**ret).clone()),
             _ => {
                 let fts = [
-                    lang_item(self.index, "FnOnce"),
-                    lang_item(self.index, "FnMut"),
-                    lang_item(self.index, "Fn"),
+                    core_trait(self.index, "FnOnce"),
+                    core_trait(self.index, "FnMut"),
+                    core_trait(self.index, "Fn"),
                 ];
                 fts.into_iter()
                     .flatten()
                     .find_map(|ft| {
                         let m = self.solver().find_trait_impl(&norm_callee, ft, &[], 0)?;
-                        Some(self.fn_parts_from_bound(&m.trait_args, &m.assoc_overrides))
+                        Some(self.fn_sig_from_trait_bound(&m.trait_args, &m.assoc_bindings))
                     })
                     .unwrap_or((Vec::new(), Ty::Unknown))
             }
@@ -424,7 +424,7 @@ impl<'a> InferCtx<'a> {
         let mres = self.solver().resolve_assoc_fn(
             &mod_id,
             &norm_recv,
-            &clean_ident(&nr.text()),
+            &strip_raw_ident(&nr.text()),
             &turbofish,
             true,
             &mut cached,
@@ -437,7 +437,7 @@ impl<'a> InferCtx<'a> {
             }
             return Ty::Unknown;
         };
-        self.record_res(nr.syntax().text_range(), ResolvedItem::Def(mres.def));
+        self.set_resolution(nr.syntax().text_range(), ResolvedItem::Def(mres.def));
         self.infer_call_args(&mres.sig, mc.arg_list());
         let ret = self.normalize(&mres.sig.ret);
         if let Some(exp) = expected {
@@ -453,12 +453,12 @@ impl<'a> InferCtx<'a> {
         };
         let Some(fres) = self
             .solver()
-            .resolve_field_access(&norm_recv, &clean_ident(&nr.text()))
+            .resolve_field_access(&norm_recv, &strip_raw_ident(&nr.text()))
         else {
             return Ty::Unknown;
         };
         if let Some(fd) = fres.def {
-            self.record_res(nr.syntax().text_range(), ResolvedItem::Def(fd));
+            self.set_resolution(nr.syntax().text_range(), ResolvedItem::Def(fd));
         }
         fres.ty
     }
@@ -498,7 +498,7 @@ impl<'a> InferCtx<'a> {
             }
             return Ty::Unknown;
         };
-        self.record_res(path.syntax().text_range(), ResolvedItem::Def(target_def));
+        self.set_resolution(path.syntax().text_range(), ResolvedItem::Def(target_def));
         if self.index.get_def(target_def).kind == DefKind::TypeAlias
             && let Ty::Adt { def, .. } = self.lower_path(&path)
         {
@@ -518,7 +518,7 @@ impl<'a> InferCtx<'a> {
         if let Some(fl) = re.record_expr_field_list() {
             for field in fl.fields() {
                 let (fname, nr) = if let Some(nr) = field.name_ref() {
-                    (clean_ident(&nr.text()), Some(nr.syntax().text_range()))
+                    (strip_raw_ident(&nr.text()), Some(nr.syntax().text_range()))
                 } else if let Some(ast::Expr::PathExpr(pe)) = field.expr()
                     && let Some(p) = pe.path()
                 {
@@ -551,7 +551,7 @@ impl<'a> InferCtx<'a> {
         match pe.op_kind() {
             Some(ast::UnaryOp::Deref) => match self.infer_expr(&inner, None) {
                 Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => *inner,
-                other => self.project_lang(other, "Deref", Vec::new(), "Target"),
+                other => self.project_core_trait(other, "Deref", Vec::new(), "Target"),
             },
             Some(ast::UnaryOp::Not | ast::UnaryOp::Neg) => self.infer_expr(&inner, expected),
             None => self.infer_expr(&inner, None),
@@ -668,14 +668,14 @@ impl<'a> InferCtx<'a> {
         self.normalize(&res)
     }
 
-    fn project_lang(
+    fn project_core_trait(
         &mut self,
         self_ty: Ty,
         trait_name: &str,
         trait_args: Vec<Ty>,
         assoc: &str,
     ) -> Ty {
-        let Some(trait_def) = lang_item(self.index, trait_name) else {
+        let Some(trait_def) = core_trait(self.index, trait_name) else {
             return Ty::Unknown;
         };
         let norm = self.normalize(&Ty::Projection {
@@ -701,7 +701,7 @@ impl<'a> InferCtx<'a> {
         }
         let norm_idx = self.normalize(&idx_ty);
         for step in self.solver().autoderef_chain(&base_ty) {
-            let out = self.project_lang(step, "Index", vec![norm_idx.clone()], "Output");
+            let out = self.project_core_trait(step, "Index", vec![norm_idx.clone()], "Output");
             if !out.is_unknown() {
                 return out;
             }

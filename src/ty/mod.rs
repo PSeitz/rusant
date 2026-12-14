@@ -310,15 +310,15 @@ fn format_bounds(bounds: &[TraitBound], index: &WorkspaceIndex) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VarKind {
+enum InferVarKind {
     General,
     Int,
     Float,
 }
 
 #[derive(Debug, Clone)]
-enum VarState {
-    Unbound(VarKind),
+enum InferVar {
+    Unbound(InferVarKind),
     Bound(Ty),
 }
 
@@ -329,8 +329,8 @@ pub struct Snapshot {
 
 #[derive(Default)]
 pub struct UnifyTable {
-    vars: Vec<VarState>,
-    undo: Vec<(usize, VarState)>,
+    vars: Vec<InferVar>,
+    undo: Vec<(usize, InferVar)>,
 }
 
 impl UnifyTable {
@@ -338,22 +338,22 @@ impl UnifyTable {
         Self::default()
     }
 
-    fn alloc(&mut self, kind: VarKind) -> Ty {
+    fn alloc(&mut self, kind: InferVarKind) -> Ty {
         let id = self.vars.len() as u32;
-        self.vars.push(VarState::Unbound(kind));
+        self.vars.push(InferVar::Unbound(kind));
         Ty::Infer(id)
     }
 
     pub fn new_var(&mut self) -> Ty {
-        self.alloc(VarKind::General)
+        self.alloc(InferVarKind::General)
     }
 
     pub fn new_int_var(&mut self) -> Ty {
-        self.alloc(VarKind::Int)
+        self.alloc(InferVarKind::Int)
     }
 
     pub fn new_float_var(&mut self) -> Ty {
-        self.alloc(VarKind::Float)
+        self.alloc(InferVarKind::Float)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -373,19 +373,19 @@ impl UnifyTable {
 
     fn bind(&mut self, id: u32, ty: Ty) {
         let idx = id as usize;
-        let prev = std::mem::replace(&mut self.vars[idx], VarState::Bound(ty));
+        let prev = std::mem::replace(&mut self.vars[idx], InferVar::Bound(ty));
         self.undo.push((idx, prev));
     }
 
-    fn var_kind(&self, id: u32) -> VarKind {
+    fn var_kind(&self, id: u32) -> InferVarKind {
         match self.vars.get(id as usize) {
-            Some(VarState::Unbound(k)) => *k,
-            _ => VarKind::General,
+            Some(InferVar::Unbound(k)) => *k,
+            _ => InferVarKind::General,
         }
     }
 
     pub fn is_int_var(&self, ty: &Ty) -> bool {
-        matches!(self.resolve_shallow(ty), Ty::Infer(id) if self.var_kind(id) == VarKind::Int)
+        matches!(self.resolve_shallow(ty), Ty::Infer(id) if self.var_kind(id) == InferVarKind::Int)
     }
 
     pub fn resolve_shallow(&self, ty: &Ty) -> Ty {
@@ -393,7 +393,7 @@ impl UnifyTable {
         for _ in 0..32 {
             let Ty::Infer(id) = cur else { return cur };
             match self.vars.get(id as usize) {
-                Some(VarState::Bound(next)) => cur = next.clone(),
+                Some(InferVar::Bound(next)) => cur = next.clone(),
                 _ => return cur,
             }
         }
@@ -404,8 +404,8 @@ impl UnifyTable {
         self.resolve_deep_inner(ty, false, 0)
     }
 
-    /// Resolve all bound variables; default remaining int -> `i32`, float -> `f64`, general -> `Unknown`.
-    pub fn finalize(&self, ty: &Ty) -> Ty {
+    /// Resolve all bound variables; replace unbound int -> `i32`, float -> `f64`, general -> `Unknown`.
+    pub fn resolve_with_defaults(&self, ty: &Ty) -> Ty {
         self.resolve_deep_inner(ty, true, 0)
     }
 
@@ -419,9 +419,9 @@ impl UnifyTable {
                 Ty::Infer(id)
             } else {
                 match self.var_kind(id) {
-                    VarKind::Int => Ty::Primitive(PrimTy::I32),
-                    VarKind::Float => Ty::Primitive(PrimTy::F64),
-                    VarKind::General => Ty::Unknown,
+                    InferVarKind::Int => Ty::Primitive(PrimTy::I32),
+                    InferVarKind::Float => Ty::Primitive(PrimTy::F64),
+                    InferVarKind::General => Ty::Unknown,
                 }
             };
         }
@@ -439,12 +439,12 @@ impl UnifyTable {
         t.any_child(&mut |child| self.occurs(id, child, depth + 1))
     }
 
-    /// Lenient unification for local type inference (`Unknown` and `Never` succeed).
+    /// Lenient unification for local type inference (`Unknown` and `Never` unify with any type).
     pub fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
         self.unify_inner(a, b, false, 0)
     }
 
-    /// Strict unification for trait/inherent impl matching (`Unknown` does NOT match).
+    /// Strict unification for trait and inherent impl matching (requires concrete structure).
     pub fn unify_strict(&mut self, a: &Ty, b: &Ty) -> bool {
         self.unify_inner(a, b, true, 0)
     }
@@ -454,11 +454,11 @@ impl UnifyTable {
         if let Ty::Infer(id2) = other {
             let k2 = self.var_kind(id2);
             return match (k1, k2) {
-                (_, VarKind::General) => {
+                (_, InferVarKind::General) => {
                     self.bind(id2, Ty::Infer(id));
                     true
                 }
-                (VarKind::General, _) => {
+                (InferVarKind::General, _) => {
                     self.bind(id, other);
                     true
                 }
@@ -470,9 +470,9 @@ impl UnifyTable {
             };
         }
         let ok = match k1 {
-            VarKind::General => true,
-            VarKind::Int => matches!(other, Ty::Primitive(p) if p.is_integer()),
-            VarKind::Float => matches!(other, Ty::Primitive(p) if p.is_float()),
+            InferVarKind::General => true,
+            InferVarKind::Int => matches!(other, Ty::Primitive(p) if p.is_integer()),
+            InferVarKind::Float => matches!(other, Ty::Primitive(p) if p.is_float()),
         };
         if ok && !self.occurs(id, &other, 0) {
             self.bind(id, other);

@@ -3,10 +3,12 @@ use ra_ap_syntax::ast::{self, HasAttrs, HasGenericParams, HasName, HasTypeBounds
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::index::{DefRef, ImplRef, ModId, WorkspaceIndex};
-use crate::parse::{DefKind, PrimTy, TypeHead, clean_ident, extract_derive_paths, path_segments};
-use crate::resolve::{Namespace, ResolvedItem, in_scope_traits, lang_item, resolve_path};
+use crate::parse::{
+    DefKind, PrimTy, TypeHead, extract_derive_paths, path_segments, strip_raw_ident,
+};
+use crate::resolve::{Namespace, ResolvedItem, core_trait, in_scope_traits, resolve_path};
 use crate::ty::lower::{
-    BoundSubject, FnSig, LoweringCtx, bound_types, def_generics, generic_bounds,
+    BoundSubject, FnSig, LowerScope, bound_types, def_generics, generic_bounds,
 };
 use crate::ty::{Solver, TraitBound, Ty};
 
@@ -15,28 +17,30 @@ pub struct MatchedImpl {
     pub impl_ref: Option<ImplRef>,
     pub trait_args: Vec<Ty>,
     pub impl_bindings: FxHashMap<String, Ty>,
-    pub assoc_overrides: Vec<(String, Ty)>,
+    pub assoc_bindings: Vec<(String, Ty)>,
+}
+
+impl MatchedImpl {
+    fn without_block(trait_args: Vec<Ty>, assoc_bindings: Vec<(String, Ty)>) -> Self {
+        Self {
+            impl_ref: None,
+            trait_args,
+            impl_bindings: FxHashMap::default(),
+            assoc_bindings,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
-pub struct MethodResolution {
+pub struct ResolvedAssocFn {
     pub def: DefRef,
     pub sig: FnSig,
 }
 
 #[derive(Debug, Clone)]
-pub struct FieldResolution {
+pub struct ResolvedField {
     pub def: Option<DefRef>,
     pub ty: Ty,
-}
-
-fn synthetic_match(trait_args: Vec<Ty>, assoc_overrides: Vec<(String, Ty)>) -> MatchedImpl {
-    MatchedImpl {
-        impl_ref: None,
-        trait_args,
-        impl_bindings: FxHashMap::default(),
-        assoc_overrides,
-    }
 }
 
 impl<'a> Solver<'a> {
@@ -52,10 +56,10 @@ impl<'a> Solver<'a> {
             if supers.is_empty() {
                 continue;
             }
-            let mut ctx = LoweringCtx::new(self.index.def_mod_id(cur_def));
-            ctx.bind_generics(self.table, t_node.generic_param_list().as_ref(), &cur_args);
+            let mut scope = LowerScope::new(self.index.def_mod_id(cur_def));
+            scope.bind_generics(self.table, t_node.generic_param_list().as_ref(), &cur_args);
             for st in &supers {
-                if let Some(tb) = self.lower_trait_bound(&ctx, st, 0)
+                if let Some(tb) = self.lower_trait_bound(&scope, st, 0)
                     && visited.insert(tb.trait_def)
                 {
                     queue.push((tb.trait_def, tb.args.clone()));
@@ -66,7 +70,7 @@ impl<'a> Solver<'a> {
         out
     }
 
-    fn ensure_builtins(&mut self, ty: &Ty) {
+    fn load_builtin_crates(&mut self, ty: &Ty) {
         match ty.strip_refs() {
             Ty::Slice(_) | Ty::Array(_) | Ty::Primitive(PrimTy::STR) => {
                 self.index.ensure_external_crate("core");
@@ -93,7 +97,7 @@ impl<'a> Solver<'a> {
         if matches!(self_ty, Ty::Unknown | Ty::Infer(_) | Ty::Never) {
             return None;
         }
-        self.ensure_builtins(&self_ty);
+        self.load_builtin_crates(&self_ty);
 
         if let Ty::RigidParam { bounds, .. } | Ty::Opaque { bounds, .. } = &self_ty {
             for b in bounds.clone() {
@@ -107,7 +111,7 @@ impl<'a> Solver<'a> {
                         .zip(&cand.args)
                         .all(|(a, b)| self.table.unify_strict(a, b))
                     {
-                        return Some(synthetic_match(cand.args, cand.assoc_bindings));
+                        return Some(MatchedImpl::without_block(cand.args, cand.assoc_bindings));
                     }
                     self.table.rollback(snap);
                 }
@@ -117,7 +121,7 @@ impl<'a> Solver<'a> {
         if let Ty::Fn { params, ret, .. } = &self_ty
             && ["FnOnce", "FnMut", "Fn"]
                 .iter()
-                .any(|k| lang_item(self.index, k) == Some(trait_def))
+                .any(|k| core_trait(self.index, k) == Some(trait_def))
         {
             let tuple = Ty::Tuple(params.clone());
             let snap = self.table.snapshot();
@@ -125,7 +129,7 @@ impl<'a> Solver<'a> {
                 .first()
                 .is_none_or(|w| self.table.unify_strict(w, &tuple))
             {
-                return Some(synthetic_match(
+                return Some(MatchedImpl::without_block(
                     vec![tuple],
                     vec![("Output".into(), (**ret).clone())],
                 ));
@@ -136,7 +140,7 @@ impl<'a> Solver<'a> {
         if let Ty::Adt { def, .. } = &self_ty
             && self.matches_derive(*def, trait_def)
         {
-            return Some(synthetic_match(trait_args.to_vec(), Vec::new()));
+            return Some(MatchedImpl::without_block(trait_args.to_vec(), Vec::new()));
         }
 
         let trait_name = self.index.get_def(trait_def).name.clone();
@@ -222,11 +226,11 @@ impl<'a> Solver<'a> {
         let (gpl, wc) = (imp_node.generic_param_list(), imp_node.where_clause());
 
         let snap = self.table.snapshot();
-        let mut ctx = LoweringCtx::new(self.index.impl_mod_id(iref));
-        ctx.bind_generics(self.table, gpl.as_ref(), &[]);
-        ctx.record_ast_bounds(gpl.as_ref(), wc.as_ref());
+        let mut scope = LowerScope::new(self.index.impl_mod_id(iref));
+        scope.bind_generics(self.table, gpl.as_ref(), &[]);
+        scope.add_param_bounds(gpl.as_ref(), wc.as_ref());
 
-        let Some(bound) = self.lower_trait_bound(&ctx, &imp_trait, 0) else {
+        let Some(bound) = self.lower_trait_bound(&scope, &imp_trait, 0) else {
             self.table.rollback(snap);
             return None;
         };
@@ -234,13 +238,13 @@ impl<'a> Solver<'a> {
             self.table.rollback(snap);
             return None;
         }
-        let lowered_self = self.lower_ty(&ctx, &imp_self);
+        let lowered_self = self.lower_ty(&scope, &imp_self);
         if !self.table.unify_strict(&lowered_self, self_ty)
             || !trait_args
                 .iter()
                 .zip(&bound.args)
                 .all(|(w, g)| self.table.unify_strict(w, g))
-            || !self.check_impl_bounds(&ctx, gpl.as_ref(), wc.as_ref(), depth + 1)
+            || !self.check_impl_bounds(&scope, gpl.as_ref(), wc.as_ref(), depth + 1)
         {
             self.table.rollback(snap);
             return None;
@@ -248,14 +252,14 @@ impl<'a> Solver<'a> {
         Some(MatchedImpl {
             impl_ref: Some(iref),
             trait_args: bound.args,
-            impl_bindings: ctx.params,
-            assoc_overrides: bound.assoc_bindings,
+            impl_bindings: scope.params,
+            assoc_bindings: bound.assoc_bindings,
         })
     }
 
     fn check_impl_bounds(
         &mut self,
-        ctx: &LoweringCtx,
+        scope: &LowerScope,
         gpl: Option<&ast::GenericParamList>,
         wc: Option<&ast::WhereClause>,
         depth: u8,
@@ -265,18 +269,18 @@ impl<'a> Solver<'a> {
         }
         for (subj, bs) in generic_bounds(gpl, wc) {
             let subject = match subj {
-                BoundSubject::Param(name) => match ctx.params.get(&name) {
+                BoundSubject::Param(name) => match scope.params.get(&name) {
                     Some(t) => t.clone(),
                     None => continue,
                 },
-                BoundSubject::Type(ty) => self.lower_ty(ctx, &ty),
+                BoundSubject::Type(ty) => self.lower_ty(scope, &ty),
             };
             let resolved = self.table.resolve_shallow(&subject);
             if matches!(resolved, Ty::Infer(_) | Ty::Unknown) {
                 continue;
             }
             for b in bs {
-                let Some(tb) = self.lower_trait_bound(ctx, &b, 0) else {
+                let Some(tb) = self.lower_trait_bound(scope, &b, 0) else {
                     continue;
                 };
                 if is_builtin_marker_trait(self.index, tb.trait_def) {
@@ -293,7 +297,7 @@ impl<'a> Solver<'a> {
                     return false;
                 };
                 for (k, want) in &tb.assoc_bindings {
-                    if let Some((_, got)) = matched.assoc_overrides.iter().find(|(ak, _)| ak == k) {
+                    if let Some((_, got)) = matched.assoc_bindings.iter().find(|(ak, _)| ak == k) {
                         self.table.unify(want, got);
                     }
                 }
@@ -310,14 +314,14 @@ impl<'a> Solver<'a> {
         depth: u8,
     ) -> Option<MatchedImpl> {
         let trait_name = self.index.get_def(trait_def).name.clone();
-        let entries = self.index.assoc_bounds_by_trait.get(&trait_name)?.clone();
+        let bounded_assocs = self.index.assoc_bounds_by_trait.get(&trait_name)?.clone();
         let want_name = self_ty.head(self.index).and_then(|h| match h {
             TypeHead::Named(n) => Some(n),
             TypeHead::Primitive(p) => Some(p.as_str().to_string()),
             _ => None,
         });
 
-        for (owner_trait, assoc_name) in entries {
+        for (owner_trait, assoc_name) in bounded_assocs {
             let owner_name = self.index.get_def(owner_trait).name.clone();
             let Some(impls) = self.index.impls_by_trait.get(&owner_name).cloned() else {
                 continue;
@@ -340,7 +344,7 @@ impl<'a> Solver<'a> {
                     tr_gpl = tr_node.generic_param_list();
                     let bound_asts = trait_assoc_bound_asts(&tr_node, &assoc_name);
                     let snap = self.table.snapshot();
-                    let mut probe = LoweringCtx::new(owner_mod.clone());
+                    let mut probe = LowerScope::new(owner_mod.clone());
                     probe.bind_generics(self.table, tr_gpl.as_ref(), &[]);
                     let found = bound_asts.into_iter().find(|t| {
                         self.lower_trait_bound(&probe, t, 0)
@@ -361,9 +365,9 @@ impl<'a> Solver<'a> {
                 };
 
                 let snap = self.table.snapshot();
-                let mut imp_ctx = LoweringCtx::new(self.index.impl_mod_id(iref));
-                imp_ctx.bind_generics(self.table, imp_node.generic_param_list().as_ref(), &[]);
-                let Some(imp_tb) = self.lower_trait_bound(&imp_ctx, &imp_trait, 0) else {
+                let mut imp_scope = LowerScope::new(self.index.impl_mod_id(iref));
+                imp_scope.bind_generics(self.table, imp_node.generic_param_list().as_ref(), &[]);
+                let Some(imp_tb) = self.lower_trait_bound(&imp_scope, &imp_trait, 0) else {
                     self.table.rollback(snap);
                     continue;
                 };
@@ -371,17 +375,17 @@ impl<'a> Solver<'a> {
                     self.table.rollback(snap);
                     continue;
                 }
-                let lowered_assoc = self.lower_ty(&imp_ctx, &assoc_ast);
+                let lowered_assoc = self.lower_ty(&imp_scope, &assoc_ast);
                 if !self.table.unify_strict(&lowered_assoc, self_ty) {
                     self.table.rollback(snap);
                     continue;
                 }
-                let lowered_self = self.lower_ty(&imp_ctx, &imp_self);
-                let mut tr_ctx = LoweringCtx::new(owner_mod.clone());
-                tr_ctx.self_ty = Some(lowered_self.clone());
-                tr_ctx.trait_context = Some((owner_trait, imp_tb.args.clone()));
-                tr_ctx.bind_generics(self.table, tr_gpl.as_ref(), &imp_tb.args);
-                let Some(resolved) = self.lower_trait_bound(&tr_ctx, &bound_ty_ast, 0) else {
+                let lowered_self = self.lower_ty(&imp_scope, &imp_self);
+                let mut tr_scope = LowerScope::new(owner_mod.clone());
+                tr_scope.self_ty = Some(lowered_self.clone());
+                tr_scope.trait_context = Some((owner_trait, imp_tb.args.clone()));
+                tr_scope.bind_generics(self.table, tr_gpl.as_ref(), &imp_tb.args);
+                let Some(resolved) = self.lower_trait_bound(&tr_scope, &bound_ty_ast, 0) else {
                     self.table.rollback(snap);
                     continue;
                 };
@@ -389,12 +393,12 @@ impl<'a> Solver<'a> {
                     .args
                     .iter()
                     .map(|a| {
-                        self.subst_impl_projs(
+                        self.substitute_impl_projections(
                             a,
                             owner_trait,
                             iref,
                             &lowered_self,
-                            &imp_ctx.params,
+                            &imp_scope.params,
                             depth,
                         )
                     })
@@ -413,24 +417,24 @@ impl<'a> Solver<'a> {
                     .map(|(k, v)| {
                         (
                             k.clone(),
-                            self.subst_impl_projs(
+                            self.substitute_impl_projections(
                                 v,
                                 owner_trait,
                                 iref,
                                 &lowered_self,
-                                &imp_ctx.params,
+                                &imp_scope.params,
                                 depth,
                             ),
                         )
                     })
                     .collect();
-                return Some(synthetic_match(resolved_args, resolved_assocs));
+                return Some(MatchedImpl::without_block(resolved_args, resolved_assocs));
             }
         }
         None
     }
 
-    fn subst_impl_projs(
+    fn substitute_impl_projections(
         &mut self,
         ty: &Ty,
         owner_trait: DefRef,
@@ -448,7 +452,14 @@ impl<'a> Solver<'a> {
             val
         } else {
             ty.fold(&mut |child| {
-                self.subst_impl_projs(child, owner_trait, iref, imp_self, imp_bindings, depth)
+                self.substitute_impl_projections(
+                    child,
+                    owner_trait,
+                    iref,
+                    imp_self,
+                    imp_bindings,
+                    depth,
+                )
             })
         };
         let norm = self.normalize(&replaced, depth + 1);
@@ -475,7 +486,7 @@ impl<'a> Solver<'a> {
             if let Some(matched) =
                 self.find_trait_impl(&norm_self, trait_def, &norm_args, depth + 1)
             {
-                if let Some((_, v)) = matched.assoc_overrides.iter().find(|(k, _)| k == &assoc) {
+                if let Some((_, v)) = matched.assoc_bindings.iter().find(|(k, _)| k == &assoc) {
                     return self.normalize(v, depth + 1);
                 }
                 if let Some(iref) = matched.impl_ref
@@ -518,19 +529,20 @@ impl<'a> Solver<'a> {
             })?;
         let rhs_ast = self.index.def_node::<ast::TypeAlias>(assoc_def)?.ty()?;
         let imp_node = self.index.impl_node(iref)?;
-        let mut ctx = LoweringCtx::new(self.index.impl_mod_id(iref));
-        ctx.self_ty = Some(self_ty.clone());
-        ctx.params
+        let mut scope = LowerScope::new(self.index.impl_mod_id(iref));
+        scope.self_ty = Some(self_ty.clone());
+        scope
+            .params
             .extend(bindings.iter().map(|(k, v)| (k.clone(), v.clone())));
-        ctx.record_ast_bounds(
+        scope.add_param_bounds(
             imp_node.generic_param_list().as_ref(),
             imp_node.where_clause().as_ref(),
         );
-        Some(self.lower_ty(&ctx, &rhs_ast))
+        Some(self.lower_ty(&scope, &rhs_ast))
     }
 
     pub fn autoderef_chain(&mut self, ty: &Ty) -> Vec<Ty> {
-        let deref_trait = lang_item(self.index, "Deref");
+        let deref_trait = core_trait(self.index, "Deref");
         let mut chain = Vec::new();
         let mut cur = self.normalize(ty, 0);
         for _ in 0..8 {
@@ -576,7 +588,7 @@ impl<'a> Solver<'a> {
         turbofish: &[Ty],
         require_self: bool,
         cached_traits: &mut Option<Vec<DefRef>>,
-    ) -> Option<MethodResolution> {
+    ) -> Option<ResolvedAssocFn> {
         let steps = if require_self {
             self.autoderef_chain(receiver_ty)
         } else {
@@ -588,7 +600,7 @@ impl<'a> Solver<'a> {
         };
 
         for step in &steps {
-            self.ensure_builtins(step);
+            self.load_builtin_crates(step);
             if let Some(r) = self.find_inherent_method(step, name, turbofish, require_self) {
                 return Some(r);
             }
@@ -674,7 +686,12 @@ impl<'a> Solver<'a> {
                             turbofish,
                         )
                     };
-                    return Some(self.finish_method_res(resolved_def, sig, recv, require_self));
+                    return Some(self.normalize_assoc_fn_match(
+                        resolved_def,
+                        sig,
+                        recv,
+                        require_self,
+                    ));
                 }
             }
         }
@@ -687,7 +704,7 @@ impl<'a> Solver<'a> {
         name: &str,
         turbofish: &[Ty],
         require_self: bool,
-    ) -> Option<MethodResolution> {
+    ) -> Option<ResolvedAssocFn> {
         for iref in self
             .index
             .impls_by_head
@@ -714,16 +731,21 @@ impl<'a> Solver<'a> {
                 continue;
             };
             let snap = self.table.snapshot();
-            let mut ctx = LoweringCtx::new(self.index.impl_mod_id(iref));
-            ctx.bind_generics(self.table, imp_node.generic_param_list().as_ref(), &[]);
-            let lowered_self = self.lower_ty(&ctx, &imp_self_ast);
+            let mut scope = LowerScope::new(self.index.impl_mod_id(iref));
+            scope.bind_generics(self.table, imp_node.generic_param_list().as_ref(), &[]);
+            let lowered_self = self.lower_ty(&scope, &imp_self_ast);
             if !self.table.unify_strict(&lowered_self, step) {
                 self.table.rollback(snap);
                 continue;
             }
-            let sig =
-                self.fn_signature(mdef, Some(step.clone()), Some(&ctx.params), None, turbofish);
-            return Some(self.finish_method_res(mdef, sig, step, require_self));
+            let sig = self.fn_signature(
+                mdef,
+                Some(step.clone()),
+                Some(&scope.params),
+                None,
+                turbofish,
+            );
+            return Some(self.normalize_assoc_fn_match(mdef, sig, step, require_self));
         }
         None
     }
@@ -734,7 +756,7 @@ impl<'a> Solver<'a> {
         name: &str,
         turbofish: &[Ty],
         require_self: bool,
-    ) -> Option<MethodResolution> {
+    ) -> Option<ResolvedAssocFn> {
         let (Ty::RigidParam { bounds, .. } | Ty::Opaque { bounds, .. }) = step else {
             return None;
         };
@@ -746,23 +768,23 @@ impl<'a> Solver<'a> {
                 };
                 let sig =
                     self.lower_trait_method_sig(tb.trait_def, mdef, step, &tb.args, turbofish);
-                return Some(self.finish_method_res(mdef, sig, step, require_self));
+                return Some(self.normalize_assoc_fn_match(mdef, sig, step, require_self));
             }
         }
         None
     }
 
-    fn finish_method_res(
+    fn normalize_assoc_fn_match(
         &mut self,
         def: DefRef,
         mut sig: FnSig,
         recv: &Ty,
         require_self: bool,
-    ) -> MethodResolution {
+    ) -> ResolvedAssocFn {
         if !require_self && self.index.get_def(def).has_self {
             sig.params.insert(0, recv.clone());
         }
-        MethodResolution {
+        ResolvedAssocFn {
             def,
             sig: FnSig {
                 params: sig.params.iter().map(|p| self.normalize(p, 0)).collect(),
@@ -784,13 +806,13 @@ impl<'a> Solver<'a> {
         trait_args: &[Ty],
         turbofish: &[Ty],
     ) -> FnSig {
-        let mut ctx = LoweringCtx::new(self.index.def_mod_id(trait_def));
+        let mut scope = LowerScope::new(self.index.def_mod_id(trait_def));
         let (gpl, _) = def_generics(self.index, trait_def);
-        ctx.bind_generics(self.table, gpl.as_ref(), trait_args);
+        scope.bind_generics(self.table, gpl.as_ref(), trait_args);
         self.fn_signature(
             method_def,
             Some(self_ty.clone()),
-            Some(&ctx.params),
+            Some(&scope.params),
             Some((trait_def, trait_args.to_vec())),
             turbofish,
         )
@@ -800,14 +822,14 @@ impl<'a> Solver<'a> {
         &mut self,
         receiver_ty: &Ty,
         field_name: &str,
-    ) -> Option<FieldResolution> {
+    ) -> Option<ResolvedField> {
         for step in self.autoderef_chain(receiver_ty) {
             match step {
                 Ty::Tuple(elems) => {
                     if let Ok(idx) = field_name.parse::<usize>()
                         && let Some(et) = elems.get(idx)
                     {
-                        return Some(FieldResolution {
+                        return Some(ResolvedField {
                             def: None,
                             ty: et.clone(),
                         });
@@ -818,7 +840,7 @@ impl<'a> Solver<'a> {
                         let cd = self.index.get_def(c);
                         if cd.kind == DefKind::Field && cd.name == field_name {
                             let fty = self.field_type(def, &args, c);
-                            return Some(FieldResolution {
+                            return Some(ResolvedField {
                                 def: Some(c),
                                 ty: self.normalize(&fty, 0),
                             });
@@ -859,7 +881,7 @@ fn trait_assoc_bound_asts(tr: &ast::Trait, assoc_name: &str) -> Vec<ast::Type> {
         if let ast::AssocItem::TypeAlias(ta) = item
             && ta
                 .name()
-                .is_some_and(|n| clean_ident(&n.text()) == assoc_name)
+                .is_some_and(|n| strip_raw_ident(&n.text()) == assoc_name)
         {
             out.extend(bound_types(ta.type_bound_list()));
         }

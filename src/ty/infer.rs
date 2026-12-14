@@ -3,9 +3,9 @@ use ra_ap_syntax::{AstNode, SyntaxNode, TextRange, TextSize};
 use rustc_hash::FxHashMap;
 
 use crate::index::{DefRef, FileId, WorkspaceIndex};
-use crate::parse::{DefKind, clean_ident, path_segments};
-use crate::resolve::{Namespace, ResolvedItem, lang_item, resolve_path};
-use crate::ty::lower::{FnSig, LoweringCtx, def_generics, type_params_of};
+use crate::parse::{DefKind, path_segments, strip_raw_ident};
+use crate::resolve::{Namespace, ResolvedItem, core_trait, resolve_path};
+use crate::ty::lower::{FnSig, LowerScope, def_generics, type_params_of};
 use crate::ty::{Solver, TraitBound, Ty, UnifyTable};
 
 /// Three-map inference result for a function/const/static body:
@@ -24,10 +24,10 @@ pub(crate) struct LocalBinding {
     pub def_range: TextRange,
 }
 
-pub(crate) struct InferCtx<'a> {
+pub(crate) struct BodyInferer<'a> {
     pub index: &'a mut WorkspaceIndex,
     pub table: UnifyTable,
-    pub lowering: LoweringCtx,
+    pub lowering: LowerScope,
     pub scopes: Vec<FxHashMap<String, LocalBinding>>,
     pub return_ty: Ty,
     pub loop_break_tys: Vec<Ty>,
@@ -64,7 +64,7 @@ pub fn infer_body(
     }
 
     let mut table = UnifyTable::new();
-    let mut lowering = LoweringCtx::new(mod_id.clone());
+    let mut lowering = LowerScope::new(mod_id.clone());
     let mut next_rigid = 0u32;
     let mut s = Solver::new(index, &mut table);
 
@@ -86,18 +86,23 @@ pub fn infer_body(
             &mut next_rigid,
         );
         if let Some(tdef) = tr.name().and_then(|n| {
-            resolve_path(s.index, &mod_id, &[clean_ident(&n.text())], Namespace::Type)
-                .into_iter()
-                .find_map(|r| match r {
-                    ResolvedItem::Def(d) if s.index.get_def(d).kind == DefKind::Trait => Some(d),
-                    _ => None,
-                })
+            resolve_path(
+                s.index,
+                &mod_id,
+                &[strip_raw_ident(&n.text())],
+                Namespace::Type,
+            )
+            .into_iter()
+            .find_map(|r| match r {
+                ResolvedItem::Def(d) if s.index.get_def(d).kind == DefKind::Trait => Some(d),
+                _ => None,
+            })
         }) {
             let trait_args: Vec<Ty> = type_params_of(tr.generic_param_list().as_ref())
                 .into_iter()
                 .filter_map(|tp| {
                     tp.name()
-                        .and_then(|n| lowering.params.get(&clean_ident(&n.text())).cloned())
+                        .and_then(|n| lowering.params.get(&strip_raw_ident(&n.text())).cloned())
                 })
                 .collect();
             let self_id = next_rigid;
@@ -126,12 +131,12 @@ pub fn infer_body(
             .ret_type()
             .and_then(|r| r.ty())
             .map_or_else(Ty::unit, |t| s.lower_ty(&lowering, &t));
-        let mut ctx = InferCtx::new(index, table, lowering, ret_ty);
+        let mut inferer = BodyInferer::new(index, table, lowering, ret_ty);
         if let Some(pl) = func.param_list() {
             if let Some(sp) = pl.self_param() {
-                let base = ctx.lowering.self_ty.clone().unwrap_or(Ty::Unknown);
+                let base = inferer.lowering.self_ty.clone().unwrap_or(Ty::Unknown);
                 let sp_ty = if let Some(t) = sp.ty() {
-                    ctx.lower_ty(&t)
+                    inferer.lower_ty(&t)
                 } else if sp.amp_token().is_some() {
                     Ty::Ref {
                         mutable: sp.mut_token().is_some(),
@@ -143,24 +148,24 @@ pub fn infer_body(
                 let range = sp
                     .name()
                     .map_or_else(|| sp.syntax().text_range(), |n| n.syntax().text_range());
-                ctx.bind_local("self".into(), sp_ty, range);
+                inferer.bind_local("self".into(), sp_ty, range);
             }
             for param in pl.params() {
                 let pty = match param.ty() {
-                    Some(t) => ctx.lower_ty(&t),
-                    None => ctx.table.new_var(),
+                    Some(t) => inferer.lower_ty(&t),
+                    None => inferer.table.new_var(),
                 };
                 if let Some(pat) = param.pat() {
-                    ctx.bind_pat(&pat, &pty);
+                    inferer.bind_pat(&pat, &pty);
                 }
             }
         }
         if let Some(body) = func.body() {
-            let exp = ctx.return_ty.clone();
-            ctx.infer_block(&body, Some(&exp));
+            let exp = inferer.return_ty.clone();
+            inferer.infer_block(&body, Some(&exp));
         }
-        ctx.finalize_result();
-        return Some(ctx.result);
+        inferer.resolve_all_types();
+        return Some(inferer.result);
     }
 
     let const_or_static = enclosing_const
@@ -171,21 +176,21 @@ pub fn infer_body(
             Some(t) => s.lower_ty(&lowering, &t),
             None => s.table.new_var(),
         };
-        let mut ctx = InferCtx::new(index, table, lowering, expected.clone());
+        let mut inferer = BodyInferer::new(index, table, lowering, expected.clone());
         if let Some(body) = body {
-            ctx.infer_expr(&body, Some(&expected));
+            inferer.infer_expr(&body, Some(&expected));
         }
-        ctx.finalize_result();
-        return Some(ctx.result);
+        inferer.resolve_all_types();
+        return Some(inferer.result);
     }
     None
 }
 
-impl<'a> InferCtx<'a> {
+impl<'a> BodyInferer<'a> {
     fn new(
         index: &'a mut WorkspaceIndex,
         table: UnifyTable,
-        lowering: LoweringCtx,
+        lowering: LowerScope,
         return_ty: Ty,
     ) -> Self {
         Self {
@@ -233,7 +238,7 @@ impl<'a> InferCtx<'a> {
         )
     }
 
-    pub(crate) fn record_res(&mut self, range: TextRange, item: ResolvedItem) {
+    pub(crate) fn set_resolution(&mut self, range: TextRange, item: ResolvedItem) {
         self.result.resolutions.insert(self.map_range(range), item);
     }
 
@@ -314,7 +319,7 @@ impl<'a> InferCtx<'a> {
             d.kind == DefKind::Field && d.name == fname
         })?;
         if let Some(nr) = name_range {
-            self.record_res(nr, ResolvedItem::Def(fd));
+            self.set_resolution(nr, ResolvedItem::Def(fd));
         }
         let t = self.solver().field_type(owner_adt, adt_args, fd);
         Some(self.normalize(&t))
@@ -330,7 +335,7 @@ impl<'a> InferCtx<'a> {
         match pat {
             ast::Pat::IdentPat(ip) => {
                 if let Some(name) = ip.name() {
-                    let name_str = clean_ident(&name.text());
+                    let name_str = strip_raw_ident(&name.text());
                     let is_plain =
                         ip.ref_token().is_none() && ip.mut_token().is_none() && ip.pat().is_none();
                     if is_plain
@@ -341,7 +346,7 @@ impl<'a> InferCtx<'a> {
                             DefKind::Variant | DefKind::Const | DefKind::Struct
                         )
                     {
-                        self.record_res(name.syntax().text_range(), ResolvedItem::Def(dref));
+                        self.set_resolution(name.syntax().text_range(), ResolvedItem::Def(dref));
                         return;
                     }
                     let bty = if ip.ref_token().is_some() {
@@ -407,7 +412,7 @@ impl<'a> InferCtx<'a> {
                 if let Some(p) = pp.path()
                     && let Some(item) = self.resolve_pat_path(&path_segments(&p), &exp)
                 {
-                    self.record_res(p.syntax().text_range(), item);
+                    self.set_resolution(p.syntax().text_range(), item);
                 }
             }
             ast::Pat::BoxPat(bp) => {
@@ -433,7 +438,7 @@ impl<'a> InferCtx<'a> {
         else {
             return None;
         };
-        self.record_res(path.syntax().text_range(), ResolvedItem::Def(target_def));
+        self.set_resolution(path.syntax().text_range(), ResolvedItem::Def(target_def));
         let owner = self.owner_adt(target_def);
         let args = if let Ty::Adt { def, args } = expected.strip_refs()
             && *def == owner
@@ -508,11 +513,11 @@ impl<'a> InferCtx<'a> {
             .flat_map(|fl| fl.fields())
         {
             let (fname, nr) = if let Some(nr) = field.name_ref() {
-                (clean_ident(&nr.text()), Some(nr.syntax().text_range()))
+                (strip_raw_ident(&nr.text()), Some(nr.syntax().text_range()))
             } else if let Some(ast::Pat::IdentPat(ip)) = field.pat()
                 && let Some(n) = ip.name()
             {
-                (clean_ident(&n.text()), Some(n.syntax().text_range()))
+                (strip_raw_ident(&n.text()), Some(n.syntax().text_range()))
             } else {
                 continue;
             };
@@ -551,13 +556,13 @@ impl<'a> InferCtx<'a> {
         let Some(ast::FieldList::TupleFieldList(tfl)) = fl else {
             return Vec::new();
         };
-        let mut ctx = LoweringCtx::new(self.index.def_mod_id(owner_adt));
+        let mut scope = LowerScope::new(self.index.def_mod_id(owner_adt));
         let (gpl, _) = def_generics(self.index, owner_adt);
-        ctx.bind_generics(&mut self.table, gpl.as_ref(), adt_args);
+        scope.bind_generics(&mut self.table, gpl.as_ref(), adt_args);
         tfl.fields()
             .map(|f| {
                 let ty = match f.ty() {
-                    Some(t) => self.solver().lower_ty(&ctx, &t),
+                    Some(t) => self.solver().lower_ty(&scope, &t),
                     None => self.table.new_var(),
                 };
                 self.normalize(&ty)
@@ -607,7 +612,7 @@ impl<'a> InferCtx<'a> {
             let exp_param = sig.params.get(i).map(|t| self.normalize(t));
             let exp_arg = if matches!(arg_expr, ast::Expr::ClosureExpr(_))
                 && let Some(ref pty) = exp_param
-                && let Some(hint) = self.fn_hint_for_param(pty, &sig.param_bounds)
+                && let Some(hint) = self.closure_hint_for_param(pty, &sig.param_bounds)
             {
                 Some(hint)
             } else {
@@ -621,15 +626,15 @@ impl<'a> InferCtx<'a> {
         }
     }
 
-    fn fn_hint_for_param(
+    fn closure_hint_for_param(
         &mut self,
         param_ty: &Ty,
         param_bounds: &[(Ty, TraitBound)],
     ) -> Option<Ty> {
         let fn_traits = [
-            lang_item(self.index, "FnOnce"),
-            lang_item(self.index, "FnMut"),
-            lang_item(self.index, "Fn"),
+            core_trait(self.index, "FnOnce"),
+            core_trait(self.index, "FnMut"),
+            core_trait(self.index, "Fn"),
         ];
         let resolved = self.table.resolve_shallow(param_ty);
         let bound = param_bounds
@@ -645,7 +650,7 @@ impl<'a> InferCtx<'a> {
                     .cloned(),
                 _ => None,
             })?;
-        let (params, ret) = self.fn_parts_from_bound(&bound.args, &bound.assoc_bindings);
+        let (params, ret) = self.fn_sig_from_trait_bound(&bound.args, &bound.assoc_bindings);
         Some(Ty::Fn {
             params,
             ret: Box::new(ret),
@@ -653,7 +658,7 @@ impl<'a> InferCtx<'a> {
         })
     }
 
-    pub(crate) fn fn_parts_from_bound(
+    pub(crate) fn fn_sig_from_trait_bound(
         &mut self,
         args: &[Ty],
         assoc_bindings: &[(String, Ty)],
@@ -670,10 +675,10 @@ impl<'a> InferCtx<'a> {
         (params, ret)
     }
 
-    /// Unified callable-path resolution:
-    /// 1. If `path` has a qualifier that lowers to a `Ty` (`Self::m`, `T::m`, `u64::m`,
+    /// Resolve a callable path:
+    /// 1. When `path` has a qualifier that lowers to a `Ty` (`Self::m`, `T::m`, `u64::m`,
     ///    `Vec::<u8>::new`, `Alias::new`, `Enum::Variant`, or UFCS `Type::method`), resolve on that `Ty`.
-    /// 2. Otherwise resolve as a module/value path (`foo`, `mod::bar`, `Enum::Variant`).
+    /// 2. Otherwise resolve as a module or value path (`foo`, `mod::bar`, `Enum::Variant`).
     pub(crate) fn resolve_callable_path(
         &mut self,
         path: &ast::Path,
@@ -775,11 +780,11 @@ impl<'a> InferCtx<'a> {
         }
     }
 
-    fn finalize_result(&mut self) {
+    fn resolve_all_types(&mut self) {
         let mut s = Solver::new(self.index, &mut self.table);
         for ty in self.result.types.values_mut() {
             let norm = s.normalize(ty, 0);
-            *ty = s.table.finalize(&norm);
+            *ty = s.table.resolve_with_defaults(&norm);
         }
     }
 }

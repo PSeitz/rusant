@@ -56,7 +56,7 @@ fn run_bench(dir: &std::path::Path) {
     let syms = query::workspace_symbols(&idx, "search");
     let sym_ms = t_sym.elapsed().as_secs_f64() * 1000.0;
 
-    let rss_mib = current_rss_mib();
+    let rss_mib = process_rss_mib();
     println!(
         "workspace: {}\ncrates: {}, files: {}, defs: {}, impls: {}, traits: {}\nscan: {:.1} ms\nworkspace/symbol(\"search\"): {} hits in {:.2} ms\nrss: {:.1} MiB",
         dir.display(),
@@ -72,7 +72,7 @@ fn run_bench(dir: &std::path::Path) {
     );
 }
 
-fn current_rss_mib() -> f64 {
+fn process_rss_mib() -> f64 {
     let pid = std::process::id().to_string();
     let Ok(out) = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &pid])

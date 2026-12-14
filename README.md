@@ -30,9 +30,9 @@ It's opinionated, since I have very good opinions:
 ## How it works
 
 - **Parallel syntax-only scan**: parses workspace `.rs` files with `ra_ap_syntax` into a compact item and module index, keeping startup in ~100–250 ms and RSS in tens of MiB.
-- **On-demand type resolution**: parses function bodies and lowers AST types lazily with a bounded AST cache, using local Hindley-Milner unification, autoderef, generic substitution, associated-type projection, and trait/derive resolution.
+- **On-demand type resolution**: parses function bodies and lowers AST types lazily with an AST cache (evicting at 1,024 files), using local Hindley-Milner unification, autoderef, generic substitution, associated-type projection, and trait/derive resolution.
 - **Lazy external dependencies and stdlib**: resolves crate dependencies from `Cargo.toml` and `Cargo.lock`, loading crates from `~/.cargo/registry/src`, `~/.cargo/git/checkouts`, path dependencies, and the `rustup` `rust-src` sysroot only when referenced.
-- **No background builds**: skips `cargo check`, proc-macro execution, and build scripts. Code generated solely by complex macros or proc macros may fall outside what syntax-level resolution can see.
+- **Syntax-level only**: skips `cargo check`, proc-macro expansion, and build scripts, so navigation covers code present in source files.
 
 ## Quickstart
 
@@ -91,7 +91,8 @@ Pass `--include-tests` on the command line, or set `excludeTests = false` via LS
 
 ```lua
 vim.lsp.config("rusant", {
-	cmd = { vim.fn.expand("~/.cargo/bin/rusant") },
+	cmd = { "rusant" },
+	filetypes = { "rust" },
 	settings = {
 		rusant = {
 			references = {

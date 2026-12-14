@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::deps::ExternalCrateCatalog;
-use crate::parse::{Def, DefKind, FileSummary, ImplInfo, TypeHead, clean_ident, parse_file};
+use crate::parse::{Def, DefKind, FileSummary, ImplBlock, TypeHead, parse_file, strip_raw_ident};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId(pub u32);
@@ -60,7 +60,7 @@ pub struct ModuleScope {
 }
 
 #[derive(Debug, Clone)]
-pub struct CrateInfo {
+pub struct Crate {
     pub name: String,
     pub root_dir: PathBuf,
     pub src_dir: PathBuf,
@@ -68,7 +68,7 @@ pub struct CrateInfo {
 }
 
 #[derive(Debug, Clone)]
-pub struct FileEntry {
+pub struct IndexedFile {
     pub path: PathBuf,
     pub crate_id: Option<usize>,
     pub mod_path: Vec<String>,
@@ -76,24 +76,37 @@ pub struct FileEntry {
     pub summary: FileSummary,
 }
 
+#[derive(Debug, Clone)]
+struct PathAttrLink {
+    parent_mod: ModId,
+    mod_name: String,
+    is_cfg_test: bool,
+}
+
+#[derive(Debug, Clone)]
+struct UnloadedModuleFile {
+    path: PathBuf,
+    is_external: bool,
+}
+
 #[derive(Default)]
 pub struct WorkspaceIndex {
     pub root: PathBuf,
-    pub crates: Vec<CrateInfo>,
-    pub files: Vec<FileEntry>,
+    pub crates: Vec<Crate>,
+    pub files: Vec<IndexedFile>,
     pub path_to_id: FxHashMap<PathBuf, FileId>,
     pub modules: FxHashMap<ModId, ModuleScope>,
-    path_attr_links: FxHashMap<PathBuf, Vec<(ModId, String, bool)>>,
-    lazy_mods: FxHashMap<ModId, (PathBuf, bool)>,
+    path_attr_links: FxHashMap<PathBuf, Vec<PathAttrLink>>,
+    unloaded_mods: FxHashMap<ModId, UnloadedModuleFile>,
     test_mods: FxHashSet<ModId>,
     pub impls_by_head: FxHashMap<TypeHead, Vec<ImplRef>>,
     pub impls_by_trait: FxHashMap<String, Vec<ImplRef>>,
     pub assoc_bounds_by_trait: FxHashMap<String, Vec<(DefRef, String)>>,
     pub open_buffers: FxHashMap<PathBuf, String>,
     pub external_catalog: ExternalCrateCatalog,
-    attempted_external: FxHashSet<String>,
+    checked_external_crates: FxHashSet<String>,
     ast_cache: FxHashMap<FileId, SourceFile>,
-    pub lang_items: Option<FxHashMap<&'static str, DefRef>>,
+    pub core_traits: Option<FxHashMap<&'static str, DefRef>>,
 }
 
 impl WorkspaceIndex {
@@ -116,11 +129,11 @@ impl WorkspaceIndex {
             })
             .build();
 
-        for entry in walker
+        for dir_item in walker
             .flatten()
             .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
         {
-            let path = entry.into_path();
+            let path = dir_item.into_path();
             match path.file_name().and_then(|n| n.to_str()) {
                 Some("Cargo.toml") => cargo_tomls.push(path),
                 Some("Cargo.lock") => cargo_locks.push(path),
@@ -140,12 +153,12 @@ impl WorkspaceIndex {
         }
 
         let mut external_catalog = ExternalCrateCatalog::build(&cargo_locks);
-        let mut crates: Vec<CrateInfo> = cargo_tomls
+        let mut crates: Vec<Crate> = cargo_tomls
             .iter()
             .filter_map(|p| {
                 let root_dir = p.parent()?.to_path_buf();
-                let (name, extern_crates) = external_catalog.parse_manifest(&root_dir);
-                Some(CrateInfo {
+                let (name, extern_crates) = external_catalog.register_manifest(&root_dir);
+                Some(Crate {
                     name: name?.replace('-', "_"),
                     src_dir: root_dir.join("src"),
                     root_dir,
@@ -167,50 +180,50 @@ impl WorkspaceIndex {
             ..Default::default()
         };
         for (path, summary) in parse_paths_parallel(rs_paths) {
-            index.insert_new_file(path, summary, None, false);
+            index.insert_file(path, summary, None, false);
         }
         release_unused_memory();
         index
     }
 
-    pub fn ensure_lazy_mod(&mut self, mod_id: &ModId) {
+    pub fn load_unloaded_mod(&mut self, mod_id: &ModId) {
         let mut cur = ModId::crate_root(mod_id.crate_id);
         for seg in &mod_id.path {
             cur = cur.child(seg.clone());
-            if let Some((path, is_external)) = self.lazy_mods.remove(&cur) {
-                if self.path_to_id.contains_key(&path) {
+            if let Some(unloaded) = self.unloaded_mods.remove(&cur) {
+                if self.path_to_id.contains_key(&unloaded.path) {
                     continue;
                 }
-                let Ok(text) = fs::read_to_string(&path) else {
+                let Ok(text) = fs::read_to_string(&unloaded.path) else {
                     continue;
                 };
                 let summary = parse_file(&text);
                 let fid = FileId(self.files.len() as u32);
-                self.path_to_id.insert(path.clone(), fid);
-                self.files.push(FileEntry {
-                    path,
+                self.path_to_id.insert(unloaded.path.clone(), fid);
+                self.files.push(IndexedFile {
+                    path: unloaded.path,
                     crate_id: cur.crate_id,
                     mod_path: cur.path.clone(),
-                    is_external,
+                    is_external: unloaded.is_external,
                     summary,
                 });
-                self.index_file_entries(fid);
+                self.register_file(fid);
             }
         }
     }
 
-    pub fn ensure_lazy_mod_for_path(&mut self, path: &Path) {
+    pub fn load_unloaded_mod_for_path(&mut self, path: &Path) {
         let canon = canonicalize_or_keep(path);
         while !self.path_to_id.contains_key(&canon) {
-            let next = self.lazy_mods.iter().find_map(|(mid, (mod_file, _))| {
-                if *mod_file == canon {
+            let next = self.unloaded_mods.iter().find_map(|(mid, unloaded)| {
+                if unloaded.path == canon {
                     return Some(mid.clone());
                 }
                 let is_dir_mod = matches!(
-                    mod_file.file_name().and_then(|n| n.to_str()),
+                    unloaded.path.file_name().and_then(|n| n.to_str()),
                     Some("mod.rs" | "lib.rs" | "main.rs")
                 );
-                if is_dir_mod && mod_file.parent().is_some_and(|d| canon.starts_with(d)) {
+                if is_dir_mod && unloaded.path.parent().is_some_and(|d| canon.starts_with(d)) {
                     return Some(mid.clone());
                 }
                 None
@@ -218,7 +231,7 @@ impl WorkspaceIndex {
             let Some(mid) = next else {
                 break;
             };
-            self.ensure_lazy_mod(&mid);
+            self.load_unloaded_mod(&mid);
         }
     }
 
@@ -226,16 +239,16 @@ impl WorkspaceIndex {
         if self.crates.iter().any(|c| c.name == crate_ident) {
             return true;
         }
-        if !self.attempted_external.insert(crate_ident.to_string())
-            || !self.external_catalog.is_known(crate_ident)
+        if !self.checked_external_crates.insert(crate_ident.to_string())
+            || !self.external_catalog.has_crate(crate_ident)
         {
             return false;
         }
-        let Some(raw_dir) = self.external_catalog.resolve_dir(crate_ident) else {
+        let Some(raw_dir) = self.external_catalog.crate_dir(crate_ident) else {
             return false;
         };
         let crate_dir = canonicalize_or_keep(&raw_dir);
-        let (_, dep_aliases) = self.external_catalog.parse_manifest(&crate_dir);
+        let (_, dep_aliases) = self.external_catalog.register_manifest(&crate_dir);
         let src_dir = crate_dir.join("src");
         let scan_root = if src_dir.is_dir() {
             src_dir.clone()
@@ -267,17 +280,17 @@ impl WorkspaceIndex {
             .collect();
 
         let crate_id = self.crates.len();
-        self.crates.push(CrateInfo {
+        self.crates.push(Crate {
             name: crate_ident.to_string(),
             root_dir: crate_dir,
             src_dir,
             extern_crates: dep_aliases,
         });
         for (path, summary) in parse_paths_parallel(rs_paths) {
-            self.insert_new_file(path, summary, Some(crate_id), true);
+            self.insert_file(path, summary, Some(crate_id), true);
         }
         if crate_ident == "core" {
-            self.lang_items = None;
+            self.core_traits = None;
         }
         release_unused_memory();
         true
@@ -292,18 +305,18 @@ impl WorkspaceIndex {
         for (path, src) in files {
             let summary = parse_file(&src);
             index.open_buffers.insert(path.clone(), src);
-            index.insert_new_file(path, summary, None, false);
+            index.insert_file(path, summary, None, false);
         }
         index
     }
 
-    pub fn get_file(&self, id: FileId) -> &FileEntry {
+    pub fn get_file(&self, id: FileId) -> &IndexedFile {
         &self.files[id.0 as usize]
     }
     pub fn get_def(&self, r: DefRef) -> &Def {
         &self.files[r.file_id.0 as usize].summary.defs[r.def_idx]
     }
-    pub fn get_impl(&self, r: ImplRef) -> &ImplInfo {
+    pub fn get_impl(&self, r: ImplRef) -> &ImplBlock {
         &self.files[r.file_id.0 as usize].summary.impls[r.impl_idx]
     }
 
@@ -321,7 +334,7 @@ impl WorkspaceIndex {
             .collect()
     }
 
-    pub fn parse_file_ast(&mut self, file_id: FileId) -> Option<SourceFile> {
+    pub fn file_ast(&mut self, file_id: FileId) -> Option<SourceFile> {
         if let Some(sf) = self.ast_cache.get(&file_id) {
             return Some(sf.clone());
         }
@@ -335,7 +348,7 @@ impl WorkspaceIndex {
     }
 
     pub fn syntax_at(&mut self, file_id: FileId, range: TextRange) -> Option<SyntaxNode> {
-        let sf = self.parse_file_ast(file_id)?;
+        let sf = self.file_ast(file_id)?;
         let node = match sf.syntax().covering_element(range) {
             NodeOrToken::Node(n) => n,
             NodeOrToken::Token(t) => t.parent()?,
@@ -344,7 +357,7 @@ impl WorkspaceIndex {
     }
 
     pub fn ast_node<N: AstNode>(&mut self, file_id: FileId, range: TextRange) -> Option<N> {
-        let sf = self.parse_file_ast(file_id)?;
+        let sf = self.file_ast(file_id)?;
         let node = match sf.syntax().covering_element(range) {
             NodeOrToken::Node(n) => n,
             NodeOrToken::Token(t) => t.parent()?,
@@ -397,7 +410,7 @@ impl WorkspaceIndex {
             .ancestors()
             .filter_map(ast::Module::cast)
             .filter(|m| m.item_list().is_some())
-            .filter_map(|m| m.name().map(|n| clean_ident(&n.text())))
+            .filter_map(|m| m.name().map(|n| strip_raw_ident(&n.text())))
             .collect();
         inline.reverse();
         mod_id.path.extend(inline);
@@ -428,6 +441,28 @@ impl WorkspaceIndex {
         false
     }
 
+    pub fn has_indexed_file(&self, path: &Path) -> bool {
+        let canon = canonicalize_or_keep(path);
+        if let Some(&fid) = self.path_to_id.get(&canon) {
+            return self.files[fid.0 as usize].crate_id.is_some();
+        }
+        self.unloaded_mods.values().any(|m| m.path == canon)
+    }
+
+    pub fn connect_external_file(&mut self, canon_path: &Path) -> bool {
+        if self.has_indexed_file(canon_path) {
+            return true;
+        }
+        let Some(crate_ident) = self.external_catalog.crate_for_path(canon_path) else {
+            return false;
+        };
+        if !self.ensure_external_crate(&crate_ident) {
+            return false;
+        }
+        self.load_unloaded_mod_for_path(canon_path);
+        self.has_indexed_file(canon_path)
+    }
+
     pub fn file_id(&self, path: &Path) -> Option<FileId> {
         self.path_to_id
             .get(path)
@@ -449,28 +484,28 @@ impl WorkspaceIndex {
     pub fn set_file_text(&mut self, path: &Path, text: String) -> FileId {
         let canon = canonicalize_or_keep(path);
         self.open_buffers.insert(canon.clone(), text.clone());
-        self.update_file_with_text(&canon, &text)
+        self.reindex_file(&canon, &text)
     }
 
     pub fn close_file(&mut self, path: &Path) {
         let canon = canonicalize_or_keep(path);
         self.open_buffers.remove(&canon);
         if let Ok(t) = fs::read_to_string(&canon) {
-            self.update_file_with_text(&canon, &t);
+            self.reindex_file(&canon, &t);
         }
     }
 
-    pub fn reload_file_from_disk(&mut self, path: &Path) {
+    pub fn reload_from_disk(&mut self, path: &Path) {
         let canon = canonicalize_or_keep(path);
         if !self.open_buffers.contains_key(&canon)
             && let Ok(t) = fs::read_to_string(&canon)
         {
-            self.update_file_with_text(&canon, &t);
+            self.reindex_file(&canon, &t);
         }
     }
 
-    fn update_file_with_text(&mut self, path: &Path, text: &str) -> FileId {
-        self.ensure_lazy_mod_for_path(path);
+    fn reindex_file(&mut self, path: &Path, text: &str) -> FileId {
+        self.load_unloaded_mod_for_path(path);
         let summary = parse_file(text);
         let file_id = if let Some(&fid) = self.path_to_id.get(path) {
             for scope in self.modules.values_mut() {
@@ -490,10 +525,10 @@ impl WorkspaceIndex {
                 vec.retain(|(r, _)| r.file_id != fid);
             }
             self.files[fid.0 as usize].summary = summary;
-            self.index_file_entries(fid);
+            self.register_file(fid);
             fid
         } else {
-            self.insert_new_file(
+            self.insert_file(
                 path.to_path_buf(),
                 summary,
                 None,
@@ -504,7 +539,7 @@ impl WorkspaceIndex {
         file_id
     }
 
-    fn insert_new_file(
+    fn insert_file(
         &mut self,
         path: PathBuf,
         summary: FileSummary,
@@ -519,18 +554,18 @@ impl WorkspaceIndex {
         });
         let mod_path = compute_file_mod_path(&path, crate_id.map(|i| &self.crates[i]), &self.root);
         self.path_to_id.insert(path.clone(), file_id);
-        self.files.push(FileEntry {
+        self.files.push(IndexedFile {
             path,
             crate_id,
             mod_path,
             is_external,
             summary,
         });
-        self.index_file_entries(file_id);
+        self.register_file(file_id);
         file_id
     }
 
-    fn index_file_entries(&mut self, file_id: FileId) {
+    fn register_file(&mut self, file_id: FileId) {
         let f = &self.files[file_id.0 as usize];
         let (crate_id, file_mod_path, file_path) = (f.crate_id, f.mod_path.clone(), f.path.clone());
         let file_mod_id = ModId {
@@ -550,16 +585,16 @@ impl WorkspaceIndex {
         }
 
         if let Some(links) = self.path_attr_links.get(&file_path).cloned() {
-            for (parent_mod, child_name, is_cfg_test) in links {
-                if is_cfg_test {
+            for link in links {
+                if link.is_cfg_test {
                     self.test_mods.insert(file_mod_id.clone());
                 }
                 self.modules
-                    .entry(parent_mod.clone())
+                    .entry(link.parent_mod.clone())
                     .or_default()
                     .children
-                    .insert(child_name, file_mod_id.clone());
-                self.modules.entry(file_mod_id.clone()).or_default().parent = Some(parent_mod);
+                    .insert(link.mod_name, file_mod_id.clone());
+                self.modules.entry(file_mod_id.clone()).or_default().parent = Some(link.parent_mod);
             }
         }
 
@@ -660,14 +695,22 @@ impl WorkspaceIndex {
                             .insert(md.name.clone(), child_mod.clone());
                         self.modules.entry(child_mod.clone()).or_default().parent =
                             Some(parent_mod.clone());
-                        self.lazy_mods
-                            .insert(child_mod, (target_path.clone(), is_external));
+                        self.unloaded_mods.insert(
+                            child_mod,
+                            UnloadedModuleFile {
+                                path: target_path.clone(),
+                                is_external,
+                            },
+                        );
                     }
-                    self.path_attr_links.entry(target_path).or_default().push((
-                        parent_mod,
-                        md.name,
-                        md.is_cfg_test,
-                    ));
+                    self.path_attr_links
+                        .entry(target_path)
+                        .or_default()
+                        .push(PathAttrLink {
+                            parent_mod,
+                            mod_name: md.name,
+                            is_cfg_test: md.is_cfg_test,
+                        });
                 }
             } else if crate_id.is_none_or(|cid| !file_path.starts_with(&self.crates[cid].src_dir))
                 && !self
@@ -683,7 +726,13 @@ impl WorkspaceIndex {
                     .children
                     .insert(md.name, child_mod.clone());
                 self.modules.entry(child_mod.clone()).or_default().parent = Some(parent_mod);
-                self.lazy_mods.insert(child_mod, (target_path, is_external));
+                self.unloaded_mods.insert(
+                    child_mod,
+                    UnloadedModuleFile {
+                        path: target_path,
+                        is_external,
+                    },
+                );
             }
         }
 
@@ -764,7 +813,7 @@ fn release_unused_memory() {
 #[cfg(not(target_os = "macos"))]
 fn release_unused_memory() {}
 
-fn resolve_workspace_root(root: &Path) -> PathBuf {
+pub(crate) fn resolve_workspace_root(root: &Path) -> PathBuf {
     // `core_arch` inside rustup's sysroot is mounted into `core` via `#[path]`; promote it to `core`.
     let parts: Vec<&str> = root
         .components()
@@ -803,17 +852,17 @@ fn manifest_has_workspace(manifest: &Path) -> bool {
         return false;
     };
     #[derive(serde::Deserialize)]
-    struct WsCheck {
+    struct WorkspaceSection {
         workspace: Option<serde::de::IgnoredAny>,
     }
-    toml::from_str::<WsCheck>(&content).is_ok_and(|m| m.workspace.is_some())
+    toml::from_str::<WorkspaceSection>(&content).is_ok_and(|m| m.workspace.is_some())
 }
 
 pub fn canonicalize_or_keep(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn compute_file_mod_path(path: &Path, krate: Option<&CrateInfo>, root: &Path) -> Vec<String> {
+fn compute_file_mod_path(path: &Path, krate: Option<&Crate>, root: &Path) -> Vec<String> {
     let base = krate.map_or(root, |c| {
         if path.starts_with(&c.src_dir) {
             &c.src_dir

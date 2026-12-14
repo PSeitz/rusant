@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use crate::index::WorkspaceIndex;
 use crate::parse::{LineIndex, Pos};
 use crate::query::{
-    RefOptions, RenameEdit, definition, hover, implementation, prepare_rename, references, rename,
-    type_definition,
+    ReferenceOptions, RenameEdit, definition, hover, implementation, prepare_rename, references,
+    rename, type_definition,
 };
 
 fn find_pos(src: &str, needle: &str) -> Pos {
@@ -247,7 +247,7 @@ pub fn needle() {
         &mut idx,
         &path,
         pos,
-        RefOptions {
+        ReferenceOptions {
             include_declaration: true,
             exclude_tests: false,
         },
@@ -635,7 +635,7 @@ fn caller_b() {
         &mut idx,
         &bin_a,
         find_pos(src_a, "helper() {}"),
-        RefOptions::default(),
+        ReferenceOptions::default(),
     );
     assert_eq!(refs_from_def.len(), 1);
     assert_eq!(refs_from_def[0].path, bin_a);
@@ -646,7 +646,7 @@ fn caller_b() {
         &mut idx,
         &bin_a,
         find_pos(src_a, "helper();"),
-        RefOptions::default(),
+        ReferenceOptions::default(),
     );
     assert_eq!(refs_from_call.len(), 1);
     assert_eq!(refs_from_call[0].path, bin_a);
@@ -657,7 +657,7 @@ fn caller_b() {
         &mut idx,
         &bin_a,
         find_pos_in(src_a, "a.run()", "run"),
-        RefOptions::default(),
+        ReferenceOptions::default(),
     );
     assert_eq!(refs_alpha_run.len(), 1);
     assert_eq!(
@@ -670,7 +670,7 @@ fn caller_b() {
         &mut idx,
         &bin_a,
         find_pos_in(src_a, "let x = 2u32", "x"),
-        RefOptions::default(),
+        ReferenceOptions::default(),
     );
     assert_eq!(refs_x2.len(), 2);
 }
@@ -719,7 +719,7 @@ pub fn check(tag: u8, o: Other) {
     let gd_magic = definition(&mut idx, &path, magic_arm);
     assert_eq!(gd_magic.len(), 1);
     assert_eq!(gd_magic[0].span.start, magic_def);
-    let gr_magic = references(&mut idx, &path, magic_def, RefOptions::default());
+    let gr_magic = references(&mut idx, &path, magic_def, ReferenceOptions::default());
     assert_eq!(gr_magic.len(), 1);
     assert_eq!(gr_magic[0].span.start, magic_arm);
 
@@ -730,7 +730,7 @@ pub fn check(tag: u8, o: Other) {
     assert_eq!(gd_in_macro[0].span.start, boxed_val);
 
     // 3. `gr` on `Boxed::value` finds `xs[0].value()` inside `println!` and excludes `o.value()`.
-    let gr_val = references(&mut idx, &path, boxed_val, RefOptions::default());
+    let gr_val = references(&mut idx, &path, boxed_val, ReferenceOptions::default());
     assert_eq!(gr_val.len(), 1);
     assert_eq!(
         gr_val[0].span.start,
@@ -880,7 +880,7 @@ fn from_integration_test() {
         &mut idx,
         &lib_path,
         work_def,
-        RefOptions {
+        ReferenceOptions {
             include_declaration: false,
             exclude_tests: false,
         },
@@ -892,7 +892,7 @@ fn from_integration_test() {
         &mut idx,
         &lib_path,
         work_def,
-        RefOptions {
+        ReferenceOptions {
             include_declaration: false,
             exclude_tests: true,
         },
@@ -913,7 +913,7 @@ fn from_integration_test() {
         &mut idx,
         &lib_path,
         helper_def,
-        RefOptions {
+        ReferenceOptions {
             include_declaration: false,
             exclude_tests: true,
         },
