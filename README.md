@@ -157,11 +157,31 @@ end, {})
 - `rusant --bench [dir]` — benchmark workspace scan time, symbol query latency, and RSS
 - `rusant --version` — print version
 
-## Measured footprint
+## Benchmark: `rusant` vs `rust-analyzer` on Quickwit
 
-Measured with `rusant --bench` on Apple Silicon:
+Measured on Quickwit `main` (`7e8ddb7e1`, 35 crates, 703 `.rs` files) on Apple M4 Max (64 GiB RAM) comparing `rusant 0.1.0` against `rust-analyzer 0.3.2929-standalone` over real stdio LSP requests.
 
-| Workspace | Crates | Files | Defs | Cold scan | RSS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `tantivy` | 13 | 523 | 13,688 | ~117 ms | 19.3 MiB |
-| `quickwit` | 35 | 703 | 22,779 | ~241 ms | 30.5 MiB |
+Both servers opened `quickwit-search/src/leaf.rs` and resolved the same cross-crate method definition (`caching_directory.with_memory_reserver` → `quickwit-directories/src/caching_directory.rs:168`).
+
+### Cold checkout (fresh worktree, no `target/`)
+
+| Metric | `rusant` | `rust-analyzer` |
+| --- | ---: | ---: |
+| Time to first working cross-crate `definition` | **0.74 s** | **12.1 s** |
+| Time until background indexing / check finishes | **0.74 s** | **110.1 s** |
+| Steady-state RSS (server + child processes) | **163 MiB** | **3.77 GiB** (3,861 MiB) |
+| Peak RSS during startup (server + children) | **163 MiB** | **7.42 GiB** (7,602 MiB) |
+| Disk written to `target/` | **0 MiB** | **2.74 GiB** (2,807 MiB) |
+| Warm `textDocument/definition` | **25.5 ms** | **0.17 ms** |
+| Warm `textDocument/hover` | **26.3 ms** | **0.36 ms** |
+| Warm `textDocument/references` (`SearcherContext`) | **15.0 ms** (46 non-test / 115 all) | **6.0 ms** (119) |
+| Warm `workspace/symbol` (`"SearcherContext"`) | **0.56 ms** | **3.7 ms** |
+
+### Warm reopen (`target/` already built)
+
+| Metric | `rusant` | `rust-analyzer` |
+| --- | ---: | ---: |
+| Time to first working cross-crate `definition` | **0.65 s** | **10.8 s** |
+| Time until background indexing / check finishes | **0.65 s** | **12.2 s** |
+| Steady-state RSS (server + child processes) | **174 MiB** | **4.87 GiB** (4,991 MiB) |
+| Disk written to `target/` | **0 MiB** | **2.74 GiB** (pre-existing) |
