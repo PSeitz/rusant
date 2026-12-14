@@ -71,6 +71,25 @@ name = "rust"
 language-servers = ["rusant"]
 ```
 
+### VS Code
+
+Build and install the bundled extension from `editors/vscode`:
+
+```sh
+cd editors/vscode
+npm install
+npm run package
+code --install-extension rusant-0.1.0.vsix
+```
+
+Disable `rust-analyzer` in workspaces where you use `rusant` to avoid duplicate navigation results.
+
+Settings and commands:
+- `rusant.path` — path to the `rusant` binary (defaults to `"rusant"`, falling back to `~/.cargo/bin/rusant`)
+- `rusant.references.excludeTests` — exclude test usages from references (defaults to `true`, updates live)
+- **rusant: Toggle Test References** (`rusant.toggleTests`) — toggle `excludeTests` without restarting
+- **rusant: Restart Server** (`rusant.restart`) — restart the language server
+
 ## Configuration
 
 ### Filtering test references (`excludeTests`)

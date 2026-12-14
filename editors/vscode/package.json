@@ -1,0 +1,59 @@
+{
+  "name": "rusant",
+  "displayName": "rusant",
+  "description": "Lightweight Rust language server for fast code navigation",
+  "version": "0.1.0",
+  "publisher": "rusant",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:rust",
+    "workspaceContains:Cargo.toml"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "rusant.restart",
+        "title": "rusant: Restart Server"
+      },
+      {
+        "command": "rusant.toggleTests",
+        "title": "rusant: Toggle Test References"
+      }
+    ],
+    "configuration": {
+      "title": "rusant",
+      "properties": {
+        "rusant.path": {
+          "type": "string",
+          "default": "rusant",
+          "description": "Path to the rusant binary. Falls back to ~/.cargo/bin/rusant when set to \"rusant\"."
+        },
+        "rusant.references.excludeTests": {
+          "type": "boolean",
+          "default": true,
+          "description": "Exclude usages inside test code from Find References results."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "npx @vscode/vsce package --allow-missing-repository"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.0"
+  }
+}
