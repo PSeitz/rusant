@@ -356,82 +356,83 @@ impl<'a> Solver<'a> {
                 let Some(bound_ty_ast) = bound_ast.clone() else {
                     break;
                 };
-                let Some(imp_node) = self.index.impl_node(iref) else {
-                    continue;
-                };
-                let (Some(imp_trait), Some(imp_self)) = (imp_node.trait_(), imp_node.self_ty())
-                else {
-                    continue;
-                };
-
                 let snap = self.table.snapshot();
-                let mut imp_scope = LowerScope::new(self.index.impl_mod_id(iref));
-                imp_scope.bind_generics(self.table, imp_node.generic_param_list().as_ref(), &[]);
-                let Some(imp_tb) = self.lower_trait_bound(&imp_scope, &imp_trait, 0) else {
-                    self.table.rollback(snap);
-                    continue;
-                };
-                if imp_tb.trait_def != owner_trait {
-                    self.table.rollback(snap);
-                    continue;
+                if let Some(matched) = self.try_match_assoc_bound_impl(
+                    iref,
+                    owner_trait,
+                    &owner_mod,
+                    tr_gpl.as_ref(),
+                    &assoc_ast,
+                    &bound_ty_ast,
+                    self_ty,
+                    trait_args,
+                    depth,
+                ) {
+                    return Some(matched);
                 }
-                let lowered_assoc = self.lower_ty(&imp_scope, &assoc_ast);
-                if !self.table.unify_strict(&lowered_assoc, self_ty) {
-                    self.table.rollback(snap);
-                    continue;
-                }
-                let lowered_self = self.lower_ty(&imp_scope, &imp_self);
-                let mut tr_scope = LowerScope::new(owner_mod.clone());
-                tr_scope.self_ty = Some(lowered_self.clone());
-                tr_scope.trait_context = Some((owner_trait, imp_tb.args.clone()));
-                tr_scope.bind_generics(self.table, tr_gpl.as_ref(), &imp_tb.args);
-                let Some(resolved) = self.lower_trait_bound(&tr_scope, &bound_ty_ast, 0) else {
-                    self.table.rollback(snap);
-                    continue;
-                };
-                let resolved_args: Vec<Ty> = resolved
-                    .args
-                    .iter()
-                    .map(|a| {
-                        self.substitute_impl_projections(
-                            a,
-                            owner_trait,
-                            iref,
-                            &lowered_self,
-                            &imp_scope.params,
-                            depth,
-                        )
-                    })
-                    .collect();
-                if !trait_args
-                    .iter()
-                    .zip(&resolved_args)
-                    .all(|(w, g)| self.table.unify_strict(w, g))
-                {
-                    self.table.rollback(snap);
-                    continue;
-                }
-                let resolved_assocs = resolved
-                    .assoc_bindings
-                    .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            self.substitute_impl_projections(
-                                v,
-                                owner_trait,
-                                iref,
-                                &lowered_self,
-                                &imp_scope.params,
-                                depth,
-                            ),
-                        )
-                    })
-                    .collect();
-                return Some(MatchedImpl::without_block(resolved_args, resolved_assocs));
+                self.table.rollback(snap);
             }
         }
         None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_match_assoc_bound_impl(
+        &mut self,
+        iref: ImplRef,
+        owner_trait: DefRef,
+        owner_mod: &ModId,
+        tr_gpl: Option<&ast::GenericParamList>,
+        assoc_ast: &ast::Type,
+        bound_ty_ast: &ast::Type,
+        self_ty: &Ty,
+        trait_args: &[Ty],
+        depth: u8,
+    ) -> Option<MatchedImpl> {
+        let imp_node = self.index.impl_node(iref)?;
+        let (imp_trait, imp_self) = (imp_node.trait_()?, imp_node.self_ty()?);
+
+        let mut imp_scope = LowerScope::new(self.index.impl_mod_id(iref));
+        imp_scope.bind_generics(self.table, imp_node.generic_param_list().as_ref(), &[]);
+        let imp_tb = self.lower_trait_bound(&imp_scope, &imp_trait, 0)?;
+        if imp_tb.trait_def != owner_trait {
+            return None;
+        }
+        let lowered_assoc = self.lower_ty(&imp_scope, assoc_ast);
+        if !self.table.unify_strict(&lowered_assoc, self_ty) {
+            return None;
+        }
+        let lowered_self = self.lower_ty(&imp_scope, &imp_self);
+        let mut tr_scope = LowerScope::new(owner_mod.clone());
+        tr_scope.self_ty = Some(lowered_self.clone());
+        tr_scope.trait_context = Some((owner_trait, imp_tb.args.clone()));
+        tr_scope.bind_generics(self.table, tr_gpl, &imp_tb.args);
+        let resolved = self.lower_trait_bound(&tr_scope, bound_ty_ast, 0)?;
+
+        let subst = |s: &mut Self, ty: &Ty| {
+            s.substitute_impl_projections(
+                ty,
+                owner_trait,
+                iref,
+                &lowered_self,
+                &imp_scope.params,
+                depth,
+            )
+        };
+        let resolved_args: Vec<Ty> = resolved.args.iter().map(|a| subst(self, a)).collect();
+        if !trait_args
+            .iter()
+            .zip(&resolved_args)
+            .all(|(w, g)| self.table.unify_strict(w, g))
+        {
+            return None;
+        }
+        let resolved_assocs = resolved
+            .assoc_bindings
+            .iter()
+            .map(|(k, v)| (k.clone(), subst(self, v)))
+            .collect();
+        Some(MatchedImpl::without_block(resolved_args, resolved_assocs))
     }
 
     fn substitute_impl_projections(

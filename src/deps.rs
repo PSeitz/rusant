@@ -123,10 +123,7 @@ impl ExternalCrateCatalog {
             .skip(1)
             .map(|d| d.join("Cargo.toml"))
             .find(|p| p.is_file())?;
-        let content = fs::read_to_string(&manifest).ok()?;
-        let parsed: CargoManifest = toml::from_str(&content).ok()?;
-        let pkg_name = parsed.package?.name;
-        let crate_ident = pkg_name.replace('-', "_");
+        let crate_ident = read_package_name(&manifest)?.replace('-', "_");
         if !self.has_crate(&crate_ident) {
             return None;
         }
@@ -381,10 +378,16 @@ fn find_git_checkout_dir(
     None
 }
 
+fn read_package_name(toml_path: &Path) -> Option<String> {
+    let content = fs::read_to_string(toml_path).ok()?;
+    Some(
+        toml::from_str::<CargoManifest>(&content)
+            .ok()?
+            .package?
+            .name,
+    )
+}
+
 fn has_package(toml_path: &Path, pkg_name: &str) -> bool {
-    fs::read_to_string(toml_path)
-        .ok()
-        .and_then(|c| toml::from_str::<CargoManifest>(&c).ok())
-        .and_then(|m| m.package)
-        .is_some_and(|p| p.name == pkg_name)
+    read_package_name(toml_path).is_some_and(|n| n == pkg_name)
 }
