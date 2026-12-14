@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
 use crate::index::WorkspaceIndex;
-use crate::parse::{LineIndex, Pos};
+use crate::parse::{LineIndex, Pos, Span};
 use crate::query::{
-    ReferenceOptions, RenameEdit, definition, hover, implementation, prepare_rename, references,
-    rename, type_definition,
+    ReferenceOptions, RenameEdit, definition, hover, implementation, inlay_hints, prepare_rename,
+    references, rename, type_definition,
 };
 
 fn find_pos(src: &str, needle: &str) -> Pos {
@@ -1054,4 +1054,106 @@ mod tests {
     assert!(rename(&mut idx, &path, field_pos, "fn").is_err());
     assert!(rename(&mut idx, &path, field_pos, "123").is_err());
     assert!(prepare_rename(&mut idx, &path, find_pos_in(src, "self.bar", "self")).is_none());
+}
+
+#[test]
+fn inlay_hints_cover_lets_patterns_closures_and_chains() {
+    let path = PathBuf::from("/ws/src/lib.rs");
+    let src = r#"
+pub struct Item { pub id: u64 }
+pub struct Boxed(pub Item);
+impl Boxed {
+    pub fn into_item(self) -> Item { self.0 }
+}
+pub fn make() -> Boxed { Boxed(Item { id: 1 }) }
+
+pub fn demo(items: Vec<Item>, opt: Option<Item>) -> u64 {
+    let annotated: u64 = 42;
+    let inferred = make();
+    let (a, b) = (annotated, inferred);
+    let _ = b.into_item();
+    let chained = make()
+        .into_item()
+        .id;
+    for it in items {
+        let _ = it.id;
+    }
+    if let Some(found) = opt {
+        let _ = found.id;
+    }
+    let m = match opt {
+        Some(v) => v.id,
+        None => 0,
+    };
+    let mapped = [Item { id: 2 }].iter().map(|elem| elem.id);
+    let _ = (a, chained, m, mapped);
+    0
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(path.clone(), src.to_string())],
+    );
+    let full = Span {
+        start: Pos { line: 0, col: 0 },
+        end: Pos { line: 200, col: 0 },
+    };
+    let hints = inlay_hints(&mut idx, &path, full);
+    let lines: Vec<&str> = src.lines().collect();
+    let rendered: Vec<String> = hints
+        .iter()
+        .map(|h| {
+            let line = lines[h.pos.line as usize];
+            let prefix = &line[..h.pos.col as usize];
+            format!(
+                "L{}: {}[{}]",
+                h.pos.line,
+                prefix.trim(),
+                if h.padding_left {
+                    format!(" {}", h.label)
+                } else {
+                    h.label.clone()
+                }
+            )
+        })
+        .collect();
+    let joined = rendered.join("\n");
+
+    // Explicit type annotations are skipped.
+    assert!(!joined.contains("let annotated"), "{joined}");
+    // Unannotated let, tuple pattern, for loop, if-let, match arm, closure param, and multi-line chain.
+    assert!(joined.contains("let inferred[: Boxed]"), "{joined}");
+    assert!(joined.contains("let (a[: u64]"), "{joined}");
+    assert!(joined.contains("let (a, b[: Boxed]"), "{joined}");
+    assert!(joined.contains("let chained[: u64]"), "{joined}");
+    assert!(joined.contains("let chained = make()[ Boxed]"), "{joined}");
+    assert!(joined.contains(".into_item()[ Item]"), "{joined}");
+    assert!(joined.contains("for it[: Item]"), "{joined}");
+    assert!(joined.contains("if let Some(found[: Item]"), "{joined}");
+    assert!(joined.contains("Some(v[: Item]"), "{joined}");
+    // Enum variant `None` in match arm is not annotated.
+    assert!(!joined.contains("None["), "{joined}");
+    assert!(joined.contains("|elem[: &Item]"), "{joined}");
+
+    // Viewport range filtering only returns hints inside the requested span.
+    let narrow_line = lines
+        .iter()
+        .position(|l| l.contains("let inferred = make();"))
+        .unwrap() as u32;
+    let narrow = inlay_hints(
+        &mut idx,
+        &path,
+        Span {
+            start: Pos {
+                line: narrow_line,
+                col: 0,
+            },
+            end: Pos {
+                line: narrow_line + 1,
+                col: 0,
+            },
+        },
+    );
+    assert_eq!(narrow.len(), 1, "{narrow:?}");
+    assert_eq!(narrow[0].label, ": Boxed");
 }

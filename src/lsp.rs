@@ -8,17 +8,17 @@ use lsp_types::notification::{
 };
 use lsp_types::request::{
     DocumentSymbolRequest, GotoDeclaration, GotoDefinition, GotoImplementation, GotoTypeDefinition,
-    HoverRequest, PrepareRenameRequest, References, Rename, Request as LspRequest,
-    WorkspaceSymbolRequest,
+    HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename,
+    Request as LspRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     DeclarationCapability, DocumentSymbol, DocumentSymbolResponse, GotoDefinitionResponse, Hover,
     HoverContents, HoverProviderCapability, ImplementationProviderCapability, InitializeParams,
-    Location as LspLocation, MarkupContent, MarkupKind, OneOf, Position, PrepareRenameResponse,
-    Range, RenameOptions, SaveOptions, ServerCapabilities, SymbolInformation, SymbolKind,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
-    TextDocumentSyncSaveOptions, TextEdit, TypeDefinitionProviderCapability, Uri, WorkspaceEdit,
-    WorkspaceSymbolResponse,
+    InlayHint, InlayHintKind, InlayHintLabel, Location as LspLocation, MarkupContent, MarkupKind,
+    OneOf, Position, PrepareRenameResponse, Range, RenameOptions, SaveOptions, ServerCapabilities,
+    SymbolInformation, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit,
+    TypeDefinitionProviderCapability, Uri, WorkspaceEdit, WorkspaceSymbolResponse,
 };
 use serde::de::DeserializeOwned;
 
@@ -46,6 +46,7 @@ pub fn server_capabilities() -> ServerCapabilities {
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
         rename_provider: Some(OneOf::Right(RenameOptions {
             prepare_provider: Some(true),
             work_done_progress_options: Default::default(),
@@ -375,6 +376,30 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
                     }),
             )
         }),
+        InlayHintRequest::METHOD => {
+            with_params::<lsp_types::InlayHintParams, _>(id, req.params, |p| {
+                let range = Span {
+                    start: from_lsp_pos(p.range.start),
+                    end: from_lsp_pos(p.range.end),
+                };
+                let hints: Vec<InlayHint> = uri_to_path(&p.text_document.uri)
+                    .map(|path| query::inlay_hints(index, &path, range))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| InlayHint {
+                        position: to_lsp_pos(h.pos),
+                        label: InlayHintLabel::String(h.label),
+                        kind: Some(InlayHintKind::TYPE),
+                        text_edits: None,
+                        tooltip: None,
+                        padding_left: h.padding_left.then_some(true),
+                        padding_right: None,
+                        data: None,
+                    })
+                    .collect();
+                Ok(hints)
+            })
+        }
         PrepareRenameRequest::METHOD => {
             with_params::<lsp_types::TextDocumentPositionParams, _>(id, req.params, |p| {
                 Ok(uri_to_path(&p.text_document.uri)
@@ -522,16 +547,16 @@ fn from_lsp_pos(p: Position) -> Pos {
         col: p.character,
     }
 }
+fn to_lsp_pos(p: Pos) -> Position {
+    Position {
+        line: p.line,
+        character: p.col,
+    }
+}
 fn to_lsp_range(s: Span) -> Range {
     Range {
-        start: Position {
-            line: s.start.line,
-            character: s.start.col,
-        },
-        end: Position {
-            line: s.end.line,
-            character: s.end.col,
-        },
+        start: to_lsp_pos(s.start),
+        end: to_lsp_pos(s.end),
     }
 }
 pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {

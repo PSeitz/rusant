@@ -40,6 +40,13 @@ pub struct WorkspaceSymbol {
     pub location: Location,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlayHintItem {
+    pub pos: Pos,
+    pub label: String,
+    pub padding_left: bool,
+}
+
 type BodyCache = FxHashMap<TextRange, Option<InferResult>>;
 
 fn with_solver<R>(index: &mut WorkspaceIndex, f: impl FnOnce(&mut Solver<'_>) -> R) -> R {
@@ -1421,6 +1428,174 @@ fn dedup_locations(locs: Vec<Location>) -> Vec<Location> {
     locs.into_iter()
         .filter(|l| seen.insert((l.path.clone(), l.span.start.line, l.span.start.col)))
         .collect()
+}
+
+pub fn inlay_hints(index: &mut WorkspaceIndex, path: &Path, range: Span) -> Vec<InlayHintItem> {
+    let Some(file_id) = index.file_id(path) else {
+        return Vec::new();
+    };
+    let Some(src) = index.file_text(path) else {
+        return Vec::new();
+    };
+    let Some(sf) = index.file_ast(file_id) else {
+        return Vec::new();
+    };
+    let lines = LineIndex::new(&src);
+    let start_off = lines.byte_offset(&src, range.start).unwrap_or(0);
+    let end_off = lines
+        .byte_offset(&src, range.end)
+        .unwrap_or(src.len() as u32)
+        .max(start_off);
+    let req_range = TextRange::new(start_off.into(), end_off.into());
+
+    let bodies: Vec<SyntaxNode> = sf
+        .syntax()
+        .descendants()
+        .filter_map(|node| {
+            let body = ast::Fn::cast(node.clone())
+                .and_then(|f| f.body().map(|b| b.syntax().clone()))
+                .or_else(|| {
+                    ast::Const::cast(node.clone())
+                        .and_then(|c| c.body().map(|b| b.syntax().clone()))
+                })
+                .or_else(|| {
+                    ast::Static::cast(node).and_then(|s| s.body().map(|b| b.syntax().clone()))
+                })?;
+            body.text_range().intersect(req_range).map(|_| body)
+        })
+        .collect();
+
+    let mut hints = Vec::new();
+    for body in bodies {
+        let Some(res) = infer_body(index, file_id, &body) else {
+            continue;
+        };
+        let mut chain_lines = FxHashSet::default();
+        let mut walk = body.preorder();
+        while let Some(ev) = walk.next() {
+            let WalkEvent::Enter(node) = ev else {
+                continue;
+            };
+            if node != body && ast::Item::can_cast(node.kind()) {
+                walk.skip_subtree();
+                continue;
+            }
+            if node.text_range().intersect(req_range).is_none() {
+                walk.skip_subtree();
+                continue;
+            }
+            if let Some(ls) = ast::LetStmt::cast(node.clone()) {
+                if ls.ty().is_none()
+                    && let Some(pat) = ls.pat()
+                {
+                    collect_pat_hints(index, &src, &lines, req_range, &res, &pat, &mut hints);
+                }
+            } else if let Some(fe) = ast::ForExpr::cast(node.clone()) {
+                if let Some(pat) = fe.pat() {
+                    collect_pat_hints(index, &src, &lines, req_range, &res, &pat, &mut hints);
+                }
+            } else if let Some(le) = ast::LetExpr::cast(node.clone()) {
+                if let Some(pat) = le.pat() {
+                    collect_pat_hints(index, &src, &lines, req_range, &res, &pat, &mut hints);
+                }
+            } else if let Some(arm) = ast::MatchArm::cast(node.clone()) {
+                if let Some(pat) = arm.pat() {
+                    collect_pat_hints(index, &src, &lines, req_range, &res, &pat, &mut hints);
+                }
+            } else if let Some(ce) = ast::ClosureExpr::cast(node.clone()) {
+                for p in ce.param_list().into_iter().flat_map(|pl| pl.params()) {
+                    if p.ty().is_none()
+                        && let Some(pat) = p.pat()
+                    {
+                        collect_pat_hints(index, &src, &lines, req_range, &res, &pat, &mut hints);
+                    }
+                }
+            } else if let Some(recv) = postfix_chain_receiver(&node)
+                && (matches!(
+                    recv,
+                    ast::Expr::MethodCallExpr(_) | ast::Expr::AwaitExpr(_) | ast::Expr::TryExpr(_)
+                ) || (matches!(recv, ast::Expr::CallExpr(_))
+                    && node
+                        .parent()
+                        .is_some_and(|p| postfix_chain_receiver(&p).is_some())))
+            {
+                let recv_range = recv.syntax().text_range();
+                if req_range.contains(recv_range.end()) {
+                    let recv_end = lines.pos(&src, u32::from(recv_range.end()));
+                    let outer_end = lines.pos(&src, u32::from(node.text_range().end()));
+                    if recv_end.line < outer_end.line
+                        && chain_lines.insert(recv_end.line)
+                        && let Some(ty) = res.types.get(&recv_range)
+                        && let Some(label) = format_hint_type(index, ty)
+                    {
+                        hints.push(InlayHintItem {
+                            pos: recv_end,
+                            label,
+                            padding_left: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    hints.sort_by_key(|a| (a.pos.line, a.pos.col));
+    hints.dedup_by(|a, b| a.pos == b.pos && a.label == b.label);
+    hints
+}
+
+fn postfix_chain_receiver(node: &SyntaxNode) -> Option<ast::Expr> {
+    ast::MethodCallExpr::cast(node.clone())
+        .and_then(|e| e.receiver())
+        .or_else(|| ast::FieldExpr::cast(node.clone()).and_then(|e| e.expr()))
+        .or_else(|| ast::AwaitExpr::cast(node.clone()).and_then(|e| e.expr()))
+        .or_else(|| ast::TryExpr::cast(node.clone()).and_then(|e| e.expr()))
+}
+
+fn collect_pat_hints(
+    index: &WorkspaceIndex,
+    src: &str,
+    lines: &LineIndex,
+    req_range: TextRange,
+    res: &InferResult,
+    pat: &ast::Pat,
+    out: &mut Vec<InlayHintItem>,
+) {
+    for ip in pat.syntax().descendants().filter_map(ast::IdentPat::cast) {
+        let Some(name) = ip.name() else { continue };
+        let name_range = name.syntax().text_range();
+        if !req_range.contains_range(name_range) || res.resolutions.contains_key(&name_range) {
+            continue;
+        }
+        let Some(ty) = res.types.get(&name_range) else {
+            continue;
+        };
+        let Some(ty_str) = format_hint_type(index, ty) else {
+            continue;
+        };
+        out.push(InlayHintItem {
+            pos: lines.pos(src, u32::from(name_range.end())),
+            label: format!(": {ty_str}"),
+            padding_left: false,
+        });
+    }
+}
+
+fn format_hint_type(index: &WorkspaceIndex, ty: &Ty) -> Option<String> {
+    if matches!(ty, Ty::Unknown | Ty::Infer(_)) {
+        return None;
+    }
+    let formatted = ty.format(index).replace("{unknown}", "_");
+    if formatted.is_empty() || formatted == "_" {
+        return None;
+    }
+    const MAX_LEN: usize = 60;
+    if formatted.chars().count() > MAX_LEN {
+        let cut: String = formatted.chars().take(MAX_LEN - 1).collect();
+        Some(format!("{cut}…"))
+    } else {
+        Some(formatted)
+    }
 }
 
 #[cfg(test)]

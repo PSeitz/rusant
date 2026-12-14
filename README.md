@@ -4,8 +4,8 @@ Lightweight Rust language server for fast code navigation.
 
 ## Goal
 
-`rusant` targets 99% of day-to-day Rust code navigation with a fraction of `rust-analyzer`'s memory and disk footprint. 
-Running multiple `rust-analyzer` instances across large workspaces regular uses all of my RAM, which is unreasonable when you primarily want to jump to definitions, inspect types, and trace callers.
+`rusant` targets 99% of day-to-day Rust code navigation with a fraction of `rust-analyzer`'s memory and no disk footprint. 
+Running multiple `rust-analyzer` instances regular uses all of my RAM, which is unreasonable when you primarily want to jump to definitions, and trace callers.
 Incremental builds also regularly exhaust my disk space too. They are partially triggered by `rust-analyzer`'s background `cargo check`.
 
 `rusant` aims to be good enough for reading and navigating Rust codebases rather than a full IDE or compiler replacement. 
@@ -24,13 +24,14 @@ It's opinionated, since I have very good opinions:
 - `textDocument/references` (`gr`)
 - `textDocument/rename` and `textDocument/prepareRename`
 - `textDocument/hover` (`K`)
+- `textDocument/inlayHint` (inferred binding, closure parameter, and method-chain types)
 - `textDocument/documentSymbol`
 - `workspace/symbol`
 
 ## How it works
 
 - **Parallel syntax-only scan**: parses workspace `.rs` files with `ra_ap_syntax` into a compact item and module index, keeping startup in ~100–250 ms and RSS in tens of MiB.
-- **On-demand type resolution**: parses function bodies and lowers AST types lazily with an AST cache (evicting at 1,024 files), using local Hindley-Milner unification, autoderef, generic substitution, associated-type projection, and trait/derive resolution.
+- **On-demand type resolution**: parses function bodies and lowers AST types lazily with a 64-file LRU AST cache, using local Hindley-Milner unification, autoderef, generic substitution, associated-type projection, and trait/derive resolution.
 - **Lazy external dependencies and stdlib**: resolves crate dependencies from `Cargo.toml` and `Cargo.lock`, loading crates from `~/.cargo/registry/src`, `~/.cargo/git/checkouts`, path dependencies, and the `rustup` `rust-src` sysroot only when referenced.
 - **Syntax-level only**: skips `cargo check`, proc-macro expansion, and build scripts, so navigation covers code present in source files.
 
