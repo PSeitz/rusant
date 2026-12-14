@@ -3,7 +3,22 @@
   "displayName": "rusant",
   "description": "Lightweight Rust language server for fast code navigation",
   "version": "0.1.0",
-  "publisher": "rusant",
+  "publisher": "PSeitz",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PSeitz/rusant.git"
+  },
+  "homepage": "https://github.com/PSeitz/rusant#readme",
+  "bugs": {
+    "url": "https://github.com/PSeitz/rusant/issues"
+  },
+  "keywords": [
+    "rust",
+    "lsp",
+    "language-server",
+    "navigation"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -43,10 +58,11 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./",
-    "package": "npx @vscode/vsce package --allow-missing-repository"
+    "vscode:prepublish": "npm run typecheck && npm run compile",
+    "typecheck": "tsc --noEmit",
+    "compile": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --target=node18 --minify",
+    "watch": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --target=node18 --sourcemap --watch",
+    "package": "npx @vscode/vsce package --no-dependencies"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
@@ -54,6 +70,7 @@
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
+    "esbuild": "^0.25.0",
     "typescript": "^5.7.0"
   }
 }

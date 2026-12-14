@@ -3,6 +3,13 @@ name = "rusant"
 version = "0.1.0"
 edition = "2024"
 description = "Lightweight syntax-based Rust LSP for fast code navigation"
+license = "MIT"
+repository = "https://github.com/PSeitz/rusant"
+homepage = "https://github.com/PSeitz/rusant"
+readme = "README.md"
+keywords = ["lsp", "rust", "language-server", "navigation"]
+categories = ["development-tools"]
+exclude = [".github/", "editors/"]
 
 [dependencies]
 ignore = "0.4.35"

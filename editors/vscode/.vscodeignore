@@ -1,6 +1,8 @@
 .vscode/**
 .vscode-test/**
+node_modules/**
 src/**
+package-lock.json
 tsconfig.json
 *.vsix
 **/*.map

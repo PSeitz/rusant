@@ -1,2 +1,0 @@
-[build]
-rustflags = ["--cfg", "no_salsa_async_drops"]

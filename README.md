@@ -38,11 +38,15 @@ It's opinionated, since I have very good opinions:
 
 ### Install
 
+From crates.io:
+
 ```sh
-cargo install --path .
+cargo install rusant
 ```
 
-This installs the `rusant` binary to `~/.cargo/bin/rusant`. For standard library navigation (`core`, `alloc`, `std`), install the `rust-src` component:
+Prebuilt binaries for macOS, Linux, and Windows are also attached to [GitHub Releases](https://github.com/PSeitz/rusant/releases). To build from a local checkout instead, run `cargo install --path .`.
+
+For standard library navigation (`core`, `alloc`, `std`), install the `rust-src` component:
 
 ```sh
 rustup component add rust-src
@@ -73,7 +77,13 @@ language-servers = ["rusant"]
 
 ### VS Code
 
-Build and install the bundled extension from `editors/vscode`:
+Download `rusant-<version>.vsix` from [GitHub Releases](https://github.com/PSeitz/rusant/releases) and install it:
+
+```sh
+code --install-extension rusant-0.1.0.vsix
+```
+
+Or build the `.vsix` locally from `editors/vscode`:
 
 ```sh
 cd editors/vscode
