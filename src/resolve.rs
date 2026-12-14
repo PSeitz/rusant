@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use ra_ap_syntax::SmolStr;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::index::{DefRef, ModId, WorkspaceIndex};
@@ -51,7 +52,7 @@ pub fn resolve_path(
     segments: &[String],
     ns: Namespace,
 ) -> Vec<ResolvedItem> {
-    Resolver::new(index).resolve_path(cur_mod, segments, ns, true, 0)
+    Resolver::new(index, true).resolve_path(cur_mod, segments, ns, true, 0)
 }
 
 pub fn resolve_path_no_prelude(
@@ -60,7 +61,7 @@ pub fn resolve_path_no_prelude(
     segments: &[String],
     ns: Namespace,
 ) -> Vec<ResolvedItem> {
-    Resolver::new(index).resolve_path(cur_mod, segments, ns, false, 0)
+    Resolver::new(index, true).resolve_path(cur_mod, segments, ns, false, 0)
 }
 
 pub fn resolve_use_path_from(
@@ -69,19 +70,49 @@ pub fn resolve_use_path_from(
     path: &[String],
     ns: Namespace,
 ) -> Vec<ResolvedItem> {
-    Resolver::new(index).resolve_use_path(mod_id, path, ns, 0)
+    Resolver::new(index, true).resolve_use_path(mod_id, path, ns, 0)
+}
+
+pub fn in_scope_traits(
+    index: &mut WorkspaceIndex,
+    cur_mod: &ModId,
+    load_external: bool,
+) -> Vec<DefRef> {
+    let (mut traits, mut seen, mut visited) =
+        (Vec::new(), FxHashSet::default(), FxHashSet::default());
+    Resolver::new(index, load_external).collect_traits(
+        cur_mod,
+        false,
+        &mut visited,
+        &mut seen,
+        &mut traits,
+        0,
+    );
+    if let Some(pmod) = prelude_mod(index, cur_mod, "rust_2024", true) {
+        Resolver::new(index, true).collect_traits(
+            &pmod,
+            true,
+            &mut visited,
+            &mut seen,
+            &mut traits,
+            0,
+        );
+    }
+    traits
 }
 
 struct Resolver<'a> {
     index: &'a mut WorkspaceIndex,
-    active_lookups: FxHashSet<(ModId, String, Namespace)>,
-    empty_lookups: FxHashSet<(ModId, String, Namespace)>,
+    load_external: bool,
+    active_lookups: FxHashSet<(ModId, SmolStr, Namespace)>,
+    empty_lookups: FxHashSet<(ModId, SmolStr, Namespace)>,
 }
 
 impl<'a> Resolver<'a> {
-    fn new(index: &'a mut WorkspaceIndex) -> Self {
+    fn new(index: &'a mut WorkspaceIndex, load_external: bool) -> Self {
         Self {
             index,
+            load_external,
             active_lookups: FxHashSet::default(),
             empty_lookups: FxHashSet::default(),
         }
@@ -138,7 +169,15 @@ impl<'a> Resolver<'a> {
                     found.push(ResolvedItem::Primitive(p));
                 }
                 if found.is_empty() && allow_prelude {
-                    found = self.lookup_in_prelude(cur_mod, first, first_ns, depth + 1);
+                    for ed in ["rust_2024", "v1"] {
+                        if let Some(pmod) = prelude_mod(self.index, cur_mod, ed, self.load_external)
+                        {
+                            found = self.lookup_in_module(&pmod, first, first_ns, true, depth + 1);
+                            if !found.is_empty() {
+                                break;
+                            }
+                        }
+                    }
                 }
                 if found.is_empty()
                     && segments.len() == 1
@@ -167,7 +206,7 @@ impl<'a> Resolver<'a> {
                     ResolvedItem::Def(dref) => {
                         for c in self.index.children_of(dref) {
                             let cd = self.index.get_def(c);
-                            if cd.name == *seg && matches_namespace(cd.kind, seg_ns) {
+                            if cd.name == seg.as_str() && matches_namespace(cd.kind, seg_ns) {
                                 next.push(ResolvedItem::Def(c));
                             }
                         }
@@ -196,41 +235,15 @@ impl<'a> Resolver<'a> {
                     .and_then(|cid| self.index.crates[cid].extern_crates.get(name))
             })
             .cloned()
-            .unwrap_or_else(|| name.to_string());
+            .unwrap_or_else(|| SmolStr::new(name));
         let cid = self.index.crate_id_by_name(&target).or_else(|| {
-            (self.index.external_catalog.has_crate(&target)
+            (self.load_external
+                && self.index.external_catalog.has_crate(&target)
                 && self.index.ensure_external_crate(&target))
             .then(|| self.index.crate_id_by_name(&target))
             .flatten()
         })?;
         Some(ModId::crate_root(Some(cid)))
-    }
-
-    fn lookup_in_prelude(
-        &mut self,
-        cur_mod: &ModId,
-        name: &str,
-        ns: Namespace,
-        depth: u8,
-    ) -> Vec<ResolvedItem> {
-        let krate = prelude_crate(self.index, cur_mod);
-        if !self.index.ensure_external_crate(krate) {
-            return Vec::new();
-        }
-        let Some(cid) = self.index.crate_id_by_name(krate) else {
-            return Vec::new();
-        };
-        for ed in ["rust_2024", "v1"] {
-            let pmod = ModId {
-                crate_id: Some(cid),
-                path: vec!["prelude".into(), ed.into()],
-            };
-            let hits = self.lookup_in_module(&pmod, name, ns, true, depth);
-            if !hits.is_empty() {
-                return hits;
-            }
-        }
-        Vec::new()
     }
 
     fn lookup_in_module(
@@ -244,7 +257,7 @@ impl<'a> Resolver<'a> {
         if depth > 16 {
             return Vec::new();
         }
-        let key = (mod_id.clone(), name.to_string(), ns);
+        let key = (mod_id.clone(), SmolStr::new(name), ns);
         if self.empty_lookups.contains(&key) || !self.active_lookups.insert(key.clone()) {
             return Vec::new();
         }
@@ -298,19 +311,29 @@ impl<'a> Resolver<'a> {
                 .modules
                 .get(mod_id)
                 .and_then(|s| s.extern_crates.get(name).cloned())
-            && self.index.ensure_external_crate(&crate_name)
+            && (self.index.crate_id_by_name(&crate_name).is_some()
+                || (self.load_external && self.index.ensure_external_crate(&crate_name)))
             && let Some(cid) = self.index.crate_id_by_name(&crate_name)
         {
             return vec![ResolvedItem::Module(ModId::crate_root(Some(cid)))];
         }
 
-        let uses = module_uses(self.index, mod_id);
-        for (path, alias, is_glob, is_pub) in &uses {
-            if *is_glob || (pub_only && !*is_pub) || alias.as_deref() == Some("_") {
+        let uses = self
+            .index
+            .modules
+            .get(mod_id)
+            .map_or_else(Vec::new, |s| s.uses.clone());
+        for &(fid, uidx) in &uses {
+            let Some(u) = self.index.get_file(fid).summary.uses.get(uidx as usize) else {
                 continue;
-            }
-            if alias.as_deref().or_else(|| path.last().map(String::as_str)) == Some(name) {
-                out.extend(self.resolve_use_path(mod_id, path, ns, depth + 1));
+            };
+            if !u.is_glob
+                && (!pub_only || u.is_pub)
+                && u.alias.as_deref() != Some("_")
+                && u.alias.as_deref().or_else(|| u.last_seg()) == Some(name)
+            {
+                let path = u.segments();
+                out.extend(self.resolve_use_path(mod_id, &path, ns, depth + 1));
             }
         }
         if !out.is_empty() {
@@ -318,11 +341,15 @@ impl<'a> Resolver<'a> {
             return out;
         }
 
-        for (path, _, is_glob, is_pub) in &uses {
-            if !*is_glob || (pub_only && !*is_pub) {
+        for &(fid, uidx) in &uses {
+            let Some(u) = self.index.get_file(fid).summary.uses.get(uidx as usize) else {
+                continue;
+            };
+            if !u.is_glob || (pub_only && !u.is_pub) {
                 continue;
             }
-            for target in self.resolve_use_path(mod_id, path, Namespace::Type, depth + 1) {
+            let path = u.segments();
+            for target in self.resolve_use_path(mod_id, &path, Namespace::Type, depth + 1) {
                 match target {
                     ResolvedItem::Module(tmod) => {
                         let tpub = tmod != *mod_id && tmod.crate_id != mod_id.crate_id;
@@ -352,19 +379,98 @@ impl<'a> Resolver<'a> {
         depth: u8,
     ) -> Vec<ResolvedItem> {
         let hits = self.resolve_path(mod_id, path, ns, false, depth);
-        if !hits.is_empty() {
-            return hits;
-        }
-        if !mod_id.path.is_empty()
-            && !matches!(
+        if !hits.is_empty()
+            || mod_id.path.is_empty()
+            || matches!(
                 path.first().map(String::as_str),
                 Some("crate" | "self" | "super")
             )
         {
-            return self.resolve_path(&ModId::crate_root(mod_id.crate_id), path, ns, false, depth);
+            return hits;
         }
-        Vec::new()
+        self.resolve_path(&ModId::crate_root(mod_id.crate_id), path, ns, false, depth)
     }
+
+    fn collect_traits(
+        &mut self,
+        mod_id: &ModId,
+        pub_only: bool,
+        visited: &mut FxHashSet<ModId>,
+        seen: &mut FxHashSet<DefRef>,
+        out: &mut Vec<DefRef>,
+        depth: u8,
+    ) {
+        if depth > 12 || !visited.insert(mod_id.clone()) {
+            return;
+        }
+        if let Some(scope) = self.index.modules.get(mod_id) {
+            for &dref in scope.items.values().flatten() {
+                if self.index.get_def(dref).kind == DefKind::Trait && seen.insert(dref) {
+                    out.push(dref);
+                }
+            }
+        }
+        let uses = self
+            .index
+            .modules
+            .get(mod_id)
+            .map_or_else(Vec::new, |s| s.uses.clone());
+        for (fid, uidx) in uses {
+            let Some(u) = self.index.get_file(fid).summary.uses.get(uidx as usize) else {
+                continue;
+            };
+            if pub_only && !u.is_pub {
+                continue;
+            }
+            let (path, is_glob) = (u.segments(), u.is_glob);
+            // Non-glob lowercase imports (e.g. `use tracing::info;`) are functions/modules, not traits;
+            // still resolve them if already loaded, without eagerly parsing external crates.
+            let allow_load = self.load_external
+                && (is_glob
+                    || u.last_seg()
+                        .is_none_or(|s| !s.starts_with(|c: char| c.is_ascii_lowercase())));
+            let prev = self.load_external;
+            self.load_external = allow_load;
+            let resolved = self.resolve_use_path(mod_id, &path, Namespace::Type, depth + 1);
+            self.load_external = prev;
+            for t in resolved {
+                match t {
+                    ResolvedItem::Module(tmod) if is_glob => {
+                        let tpub = tmod != *mod_id && tmod.crate_id != mod_id.crate_id;
+                        self.collect_traits(&tmod, tpub, visited, seen, out, depth + 1);
+                    }
+                    ResolvedItem::Def(d)
+                        if !is_glob
+                            && self.index.get_def(d).kind == DefKind::Trait
+                            && seen.insert(d) =>
+                    {
+                        out.push(d);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn prelude_mod(
+    index: &mut WorkspaceIndex,
+    cur_mod: &ModId,
+    edition: &'static str,
+    load: bool,
+) -> Option<ModId> {
+    let krate = if matches!(index.crate_name(cur_mod.crate_id), Some("core" | "alloc")) {
+        "core"
+    } else {
+        "std"
+    };
+    if load {
+        index.ensure_external_crate(krate);
+    }
+    Some(ModId {
+        crate_id: Some(index.crate_id_by_name(krate)?),
+        path: vec![SmolStr::new_static("prelude"), SmolStr::new_static(edition)],
+    })
 }
 
 fn parent_mod(index: &WorkspaceIndex, mod_id: &ModId) -> ModId {
@@ -376,98 +482,6 @@ fn parent_mod(index: &WorkspaceIndex, mod_id: &ModId) -> ModId {
     ModId {
         crate_id: mod_id.crate_id,
         path,
-    }
-}
-
-fn prelude_crate(index: &WorkspaceIndex, cur_mod: &ModId) -> &'static str {
-    if matches!(index.crate_name(cur_mod.crate_id), Some("core" | "alloc")) {
-        "core"
-    } else {
-        "std"
-    }
-}
-
-fn module_uses(
-    index: &WorkspaceIndex,
-    mod_id: &ModId,
-) -> Vec<(Vec<String>, Option<String>, bool, bool)> {
-    index
-        .modules
-        .get(mod_id)
-        .map(|s| {
-            s.uses
-                .iter()
-                .filter_map(|&(fid, uidx)| {
-                    let u = index.get_file(fid).summary.uses.get(uidx)?;
-                    Some((u.path.clone(), u.alias.clone(), u.is_glob, u.is_pub))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub fn in_scope_traits(index: &mut WorkspaceIndex, cur_mod: &ModId) -> Vec<DefRef> {
-    let (mut traits, mut seen, mut visited) =
-        (Vec::new(), FxHashSet::default(), FxHashSet::default());
-    collect_module_traits(
-        index,
-        cur_mod,
-        false,
-        &mut visited,
-        &mut seen,
-        &mut traits,
-        0,
-    );
-    let krate = prelude_crate(index, cur_mod);
-    if index.ensure_external_crate(krate)
-        && let Some(cid) = index.crate_id_by_name(krate)
-    {
-        let pmod = ModId {
-            crate_id: Some(cid),
-            path: vec!["prelude".into(), "rust_2024".into()],
-        };
-        collect_module_traits(index, &pmod, true, &mut visited, &mut seen, &mut traits, 0);
-    }
-    traits
-}
-
-fn collect_module_traits(
-    index: &mut WorkspaceIndex,
-    mod_id: &ModId,
-    pub_only: bool,
-    visited: &mut FxHashSet<ModId>,
-    seen: &mut FxHashSet<DefRef>,
-    out: &mut Vec<DefRef>,
-    depth: u8,
-) {
-    if depth > 12 || !visited.insert(mod_id.clone()) {
-        return;
-    }
-    if let Some(scope) = index.modules.get(mod_id) {
-        for &dref in scope.items.values().flatten() {
-            if index.get_def(dref).kind == DefKind::Trait && seen.insert(dref) {
-                out.push(dref);
-            }
-        }
-    }
-    for (path, _, is_glob, is_pub) in module_uses(index, mod_id) {
-        if pub_only && !is_pub {
-            continue;
-        }
-        for t in Resolver::new(index).resolve_use_path(mod_id, &path, Namespace::Type, depth + 1) {
-            match t {
-                ResolvedItem::Module(tmod) if is_glob => {
-                    let tpub = tmod != *mod_id && tmod.crate_id != mod_id.crate_id;
-                    collect_module_traits(index, &tmod, tpub, visited, seen, out, depth + 1);
-                }
-                ResolvedItem::Def(d)
-                    if !is_glob && index.get_def(d).kind == DefKind::Trait && seen.insert(d) =>
-                {
-                    out.push(d);
-                }
-                _ => {}
-            }
-        }
     }
 }
 
@@ -515,7 +529,7 @@ pub fn module_locations(index: &WorkspaceIndex, mod_id: &ModId) -> Vec<(PathBuf,
         && let Some(defs) = index
             .modules
             .get(&parent_mod(index, mod_id))
-            .and_then(|s| s.items.get(last))
+            .and_then(|s| s.items.get(last.as_str()))
     {
         for &dref in defs {
             let d = index.get_def(dref);

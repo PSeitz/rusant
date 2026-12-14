@@ -25,29 +25,30 @@ pub fn generic_bounds(
 ) -> Vec<(BoundSubject, Vec<ast::Type>)> {
     let mut out = Vec::new();
     for tp in type_params_of(gpl) {
-        if let Some(n) = tp.name() {
-            let bs = bound_types(tp.type_bound_list());
-            if !bs.is_empty() {
-                out.push((BoundSubject::Param(strip_raw_ident(&n.text())), bs));
-            }
+        let bs = bound_types(tp.type_bound_list());
+        if !bs.is_empty()
+            && let Some(n) = tp.name()
+        {
+            out.push((
+                BoundSubject::Param(strip_raw_ident(n.text()).to_string()),
+                bs,
+            ));
         }
     }
     for pred in wc.into_iter().flat_map(|w| w.predicates()) {
-        let Some(ty) = pred.ty() else { continue };
-        let bs = bound_types(pred.type_bound_list());
+        let (Some(ty), bs) = (pred.ty(), bound_types(pred.type_bound_list())) else {
+            continue;
+        };
         if bs.is_empty() {
             continue;
         }
-        if let ast::Type::PathType(pt) = &ty
-            && let Some(p) = pt.path()
-        {
-            let segs = path_segments(&p);
-            if segs.len() == 1 {
-                out.push((BoundSubject::Param(segs[0].clone()), bs));
-                continue;
+        let subj = match &ty {
+            ast::Type::PathType(pt) if pt.path().is_some_and(|p| path_segments(&p).len() == 1) => {
+                BoundSubject::Param(path_segments(&pt.path().unwrap()).pop().unwrap())
             }
-        }
-        out.push((BoundSubject::Type(ty), bs));
+            _ => BoundSubject::Type(ty),
+        };
+        out.push((subj, bs));
     }
     out
 }
@@ -76,8 +77,7 @@ pub fn def_generics(
 ) -> (Option<ast::GenericParamList>, Option<ast::WhereClause>) {
     index
         .def_node::<ast::AnyHasGenericParams>(dref)
-        .map(|n| (n.generic_param_list(), n.where_clause()))
-        .unwrap_or((None, None))
+        .map_or((None, None), |n| (n.generic_param_list(), n.where_clause()))
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +109,8 @@ impl LowerScope {
         for (i, tp) in type_params_of(gpl).into_iter().enumerate() {
             if let Some(n) = tp.name() {
                 let ty = args.get(i).cloned().unwrap_or_else(|| table.new_var());
-                self.params.insert(strip_raw_ident(&n.text()), ty);
+                self.params
+                    .insert(strip_raw_ident(n.text()).to_string(), ty);
             }
         }
     }
@@ -137,7 +138,7 @@ impl<'a> Solver<'a> {
     ) {
         for tp in type_params_of(gpl) {
             if let Some(n) = tp.name() {
-                let name = strip_raw_ident(&n.text());
+                let name = strip_raw_ident(n.text()).to_string();
                 let id = *next_rigid;
                 *next_rigid += 1;
                 scope.params.insert(
@@ -205,13 +206,11 @@ impl<'a> Solver<'a> {
             ast::Type::FnPtrType(ft) => {
                 let params = ft
                     .param_list()
-                    .map(|pl| {
-                        pl.params()
-                            .filter_map(|p| p.ty())
-                            .map(|t| self.lower_ty_inner(scope, &t, d))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                    .into_iter()
+                    .flat_map(|pl| pl.params())
+                    .filter_map(|p| p.ty())
+                    .map(|t| self.lower_ty_inner(scope, &t, d))
+                    .collect();
                 let ret = ft
                     .ret_type()
                     .and_then(|r| r.ty())
@@ -326,10 +325,7 @@ impl<'a> Solver<'a> {
                         );
                         return Ty::Adt { def: def_ref, args };
                     }
-                    DefKind::TypeAlias => {
-                        if depth > 14 {
-                            return Ty::Unknown;
-                        }
+                    DefKind::TypeAlias if depth <= 14 => {
                         let Some(ta) = self.index.def_node::<ast::TypeAlias>(def_ref) else {
                             return Ty::Unknown;
                         };
@@ -384,7 +380,7 @@ impl<'a> Solver<'a> {
                 ast::GenericArg::AssocTypeArg(a) => {
                     if let (Some(n), Some(t)) = (a.name_ref(), a.ty()) {
                         assoc.push((
-                            strip_raw_ident(&n.text()),
+                            strip_raw_ident(n.text()).to_string(),
                             self.lower_ty_inner(scope, &t, depth),
                         ));
                     }
@@ -413,11 +409,10 @@ impl<'a> Solver<'a> {
             if let Some((_, v)) = b.assoc_bindings.iter().find(|(k, _)| k == assoc) {
                 return Some(v.clone());
             }
-            let has_assoc = self.index.children_of(b.trait_def).into_iter().any(|c| {
+            if self.index.children_of(b.trait_def).into_iter().any(|c| {
                 let d = self.index.get_def(c);
                 d.kind == DefKind::TypeAlias && d.name == assoc
-            });
-            if has_assoc {
+            }) {
                 return Some(Ty::Projection {
                     self_ty: Box::new(self_ty.clone()),
                     trait_def: b.trait_def,
@@ -470,23 +465,25 @@ impl<'a> Solver<'a> {
         explicit: &[Ty],
         depth: u8,
     ) -> Vec<Ty> {
-        let mut out = Vec::new();
-        for (i, tp) in type_params_of(gpl).into_iter().enumerate() {
-            let arg_ty = match explicit.get(i).cloned() {
-                Some(t) => t,
-                None => match tp.default_type() {
-                    Some(dt) => self.lower_ty_inner(scope, &dt, depth),
-                    None => self.table.new_var(),
-                },
-            };
-            if let Some(n) = tp.name() {
-                scope
-                    .params
-                    .insert(strip_raw_ident(&n.text()), arg_ty.clone());
-            }
-            out.push(arg_ty);
-        }
-        out
+        type_params_of(gpl)
+            .into_iter()
+            .enumerate()
+            .map(|(i, tp)| {
+                let arg_ty = match explicit.get(i).cloned() {
+                    Some(t) => t,
+                    None => match tp.default_type() {
+                        Some(dt) => self.lower_ty_inner(scope, &dt, depth),
+                        None => self.table.new_var(),
+                    },
+                };
+                if let Some(n) = tp.name() {
+                    scope
+                        .params
+                        .insert(strip_raw_ident(n.text()).to_string(), arg_ty.clone());
+                }
+                arg_ty
+            })
+            .collect()
     }
 
     pub fn fn_signature(
@@ -547,12 +544,10 @@ impl<'a> Solver<'a> {
 
         let params = fn_node
             .param_list()
-            .map(|pl| {
-                pl.params()
-                    .map(|p| p.ty().map_or(Ty::Unknown, |t| self.lower_ty(&scope, &t)))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .flat_map(|pl| pl.params())
+            .map(|p| p.ty().map_or(Ty::Unknown, |t| self.lower_ty(&scope, &t)))
+            .collect();
         let mut ret = fn_node
             .ret_type()
             .and_then(|r| r.ty())
@@ -578,7 +573,7 @@ impl<'a> Solver<'a> {
     }
 
     pub fn field_type(&mut self, adt_def: DefRef, adt_args: &[Ty], field_def: DefRef) -> Ty {
-        let ast_ty = self
+        let Some(ast_ty) = self
             .index
             .def_node::<ast::RecordField>(field_def)
             .and_then(|f| f.ty())
@@ -586,8 +581,8 @@ impl<'a> Solver<'a> {
                 self.index
                     .def_node::<ast::TupleField>(field_def)
                     .and_then(|f| f.ty())
-            });
-        let Some(ast_ty) = ast_ty else {
+            })
+        else {
             return Ty::Unknown;
         };
         let mut scope = LowerScope::new(self.index.def_mod_id(adt_def));
@@ -597,7 +592,7 @@ impl<'a> Solver<'a> {
     }
 
     pub fn const_or_static_type(&mut self, def_ref: DefRef) -> Ty {
-        let ast_ty = self
+        let Some(ast_ty) = self
             .index
             .def_node::<ast::Const>(def_ref)
             .and_then(|c| c.ty())
@@ -605,8 +600,8 @@ impl<'a> Solver<'a> {
                 self.index
                     .def_node::<ast::Static>(def_ref)
                     .and_then(|s| s.ty())
-            });
-        let Some(ast_ty) = ast_ty else {
+            })
+        else {
             return Ty::Unknown;
         };
         let scope = LowerScope::new(self.index.def_mod_id(def_ref));
@@ -618,7 +613,7 @@ fn split_qualified_path(path: &ast::Path) -> Option<(ast::Type, Option<ast::Type
     let assoc = path
         .segment()
         .and_then(|s| s.name_ref())
-        .map(|n| strip_raw_ident(&n.text()))?;
+        .map(|n| strip_raw_ident(n.text()).to_string())?;
     let mut cur = path.qualifier();
     while let Some(p) = cur {
         if let Some(ta) = p.segment().and_then(|s| s.type_anchor()) {

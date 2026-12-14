@@ -20,8 +20,9 @@ use lsp_types::{
     TextDocumentSyncSaveOptions, TextEdit, TypeDefinitionProviderCapability, Uri, WorkspaceEdit,
     WorkspaceSymbolResponse,
 };
+use serde::de::DeserializeOwned;
 
-use crate::index::{FileId, WorkspaceIndex, canonicalize_or_keep, resolve_workspace_root};
+use crate::index::{DefRef, FileId, WorkspaceIndex, canonicalize_or_keep, resolve_workspace_root};
 use crate::parse::{DefKind, LineIndex, Pos, Span};
 use crate::query;
 
@@ -67,12 +68,14 @@ impl Default for ServerConfig {
 }
 
 fn apply_settings(config: &mut ServerConfig, val: &serde_json::Value) {
-    let flag = val
-        .pointer("/rusant/references/excludeTests")
-        .or_else(|| val.pointer("/references/excludeTests"))
-        .or_else(|| val.pointer("/excludeTests"))
-        .and_then(|v| v.as_bool());
-    if let Some(b) = flag {
+    if let Some(b) = [
+        "/rusant/references/excludeTests",
+        "/references/excludeTests",
+        "/excludeTests",
+    ]
+    .into_iter()
+    .find_map(|p| val.pointer(p).and_then(|v| v.as_bool()))
+    {
         config.exclude_tests = b;
     }
 }
@@ -89,7 +92,7 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     if let Some(root) = extract_workspace_root(&init_params).or_else(|| {
         std::env::current_dir()
             .ok()
-            .and_then(|cwd| find_project_root(&cwd))
+            .and_then(|d| find_project_root(&d))
     }) {
         workspaces.add_root(&root);
     }
@@ -106,49 +109,86 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                     .sender
                     .send(Message::Response(handle_request(idx, &config, req)))?;
             }
-            Message::Notification(not) => {
-                if not.method == DidChangeConfiguration::METHOD {
-                    if let Ok(p) = serde_json::from_value::<lsp_types::DidChangeConfigurationParams>(
-                        not.params,
-                    ) {
-                        apply_settings(&mut config, &p.settings);
-                    }
-                    continue;
-                }
-                if not.method == DidChangeWatchedFiles::METHOD {
-                    if let Ok(p) =
-                        serde_json::from_value::<lsp_types::DidChangeWatchedFilesParams>(not.params)
-                    {
-                        for ev in p.changes {
-                            if let Some(path) = uri_to_path(&ev.uri)
-                                && path.extension().and_then(|e| e.to_str()) == Some("rs")
-                                && let Some(idx) = workspaces.existing_for_doc(&path)
-                            {
-                                idx.reload_from_disk(&path);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if not.method == DidCloseTextDocument::METHOD {
-                    if let Some(path) = request_doc_path(&not.params)
-                        && let Some(idx) = workspaces.existing_for_doc(&path)
-                    {
-                        idx.close_file(&path);
-                    }
-                    continue;
-                }
-                if let Some(path) = request_doc_path(&not.params) {
-                    let idx = workspaces.for_doc(Some(&path));
-                    handle_doc_notification(idx, not);
-                }
-            }
+            Message::Notification(not) => handle_notification(&mut workspaces, &mut config, not),
             Message::Response(_) => {}
         }
     }
     drop(connection);
     io_threads.join()?;
     Ok(())
+}
+
+fn on_notif<P: DeserializeOwned>(raw: serde_json::Value, f: impl FnOnce(P)) {
+    if let Ok(p) = serde_json::from_value(raw) {
+        f(p);
+    }
+}
+
+fn handle_notification(
+    workspaces: &mut WorkspaceSet,
+    config: &mut ServerConfig,
+    not: Notification,
+) {
+    match not.method.as_str() {
+        DidChangeConfiguration::METHOD => {
+            on_notif::<lsp_types::DidChangeConfigurationParams>(not.params, |p| {
+                apply_settings(config, &p.settings);
+            });
+        }
+        DidChangeWatchedFiles::METHOD => {
+            on_notif::<lsp_types::DidChangeWatchedFilesParams>(not.params, |p| {
+                for ev in p.changes {
+                    if let Some(path) = uri_to_path(&ev.uri)
+                        && path.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && let Some(idx) = workspaces.existing_for_doc(&path)
+                    {
+                        idx.reload_from_disk(&path);
+                    }
+                }
+            });
+        }
+        DidCloseTextDocument::METHOD => {
+            if let Some(path) = request_doc_path(&not.params)
+                && let Some(idx) = workspaces.existing_for_doc(&path)
+            {
+                idx.close_file(&path);
+            }
+        }
+        DidOpenTextDocument::METHOD => {
+            on_notif::<lsp_types::DidOpenTextDocumentParams>(not.params, |p| {
+                if let Some(path) = uri_to_path(&p.text_document.uri) {
+                    workspaces
+                        .for_doc(Some(&path))
+                        .set_file_text(&path, p.text_document.text);
+                }
+            });
+        }
+        DidChangeTextDocument::METHOD => {
+            on_notif::<lsp_types::DidChangeTextDocumentParams>(not.params, |p| {
+                if let Some(path) = uri_to_path(&p.text_document.uri)
+                    && let Some(ch) = p.content_changes.into_iter().last()
+                {
+                    workspaces
+                        .for_doc(Some(&path))
+                        .set_file_text(&path, ch.text);
+                }
+            });
+        }
+        DidSaveTextDocument::METHOD => {
+            on_notif::<lsp_types::DidSaveTextDocumentParams>(not.params, |p| {
+                if let Some(path) = uri_to_path(&p.text_document.uri) {
+                    let idx = workspaces.for_doc(Some(&path));
+                    match p.text {
+                        Some(text) => {
+                            idx.set_file_text(&path, text);
+                        }
+                        None => idx.reload_from_disk(&path),
+                    }
+                }
+            });
+        }
+        _ => {}
+    }
 }
 
 #[derive(Default)]
@@ -168,59 +208,52 @@ impl WorkspaceSet {
     }
 
     fn find_existing(&self, canon: &Path) -> Option<usize> {
-        // Prefer the most specific workspace root containing this file.
-        if let Some((idx, _)) = self
-            .workspaces
+        self.workspaces
             .iter()
             .enumerate()
             .filter(|(_, w)| canon.starts_with(&w.root))
             .max_by_key(|(_, w)| w.root.as_os_str().len())
-        {
-            return Some(idx);
-        }
-        // Otherwise reuse a workspace that already loaded this file (e.g. a dependency or stdlib).
-        self.workspaces
-            .iter()
-            .position(|w| w.has_indexed_file(canon))
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.workspaces
+                    .iter()
+                    .position(|w| w.has_indexed_file(canon))
+            })
     }
 
     fn existing_for_doc(&mut self, doc_path: &Path) -> Option<&mut WorkspaceIndex> {
-        let canon = canonicalize_or_keep(doc_path);
-        let idx = self.find_existing(&canon)?;
+        let idx = self.find_existing(&canonicalize_or_keep(doc_path))?;
         Some(&mut self.workspaces[idx])
     }
 
     fn for_doc(&mut self, doc_path: Option<&Path>) -> &mut WorkspaceIndex {
         if let Some(path) = doc_path {
             let canon = canonicalize_or_keep(path);
-            let idx = if let Some(existing) = self.find_existing(&canon) {
-                existing
-            } else if let Some(connected) = self.connect_to_existing(&canon) {
-                connected
-            } else {
-                let raw_root = find_project_root(&canon)
-                    .or_else(|| canon.parent().map(Path::to_path_buf))
-                    .unwrap_or_else(|| PathBuf::from("."));
-                self.add_root(&raw_root)
-            };
+            let idx = self
+                .find_existing(&canon)
+                .or_else(|| self.connect_to_existing(&canon))
+                .unwrap_or_else(|| {
+                    let raw = find_project_root(&canon)
+                        .or_else(|| canon.parent().map(Path::to_path_buf))
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    self.add_root(&raw)
+                });
             self.active = Some(idx);
             return &mut self.workspaces[idx];
         }
-
-        if let Some(idx) = self.active {
-            return &mut self.workspaces[idx];
-        }
-        if self.workspaces.is_empty() {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let root = find_project_root(&cwd).unwrap_or(cwd);
-            self.add_root(&root);
-        }
-        self.active = Some(0);
-        &mut self.workspaces[0]
+        let idx = self.active.unwrap_or_else(|| {
+            if self.workspaces.is_empty() {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let root = find_project_root(&cwd).unwrap_or(cwd);
+                self.add_root(&root);
+            }
+            0
+        });
+        self.active = Some(idx);
+        &mut self.workspaces[idx]
     }
 
     fn connect_to_existing(&mut self, canon: &Path) -> Option<usize> {
-        // Check the active workspace first, then the remaining workspaces in order.
         let order: Vec<usize> = self
             .active
             .into_iter()
@@ -233,26 +266,18 @@ impl WorkspaceSet {
 }
 
 fn request_doc_path(params: &serde_json::Value) -> Option<PathBuf> {
-    let uri_str = params
-        .pointer("/textDocument/uri")
-        .and_then(|v| v.as_str())?;
-    let uri = Uri::from_str(uri_str).ok()?;
+    let uri = Uri::from_str(params.pointer("/textDocument/uri")?.as_str()?).ok()?;
     uri_to_path(&uri)
 }
 
 fn find_project_root(path: &Path) -> Option<PathBuf> {
     let start = if path.is_dir() { path } else { path.parent()? };
-    for dir in start.ancestors() {
-        if dir.join("Cargo.toml").is_file() {
-            return Some(dir.to_path_buf());
-        }
-    }
-    for dir in start.ancestors() {
-        if dir.join(".git").exists() {
-            return Some(dir.to_path_buf());
-        }
-    }
-    None
+    ["Cargo.toml", ".git"].into_iter().find_map(|marker| {
+        start
+            .ancestors()
+            .find(|d| d.join(marker).exists())
+            .map(Path::to_path_buf)
+    })
 }
 
 #[allow(deprecated)]
@@ -266,38 +291,20 @@ fn extract_workspace_root(params: &InitializeParams) -> Option<PathBuf> {
         .or_else(|| params.root_path.as_ref().map(PathBuf::from))
 }
 
-fn handle_doc_notification(index: &mut WorkspaceIndex, not: Notification) {
-    match not.method.as_str() {
-        DidOpenTextDocument::METHOD => {
-            if let Ok(p) =
-                serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(not.params)
-                && let Some(path) = uri_to_path(&p.text_document.uri)
-            {
-                index.set_file_text(&path, p.text_document.text);
-            }
-        }
-        DidChangeTextDocument::METHOD => {
-            if let Ok(p) =
-                serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(not.params)
-                && let Some(path) = uri_to_path(&p.text_document.uri)
-                && let Some(ch) = p.content_changes.into_iter().last()
-            {
-                index.set_file_text(&path, ch.text);
-            }
-        }
-        DidSaveTextDocument::METHOD => {
-            if let Ok(p) =
-                serde_json::from_value::<lsp_types::DidSaveTextDocumentParams>(not.params)
-                && let Some(path) = uri_to_path(&p.text_document.uri)
-            {
-                if let Some(text) = p.text {
-                    index.set_file_text(&path, text);
-                } else {
-                    index.reload_from_disk(&path);
-                }
-            }
-        }
-        _ => {}
+fn with_params<P: DeserializeOwned, T: serde::Serialize>(
+    id: RequestId,
+    raw: serde_json::Value,
+    f: impl FnOnce(P) -> Result<T, String>,
+) -> Response {
+    let Ok(p) = serde_json::from_value::<P>(raw) else {
+        return Response::new_err(id, ErrorCode::InvalidParams as i32, "invalid params".into());
+    };
+    match f(p) {
+        Ok(val) => match serde_json::to_value(val) {
+            Ok(v) => Response::new_ok(id, v),
+            Err(e) => Response::new_err(id, ErrorCode::InternalError as i32, e.to_string()),
+        },
+        Err(msg) => Response::new_err(id, ErrorCode::InvalidParams as i32, msg),
     }
 }
 
@@ -313,129 +320,98 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
         GotoTypeDefinition::METHOD => handle_goto(id, req.params, |p, pos| {
             query::type_definition(index, p, pos)
         }),
-        References::METHOD => {
-            let Ok(p) = serde_json::from_value::<lsp_types::ReferenceParams>(req.params) else {
-                return invalid_params(id);
-            };
+        References::METHOD => with_params::<lsp_types::ReferenceParams, _>(id, req.params, |p| {
             let pos = from_lsp_pos(p.text_document_position.position);
-            let locs: Vec<LspLocation> = uri_to_path(&p.text_document_position.text_document.uri)
-                .map(|path| {
-                    query::references(
-                        index,
-                        &path,
-                        pos,
-                        query::ReferenceOptions {
-                            include_declaration: p.context.include_declaration,
-                            exclude_tests: config.exclude_tests,
-                        },
-                    )
-                })
+            let opts = query::ReferenceOptions {
+                include_declaration: p.context.include_declaration,
+                exclude_tests: config.exclude_tests,
+            };
+            Ok(uri_to_path(&p.text_document_position.text_document.uri)
+                .map(|path| query::references(index, &path, pos, opts))
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(to_lsp_location)
-                .collect();
-            ok_response(id, locs)
-        }
+                .collect::<Vec<_>>())
+        }),
         DocumentSymbolRequest::METHOD => {
-            let Ok(p) = serde_json::from_value::<lsp_types::DocumentSymbolParams>(req.params)
-            else {
-                return invalid_params(id);
-            };
-            let syms = uri_to_path(&p.text_document.uri)
-                .and_then(|path| index.file_id(&path))
-                .map(|fid| build_document_symbols(index, fid))
-                .unwrap_or_default();
-            ok_response(id, Some(DocumentSymbolResponse::Nested(syms)))
+            with_params::<lsp_types::DocumentSymbolParams, _>(id, req.params, |p| {
+                let syms = uri_to_path(&p.text_document.uri)
+                    .and_then(|path| index.file_id(&path))
+                    .map(|fid| build_document_symbols(index, fid))
+                    .unwrap_or_default();
+                Ok(Some(DocumentSymbolResponse::Nested(syms)))
+            })
         }
         WorkspaceSymbolRequest::METHOD => {
-            let Ok(p) = serde_json::from_value::<lsp_types::WorkspaceSymbolParams>(req.params)
-            else {
-                return invalid_params(id);
-            };
-            let items: Vec<SymbolInformation> = query::workspace_symbols(index, &p.query)
-                .into_iter()
-                .filter_map(|item| {
-                    #[allow(deprecated)]
-                    Some(SymbolInformation {
-                        name: item.name,
-                        kind: to_symbol_kind(item.kind),
-                        tags: None,
-                        deprecated: None,
-                        location: to_lsp_location(item.location)?,
-                        container_name: item.container,
+            with_params::<lsp_types::WorkspaceSymbolParams, _>(id, req.params, |p| {
+                let items: Vec<SymbolInformation> = query::workspace_symbols(index, &p.query)
+                    .into_iter()
+                    .filter_map(|item| {
+                        #[allow(deprecated)]
+                        Some(SymbolInformation {
+                            name: item.name,
+                            kind: to_symbol_kind(item.kind),
+                            tags: None,
+                            deprecated: None,
+                            location: to_lsp_location(item.location)?,
+                            container_name: item.container,
+                        })
                     })
+                    .collect();
+                Ok(Some(WorkspaceSymbolResponse::Flat(items)))
+            })
+        }
+        HoverRequest::METHOD => with_params::<lsp_types::HoverParams, _>(id, req.params, |p| {
+            let pos = from_lsp_pos(p.text_document_position_params.position);
+            Ok(
+                uri_to_path(&p.text_document_position_params.text_document.uri)
+                    .and_then(|path| query::hover(index, &path, pos))
+                    .map(|c| Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: c.markdown,
+                        }),
+                        range: c.span.map(to_lsp_range),
+                    }),
+            )
+        }),
+        PrepareRenameRequest::METHOD => {
+            with_params::<lsp_types::TextDocumentPositionParams, _>(id, req.params, |p| {
+                Ok(uri_to_path(&p.text_document.uri)
+                    .and_then(|path| query::prepare_rename(index, &path, from_lsp_pos(p.position)))
+                    .map(
+                        |(span, placeholder)| PrepareRenameResponse::RangeWithPlaceholder {
+                            range: to_lsp_range(span),
+                            placeholder,
+                        },
+                    ))
+            })
+        }
+        Rename::METHOD => with_params::<lsp_types::RenameParams, _>(id, req.params, |p| {
+            let pos = from_lsp_pos(p.text_document_position.position);
+            let path = uri_to_path(&p.text_document_position.text_document.uri)
+                .ok_or_else(|| "invalid params".to_string())?;
+            #[allow(clippy::mutable_key_type)]
+            let changes = query::rename(index, &path, pos, &p.new_name)?
+                .into_iter()
+                .filter_map(|(fpath, edits)| {
+                    Some((
+                        path_to_uri(&fpath)?,
+                        edits
+                            .into_iter()
+                            .map(|e| TextEdit {
+                                range: to_lsp_range(e.span),
+                                new_text: e.new_text,
+                            })
+                            .collect(),
+                    ))
                 })
                 .collect();
-            ok_response(id, Some(WorkspaceSymbolResponse::Flat(items)))
-        }
-        HoverRequest::METHOD => {
-            let Ok(p) = serde_json::from_value::<lsp_types::HoverParams>(req.params) else {
-                return invalid_params(id);
-            };
-            let pos = from_lsp_pos(p.text_document_position_params.position);
-            let hover = uri_to_path(&p.text_document_position_params.text_document.uri)
-                .and_then(|path| query::hover(index, &path, pos))
-                .map(|content| Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: content.markdown,
-                    }),
-                    range: content.span.map(to_lsp_range),
-                });
-            ok_response(id, hover)
-        }
-        PrepareRenameRequest::METHOD => {
-            let Ok(p) = serde_json::from_value::<lsp_types::TextDocumentPositionParams>(req.params)
-            else {
-                return invalid_params(id);
-            };
-            let pos = from_lsp_pos(p.position);
-            let resp = uri_to_path(&p.text_document.uri)
-                .and_then(|path| query::prepare_rename(index, &path, pos))
-                .map(
-                    |(span, placeholder)| PrepareRenameResponse::RangeWithPlaceholder {
-                        range: to_lsp_range(span),
-                        placeholder,
-                    },
-                );
-            ok_response(id, resp)
-        }
-        Rename::METHOD => {
-            let Ok(p) = serde_json::from_value::<lsp_types::RenameParams>(req.params) else {
-                return invalid_params(id);
-            };
-            let pos = from_lsp_pos(p.text_document_position.position);
-            let Some(path) = uri_to_path(&p.text_document_position.text_document.uri) else {
-                return invalid_params(id);
-            };
-            match query::rename(index, &path, pos, &p.new_name) {
-                Ok(file_edits) => {
-                    let mut changes = std::collections::HashMap::new();
-                    for (fpath, edits) in file_edits {
-                        if let Some(uri) = path_to_uri(&fpath) {
-                            changes.insert(
-                                uri,
-                                edits
-                                    .into_iter()
-                                    .map(|e| TextEdit {
-                                        range: to_lsp_range(e.span),
-                                        new_text: e.new_text,
-                                    })
-                                    .collect(),
-                            );
-                        }
-                    }
-                    ok_response(
-                        id,
-                        WorkspaceEdit {
-                            changes: Some(changes),
-                            ..Default::default()
-                        },
-                    )
-                }
-                Err(msg) => Response::new_err(id, ErrorCode::InvalidParams as i32, msg),
-            }
-        }
+            Ok(WorkspaceEdit {
+                changes: Some(changes),
+                ..Default::default()
+            })
+        }),
         _ => Response::new_err(
             id,
             ErrorCode::MethodNotFound as i32,
@@ -451,15 +427,19 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<DocumentSy
     let mut top_level = Vec::new();
     let mut by_container: rustc_hash::FxHashMap<String, Vec<DocumentSymbol>> = Default::default();
 
-    for def in &file.summary.defs {
+    for (def_idx, def) in file.summary.defs.iter().enumerate() {
+        let dref = DefRef {
+            file_id: fid,
+            def_idx: def_idx as u32,
+        };
         let full_span = match (&src, &line_index) {
             (Some(s), Some(li)) => li.span(s, def.range),
             _ => def.name_span,
         };
         #[allow(deprecated)]
         let sym = DocumentSymbol {
-            name: def.name.clone(),
-            detail: def.trait_name.as_ref().map(|t| format!("impl {t}")),
+            name: def.name.to_string(),
+            detail: index.def_trait_name(dref).map(|t| format!("impl {t}")),
             kind: to_symbol_kind(def.kind),
             tags: None,
             deprecated: None,
@@ -467,16 +447,13 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<DocumentSy
             selection_range: to_lsp_range(def.name_span),
             children: None,
         };
-        if let Some(c) = &def.container {
-            by_container.entry(c.clone()).or_default().push(sym);
-        } else {
-            top_level.push(sym);
+        match index.def_container(dref) {
+            Some(c) => by_container.entry(c).or_default().push(sym),
+            None => top_level.push(sym),
         }
     }
     for sym in &mut top_level {
-        if let Some(children) = by_container.remove(&sym.name) {
-            sym.children = Some(children);
-        }
+        sym.children = by_container.remove(&sym.name);
     }
     for (container, mut orphans) in by_container {
         for sym in &mut orphans {
@@ -514,24 +491,23 @@ fn handle_goto(
     raw: serde_json::Value,
     query_fn: impl FnOnce(&Path, Pos) -> Vec<query::Location>,
 ) -> Response {
-    let Ok(p) = serde_json::from_value::<lsp_types::GotoDefinitionParams>(raw) else {
-        return invalid_params(id);
-    };
-    let pos = from_lsp_pos(p.text_document_position_params.position);
-    let locs: Vec<LspLocation> = uri_to_path(&p.text_document_position_params.text_document.uri)
-        .map(|path| query_fn(&path, pos))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(to_lsp_location)
-        .collect();
-    let resp = match locs.len() {
-        0 => None,
-        1 => Some(GotoDefinitionResponse::Scalar(
-            locs.into_iter().next().unwrap(),
-        )),
-        _ => Some(GotoDefinitionResponse::Array(locs)),
-    };
-    ok_response(id, resp)
+    with_params::<lsp_types::GotoDefinitionParams, _>(id, raw, |p| {
+        let pos = from_lsp_pos(p.text_document_position_params.position);
+        let locs: Vec<LspLocation> =
+            uri_to_path(&p.text_document_position_params.text_document.uri)
+                .map(|path| query_fn(&path, pos))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(to_lsp_location)
+                .collect();
+        Ok(match locs.len() {
+            0 => None,
+            1 => Some(GotoDefinitionResponse::Scalar(
+                locs.into_iter().next().unwrap(),
+            )),
+            _ => Some(GotoDefinitionResponse::Array(locs)),
+        })
+    })
 }
 
 fn to_lsp_location(loc: query::Location) -> Option<LspLocation> {
@@ -563,14 +539,4 @@ pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
 }
 pub fn path_to_uri(path: &Path) -> Option<Uri> {
     Uri::from_str(url::Url::from_file_path(path).ok()?.as_str()).ok()
-}
-
-fn ok_response<T: serde::Serialize>(id: RequestId, result: T) -> Response {
-    match serde_json::to_value(result) {
-        Ok(val) => Response::new_ok(id, val),
-        Err(e) => Response::new_err(id, ErrorCode::InternalError as i32, e.to_string()),
-    }
-}
-fn invalid_params(id: RequestId) -> Response {
-    Response::new_err(id, ErrorCode::InvalidParams as i32, "invalid params".into())
 }

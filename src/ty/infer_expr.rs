@@ -1,26 +1,26 @@
 use ra_ap_syntax::ast::{self, HasArgList, HasGenericArgs, HasLoopBody, RangeItem};
-use ra_ap_syntax::{AstNode, Edition, SourceFile};
+use ra_ap_syntax::{AstNode, SourceFile};
 
 use crate::index::{DefRef, ModId};
-use crate::parse::{DefKind, PrimTy, path_segments, strip_raw_ident};
+use crate::parse::{DefKind, PrimTy, parse_source_file, path_segments, strip_raw_ident};
 use crate::resolve::{Namespace, ResolvedItem, core_trait, resolve_path, resolve_path_no_prelude};
 use crate::ty::infer::BodyInferer;
-use crate::ty::{FnSig, Ty};
+use crate::ty::{FnSig, Ty, core_fn_traits};
 
 impl<'a> BodyInferer<'a> {
     pub(crate) fn infer_block(&mut self, block: &ast::BlockExpr, expected: Option<&Ty>) -> Ty {
-        self.push_scope();
-        let mut last = Ty::unit();
-        if let Some(sl) = block.stmt_list() {
-            for stmt in sl.statements() {
-                self.infer_stmt(&stmt);
+        self.in_scope(|this| {
+            let mut last = Ty::unit();
+            if let Some(sl) = block.stmt_list() {
+                for stmt in sl.statements() {
+                    this.infer_stmt(&stmt);
+                }
+                if let Some(tail) = sl.tail_expr() {
+                    last = this.infer_expr(&tail, expected);
+                }
             }
-            if let Some(tail) = sl.tail_expr() {
-                last = self.infer_expr(&tail, expected);
-            }
-        }
-        self.pop_scope();
-        last
+            last
+        })
     }
 
     fn infer_stmt(&mut self, stmt: &ast::Stmt) {
@@ -116,31 +116,29 @@ impl<'a> BodyInferer<'a> {
                     other => other,
                 }
             }
-            ast::Expr::WhileExpr(we) => {
-                self.push_scope();
+            ast::Expr::WhileExpr(we) => self.in_scope(|this| {
                 if let Some(c) = we.condition() {
-                    self.infer_expr(&c, Some(&Ty::Primitive(PrimTy::BOOL)));
+                    this.infer_expr(&c, Some(&Ty::Primitive(PrimTy::BOOL)));
                 }
                 if let Some(b) = we.loop_body() {
-                    self.infer_block(&b, None);
+                    this.infer_block(&b, None);
                 }
-                self.pop_scope();
                 Ty::unit()
-            }
+            }),
             ast::Expr::ForExpr(fe) => {
                 let iter_ty = fe
                     .iterable()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
                 let item_ty = self.project_core_trait(iter_ty, "IntoIterator", Vec::new(), "Item");
-                self.push_scope();
-                if let Some(p) = fe.pat() {
-                    self.bind_pat(&p, &item_ty);
-                }
-                if let Some(b) = fe.loop_body() {
-                    self.infer_block(&b, None);
-                }
-                self.pop_scope();
-                Ty::unit()
+                self.in_scope(|this| {
+                    if let Some(p) = fe.pat() {
+                        this.bind_pat(&p, &item_ty);
+                    }
+                    if let Some(b) = fe.loop_body() {
+                        this.infer_block(&b, None);
+                    }
+                    Ty::unit()
+                })
             }
             ast::Expr::TryExpr(te) => {
                 let norm = te.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
@@ -212,7 +210,7 @@ impl<'a> BodyInferer<'a> {
         start: u32,
         f: impl FnOnce(&mut Self, &SourceFile) -> R,
     ) -> R {
-        let sf = SourceFile::parse(&format!("{prefix}{inner}{suffix}"), Edition::CURRENT).tree();
+        let sf = parse_source_file(&format!("{prefix}{inner}{suffix}"));
         let saved = self.range_offset;
         self.range_offset = saved + start as i32 - prefix.len() as i32;
         let out = f(self, &sf);
@@ -234,7 +232,7 @@ impl<'a> BodyInferer<'a> {
             .path()
             .and_then(|p| p.segment())
             .and_then(|s| s.name_ref())
-            .map(|n| strip_raw_ident(&n.text()));
+            .map(|n| strip_raw_ident(n.text()).to_string());
 
         if mname.as_deref() == Some("vec") {
             let elem_ty =
@@ -361,6 +359,20 @@ impl<'a> BodyInferer<'a> {
         Ty::Unknown
     }
 
+    fn finish_call(
+        &mut self,
+        sig: &FnSig,
+        arg_list: Option<ast::ArgList>,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        self.infer_call_args(sig, arg_list);
+        let ret = self.normalize(&sig.ret);
+        if let Some(exp) = expected {
+            self.table.unify(&ret, exp);
+        }
+        self.normalize(&ret)
+    }
+
     fn infer_call_expr(&mut self, ce: &ast::CallExpr, expected: Option<&Ty>) -> Ty {
         let Some(callee) = ce.expr() else {
             return Ty::Unknown;
@@ -372,43 +384,27 @@ impl<'a> BodyInferer<'a> {
             let is_local = segs.len() == 1 && self.lookup_local(&segs[0]).is_some();
             if !is_local && let Some((sig, item)) = self.resolve_callable_path(&path) {
                 self.set_resolution(pe.syntax().text_range(), item);
-                self.infer_call_args(&sig, ce.arg_list());
-                let ret = self.normalize(&sig.ret);
-                if let Some(exp) = expected {
-                    self.table.unify(&ret, exp);
-                }
-                return self.normalize(&ret);
+                return self.finish_call(&sig, ce.arg_list(), expected);
             }
         }
         let norm_callee = self.infer_expr(&callee, None);
         let (params, ret) = match &norm_callee {
             Ty::Fn { params, ret, .. } => (params.clone(), (**ret).clone()),
-            _ => {
-                let fts = [
-                    core_trait(self.index, "FnOnce"),
-                    core_trait(self.index, "FnMut"),
-                    core_trait(self.index, "Fn"),
-                ];
-                fts.into_iter()
-                    .flatten()
-                    .find_map(|ft| {
-                        let m = self.solver().find_trait_impl(&norm_callee, ft, &[], 0)?;
-                        Some(self.fn_sig_from_trait_bound(&m.trait_args, &m.assoc_bindings))
-                    })
-                    .unwrap_or((Vec::new(), Ty::Unknown))
-            }
+            _ => core_fn_traits(self.index)
+                .into_iter()
+                .flatten()
+                .find_map(|ft| {
+                    let m = self.solver().find_trait_impl(&norm_callee, ft, &[], 0)?;
+                    Some(self.fn_sig_from_trait_bound(&m.trait_args, &m.assoc_bindings))
+                })
+                .unwrap_or((Vec::new(), Ty::Unknown)),
         };
         let sig = FnSig {
             params,
-            ret: ret.clone(),
+            ret,
             param_bounds: Vec::new(),
         };
-        self.infer_call_args(&sig, ce.arg_list());
-        let norm_ret = self.normalize(&ret);
-        if let Some(exp) = expected {
-            self.table.unify(&norm_ret, exp);
-        }
-        self.normalize(&norm_ret)
+        self.finish_call(&sig, ce.arg_list(), expected)
     }
 
     fn infer_method_call(&mut self, mc: &ast::MethodCallExpr, expected: Option<&Ty>) -> Ty {
@@ -424,7 +420,7 @@ impl<'a> BodyInferer<'a> {
         let mres = self.solver().resolve_assoc_fn(
             &mod_id,
             &norm_recv,
-            &strip_raw_ident(&nr.text()),
+            strip_raw_ident(nr.text()),
             &turbofish,
             true,
             &mut cached,
@@ -438,12 +434,7 @@ impl<'a> BodyInferer<'a> {
             return Ty::Unknown;
         };
         self.set_resolution(nr.syntax().text_range(), ResolvedItem::Def(mres.def));
-        self.infer_call_args(&mres.sig, mc.arg_list());
-        let ret = self.normalize(&mres.sig.ret);
-        if let Some(exp) = expected {
-            self.table.unify(&ret, exp);
-        }
-        self.normalize(&ret)
+        self.finish_call(&mres.sig, mc.arg_list(), expected)
     }
 
     fn infer_field_expr(&mut self, fe: &ast::FieldExpr) -> Ty {
@@ -453,7 +444,7 @@ impl<'a> BodyInferer<'a> {
         };
         let Some(fres) = self
             .solver()
-            .resolve_field_access(&norm_recv, &strip_raw_ident(&nr.text()))
+            .resolve_field_access(&norm_recv, strip_raw_ident(nr.text()))
         else {
             return Ty::Unknown;
         };
@@ -518,7 +509,10 @@ impl<'a> BodyInferer<'a> {
         if let Some(fl) = re.record_expr_field_list() {
             for field in fl.fields() {
                 let (fname, nr) = if let Some(nr) = field.name_ref() {
-                    (strip_raw_ident(&nr.text()), Some(nr.syntax().text_range()))
+                    (
+                        strip_raw_ident(nr.text()).to_string(),
+                        Some(nr.syntax().text_range()),
+                    )
                 } else if let Some(ast::Expr::PathExpr(pe)) = field.expr()
                     && let Some(p) = pe.path()
                 {
@@ -621,21 +615,19 @@ impl<'a> BodyInferer<'a> {
     }
 
     fn infer_if_expr(&mut self, ie: &ast::IfExpr, expected: Option<&Ty>) -> Ty {
-        self.push_scope();
-        if let Some(c) = ie.condition() {
-            self.infer_expr(&c, Some(&Ty::Primitive(PrimTy::BOOL)));
-        }
-        let then_ty = ie
-            .then_branch()
-            .map_or_else(Ty::unit, |b| self.infer_block(&b, expected));
-        self.pop_scope();
+        let then_ty = self.in_scope(|this| {
+            if let Some(c) = ie.condition() {
+                this.infer_expr(&c, Some(&Ty::Primitive(PrimTy::BOOL)));
+            }
+            ie.then_branch()
+                .map_or_else(Ty::unit, |b| this.infer_block(&b, expected))
+        });
         match ie.else_branch() {
             Some(eb) => {
+                let exp = expected.or(Some(&then_ty));
                 let else_ty = match eb {
-                    ast::ElseBranch::Block(b) => self.infer_block(&b, expected.or(Some(&then_ty))),
-                    ast::ElseBranch::IfExpr(n) => {
-                        self.infer_if_expr(&n, expected.or(Some(&then_ty)))
-                    }
+                    ast::ElseBranch::Block(b) => self.infer_block(&b, exp),
+                    ast::ElseBranch::IfExpr(n) => self.infer_if_expr(&n, exp),
                 };
                 self.table.unify(&then_ty, &else_ty);
                 if matches!(then_ty, Ty::Never) {
@@ -652,18 +644,18 @@ impl<'a> BodyInferer<'a> {
         let scrut = me.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
         let res = expected.cloned().unwrap_or_else(|| self.table.new_var());
         for arm in me.match_arm_list().into_iter().flat_map(|al| al.arms()) {
-            self.push_scope();
-            if let Some(p) = arm.pat() {
-                self.bind_pat(&p, &scrut);
-            }
-            if let Some(c) = arm.guard().and_then(|g| g.condition()) {
-                self.infer_expr(&c, Some(&Ty::Primitive(PrimTy::BOOL)));
-            }
-            if let Some(b) = arm.expr() {
-                let at = self.infer_expr(&b, Some(&res));
-                self.table.unify(&res, &at);
-            }
-            self.pop_scope();
+            self.in_scope(|this| {
+                if let Some(p) = arm.pat() {
+                    this.bind_pat(&p, &scrut);
+                }
+                if let Some(c) = arm.guard().and_then(|g| g.condition()) {
+                    this.infer_expr(&c, Some(&Ty::Primitive(PrimTy::BOOL)));
+                }
+                if let Some(b) = arm.expr() {
+                    let at = this.infer_expr(&b, Some(&res));
+                    this.table.unify(&res, &at);
+                }
+            });
         }
         self.normalize(&res)
     }
@@ -746,40 +738,40 @@ impl<'a> BodyInferer<'a> {
                 _ => None,
             })
             .unwrap_or((None, None));
-        self.push_scope();
-        let mut param_tys = Vec::new();
-        for (i, p) in ce
-            .param_list()
-            .into_iter()
-            .flat_map(|pl| pl.params())
-            .enumerate()
-        {
-            let pty = p
-                .ty()
-                .map(|t| self.lower_ty(&t))
-                .or_else(|| exp_params.as_ref().and_then(|ps| ps.get(i).cloned()))
-                .unwrap_or_else(|| self.table.new_var());
-            if let Some(pat) = p.pat() {
-                self.bind_pat(&pat, &pty);
+        self.in_scope(|this| {
+            let mut param_tys = Vec::new();
+            for (i, p) in ce
+                .param_list()
+                .into_iter()
+                .flat_map(|pl| pl.params())
+                .enumerate()
+            {
+                let pty = p
+                    .ty()
+                    .map(|t| this.lower_ty(&t))
+                    .or_else(|| exp_params.as_ref().and_then(|ps| ps.get(i).cloned()))
+                    .unwrap_or_else(|| this.table.new_var());
+                if let Some(pat) = p.pat() {
+                    this.bind_pat(&pat, &pty);
+                }
+                param_tys.push(pty);
             }
-            param_tys.push(pty);
-        }
-        let explicit_ret = ce
-            .ret_type()
-            .and_then(|r| r.ty())
-            .map(|t| self.lower_ty(&t));
-        let body_ty = ce.body().map_or_else(Ty::unit, |b| {
-            self.infer_expr(&b, explicit_ret.as_ref().or(exp_ret.as_ref()))
-        });
-        let ret_ty = explicit_ret.unwrap_or(body_ty);
-        if let Some(er) = &exp_ret {
-            self.table.unify(er, &ret_ty);
-        }
-        self.pop_scope();
-        Ty::Fn {
-            params: param_tys,
-            ret: Box::new(self.normalize(&ret_ty)),
-            is_closure: true,
-        }
+            let explicit_ret = ce
+                .ret_type()
+                .and_then(|r| r.ty())
+                .map(|t| this.lower_ty(&t));
+            let body_ty = ce.body().map_or_else(Ty::unit, |b| {
+                this.infer_expr(&b, explicit_ret.as_ref().or(exp_ret.as_ref()))
+            });
+            let ret_ty = explicit_ret.unwrap_or(body_ty);
+            if let Some(er) = &exp_ret {
+                this.table.unify(er, &ret_ty);
+            }
+            Ty::Fn {
+                params: param_tys,
+                ret: Box::new(this.normalize(&ret_ty)),
+                is_closure: true,
+            }
+        })
     }
 }

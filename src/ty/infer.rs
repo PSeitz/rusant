@@ -4,14 +4,10 @@ use rustc_hash::FxHashMap;
 
 use crate::index::{DefRef, FileId, WorkspaceIndex};
 use crate::parse::{DefKind, path_segments, strip_raw_ident};
-use crate::resolve::{Namespace, ResolvedItem, core_trait, resolve_path};
+use crate::resolve::{Namespace, ResolvedItem, resolve_path};
 use crate::ty::lower::{FnSig, LowerScope, def_generics, type_params_of};
-use crate::ty::{Solver, TraitBound, Ty, UnifyTable};
+use crate::ty::{Solver, TraitBound, Ty, UnifyTable, core_fn_traits};
 
-/// Three-map inference result for a function/const/static body:
-/// - `types`: expression, pattern, and local-binding `TextRange` -> inferred `Ty`
-/// - `resolutions`: method `NAME_REF`, field `NAME_REF`, and value/pat `Path` -> `ResolvedItem`
-/// - `local_defs`: local variable usage `TextRange` -> defining binding `NAME` `TextRange`
 #[derive(Debug, Default)]
 pub struct InferResult {
     pub types: FxHashMap<TextRange, Ty>,
@@ -31,7 +27,7 @@ pub(crate) struct BodyInferer<'a> {
     pub scopes: Vec<FxHashMap<String, LocalBinding>>,
     pub return_ty: Ty,
     pub loop_break_tys: Vec<Ty>,
-    pub cached_traits: Option<Vec<DefRef>>,
+    pub cached_traits: Option<(Vec<DefRef>, bool)>,
     pub range_offset: i32,
     pub result: InferResult,
 }
@@ -47,20 +43,12 @@ pub fn infer_body(
 
     for anc in target_node.ancestors() {
         if enclosing_fn.is_none() && enclosing_const.is_none() && enclosing_static.is_none() {
-            if let Some(f) = ast::Fn::cast(anc.clone()) {
-                enclosing_fn = Some(f);
-            } else if let Some(c) = ast::Const::cast(anc.clone()) {
-                enclosing_const = Some(c);
-            } else if let Some(s) = ast::Static::cast(anc.clone()) {
-                enclosing_static = Some(s);
-            }
+            enclosing_fn = ast::Fn::cast(anc.clone());
+            enclosing_const = ast::Const::cast(anc.clone());
+            enclosing_static = ast::Static::cast(anc.clone());
         }
-        if enclosing_impl.is_none() {
-            enclosing_impl = ast::Impl::cast(anc.clone());
-        }
-        if enclosing_trait.is_none() {
-            enclosing_trait = ast::Trait::cast(anc);
-        }
+        enclosing_impl = enclosing_impl.or_else(|| ast::Impl::cast(anc.clone()));
+        enclosing_trait = enclosing_trait.or_else(|| ast::Trait::cast(anc));
     }
 
     let mut table = UnifyTable::new();
@@ -89,7 +77,7 @@ pub fn infer_body(
             resolve_path(
                 s.index,
                 &mod_id,
-                &[strip_raw_ident(&n.text())],
+                &[strip_raw_ident(n.text()).to_string()],
                 Namespace::Type,
             )
             .into_iter()
@@ -102,7 +90,7 @@ pub fn infer_body(
                 .into_iter()
                 .filter_map(|tp| {
                     tp.name()
-                        .and_then(|n| lowering.params.get(&strip_raw_ident(&n.text())).cloned())
+                        .and_then(|n| lowering.params.get(strip_raw_ident(n.text())).cloned())
                 })
                 .collect();
             let self_id = next_rigid;
@@ -120,7 +108,7 @@ pub fn infer_body(
         }
     }
 
-    if let Some(func) = enclosing_fn {
+    let mut inferer = if let Some(func) = enclosing_fn {
         s.add_rigid_generics(
             &mut lowering,
             func.generic_param_list().as_ref(),
@@ -164,14 +152,11 @@ pub fn infer_body(
             let exp = inferer.return_ty.clone();
             inferer.infer_block(&body, Some(&exp));
         }
-        inferer.resolve_all_types();
-        return Some(inferer.result);
-    }
-
-    let const_or_static = enclosing_const
-        .map(|c| (c.ty(), c.body()))
-        .or_else(|| enclosing_static.map(|s| (s.ty(), s.body())));
-    if let Some((ty_node, body)) = const_or_static {
+        inferer
+    } else {
+        let (ty_node, body) = enclosing_const
+            .map(|c| (c.ty(), c.body()))
+            .or_else(|| enclosing_static.map(|st| (st.ty(), st.body())))?;
         let expected = match ty_node {
             Some(t) => s.lower_ty(&lowering, &t),
             None => s.table.new_var(),
@@ -180,10 +165,14 @@ pub fn infer_body(
         if let Some(body) = body {
             inferer.infer_expr(&body, Some(&expected));
         }
-        inferer.resolve_all_types();
-        return Some(inferer.result);
+        inferer
+    };
+    let mut s = Solver::new(inferer.index, &mut inferer.table);
+    for ty in inferer.result.types.values_mut() {
+        let norm = s.normalize(ty, 0);
+        *ty = s.table.resolve_with_defaults(&norm);
     }
-    None
+    Some(inferer.result)
 }
 
 impl<'a> BodyInferer<'a> {
@@ -209,21 +198,18 @@ impl<'a> BodyInferer<'a> {
     pub(crate) fn solver(&mut self) -> Solver<'_> {
         Solver::new(self.index, &mut self.table)
     }
-    pub(crate) fn push_scope(&mut self) {
+    pub(crate) fn in_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.scopes.push(FxHashMap::default());
-    }
-    pub(crate) fn pop_scope(&mut self) {
+        let out = f(self);
         self.scopes.pop();
+        out
     }
-
     pub(crate) fn lower_ty(&mut self, t: &ast::Type) -> Ty {
         Solver::new(self.index, &mut self.table).lower_ty(&self.lowering, t)
     }
-
     pub(crate) fn lower_path(&mut self, p: &ast::Path) -> Ty {
         Solver::new(self.index, &mut self.table).lower_path(&self.lowering, p)
     }
-
     pub(crate) fn normalize(&mut self, ty: &Ty) -> Ty {
         self.solver().normalize(ty, 0)
     }
@@ -264,8 +250,9 @@ impl<'a> BodyInferer<'a> {
     }
 
     pub(crate) fn owner_adt(&self, target_def: DefRef) -> DefRef {
-        if self.index.get_def(target_def).kind == DefKind::Variant
-            && let Some(p) = self.index.get_def(target_def).parent_def
+        let d = self.index.get_def(target_def);
+        if d.kind == DefKind::Variant
+            && let Some(p) = d.parent_def
         {
             DefRef {
                 file_id: target_def.file_id,
@@ -301,7 +288,7 @@ impl<'a> BodyInferer<'a> {
                 .index
                 .children_of(*def)
                 .into_iter()
-                .find(|&c| self.index.get_def(c).name == segs[1]),
+                .find(|&c| self.index.get_def(c).name == segs[1].as_str()),
             _ => None,
         }
     }
@@ -327,20 +314,19 @@ impl<'a> BodyInferer<'a> {
 
     pub(crate) fn bind_pat(&mut self, pat: &ast::Pat, expected: &Ty) {
         let exp = self.normalize(expected);
-        let pat_range = pat.syntax().text_range();
         self.result
             .types
-            .insert(self.map_range(pat_range), exp.clone());
+            .insert(self.map_range(pat.syntax().text_range()), exp.clone());
 
         match pat {
             ast::Pat::IdentPat(ip) => {
                 if let Some(name) = ip.name() {
-                    let name_str = strip_raw_ident(&name.text());
+                    let name_str = strip_raw_ident(name.text()).to_string();
                     let is_plain =
                         ip.ref_token().is_none() && ip.mut_token().is_none() && ip.pat().is_none();
                     if is_plain
                         && let Some(ResolvedItem::Def(dref)) =
-                            self.resolve_pat_path(&[name_str.clone()], &exp)
+                            self.resolve_pat_path(std::slice::from_ref(&name_str), &exp)
                         && matches!(
                             self.index.get_def(dref).kind,
                             DefKind::Variant | DefKind::Const | DefKind::Struct
@@ -400,10 +386,8 @@ impl<'a> BodyInferer<'a> {
                     Ty::Slice(e) | Ty::Array(e) => (**e).clone(),
                     _ => self.table.new_var(),
                 };
-                for sub in sp.pats() {
-                    if !matches!(sub, ast::Pat::RestPat(_)) {
-                        self.bind_pat(&sub, &elem);
-                    }
+                for sub in sp.pats().filter(|s| !matches!(s, ast::Pat::RestPat(_))) {
+                    self.bind_pat(&sub, &elem);
                 }
             }
             ast::Pat::TupleStructPat(tsp) => self.bind_tuple_struct_pat(tsp, &exp),
@@ -462,6 +446,16 @@ impl<'a> BodyInferer<'a> {
         Some((target_def, owner, args, ref_wrap))
     }
 
+    fn wrap_ref(ty: Ty, ref_wrap: Option<bool>) -> Ty {
+        match ref_wrap {
+            Some(mutable) => Ty::Ref {
+                mutable,
+                inner: Box::new(ty),
+            },
+            None => ty,
+        }
+    }
+
     fn bind_tuple_struct_pat(&mut self, tsp: &ast::TupleStructPat, expected: &Ty) {
         let Some((target, owner, args, ref_wrap)) =
             tsp.path().and_then(|p| self.resolve_adt_pat(&p, expected))
@@ -477,62 +471,56 @@ impl<'a> BodyInferer<'a> {
             if matches!(sub, ast::Pat::RestPat(_)) {
                 continue;
             }
-            let mut fty = field_tys
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| self.table.new_var());
-            if let Some(mutable) = ref_wrap {
-                fty = Ty::Ref {
-                    mutable,
-                    inner: Box::new(fty),
-                };
-            }
+            let fty = Self::wrap_ref(
+                field_tys
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| self.table.new_var()),
+                ref_wrap,
+            );
             self.bind_pat(&sub, &fty);
         }
     }
 
     fn bind_record_pat(&mut self, rp: &ast::RecordPat, expected: &Ty) {
-        let Some((target, owner, args, ref_wrap)) =
-            rp.path().and_then(|p| self.resolve_adt_pat(&p, expected))
-        else {
-            for f in rp
-                .record_pat_field_list()
-                .into_iter()
-                .flat_map(|fl| fl.fields())
-            {
-                if let Some(sub) = f.pat() {
-                    let v = self.table.new_var();
-                    self.bind_pat(&sub, &v);
-                }
-            }
-            return;
-        };
+        let resolved = rp.path().and_then(|p| self.resolve_adt_pat(&p, expected));
         for field in rp
             .record_pat_field_list()
             .into_iter()
             .flat_map(|fl| fl.fields())
         {
-            let (fname, nr) = if let Some(nr) = field.name_ref() {
-                (strip_raw_ident(&nr.text()), Some(nr.syntax().text_range()))
-            } else if let Some(ast::Pat::IdentPat(ip)) = field.pat()
-                && let Some(n) = ip.name()
-            {
-                (strip_raw_ident(&n.text()), Some(n.syntax().text_range()))
+            let Some(sub) = field.pat() else { continue };
+            let fty = if let Some((target, owner, ref args, ref_wrap)) = resolved {
+                let name_info = field
+                    .name_ref()
+                    .map(|nr| {
+                        (
+                            strip_raw_ident(nr.text()).to_string(),
+                            nr.syntax().text_range(),
+                        )
+                    })
+                    .or_else(|| {
+                        if let ast::Pat::IdentPat(ip) = &sub {
+                            ip.name().map(|n| {
+                                (
+                                    strip_raw_ident(n.text()).to_string(),
+                                    n.syntax().text_range(),
+                                )
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                let base = name_info
+                    .and_then(|(fname, nr)| {
+                        self.resolve_record_field(target, owner, args, &fname, Some(nr))
+                    })
+                    .unwrap_or_else(|| self.table.new_var());
+                Self::wrap_ref(base, ref_wrap)
             } else {
-                continue;
+                self.table.new_var()
             };
-            let mut fty = self
-                .resolve_record_field(target, owner, &args, &fname, nr)
-                .unwrap_or_else(|| self.table.new_var());
-            if let Some(mutable) = ref_wrap {
-                fty = Ty::Ref {
-                    mutable,
-                    inner: Box::new(fty),
-                };
-            }
-            if let Some(sub) = field.pat() {
-                self.bind_pat(&sub, &fty);
-            }
+            self.bind_pat(&sub, &fty);
         }
     }
 
@@ -588,7 +576,7 @@ impl<'a> BodyInferer<'a> {
                 .index
                 .children_of(*def)
                 .into_iter()
-                .find(|&c| self.index.get_def(c).name == segs[0])
+                .find(|&c| self.index.get_def(c).name == segs[0].as_str())
         {
             return Some(ResolvedItem::Def(c));
         }
@@ -631,11 +619,7 @@ impl<'a> BodyInferer<'a> {
         param_ty: &Ty,
         param_bounds: &[(Ty, TraitBound)],
     ) -> Option<Ty> {
-        let fn_traits = [
-            core_trait(self.index, "FnOnce"),
-            core_trait(self.index, "FnMut"),
-            core_trait(self.index, "Fn"),
-        ];
+        let fn_traits = core_fn_traits(self.index);
         let resolved = self.table.resolve_shallow(param_ty);
         let bound = param_bounds
             .iter()
@@ -675,10 +659,6 @@ impl<'a> BodyInferer<'a> {
         (params, ret)
     }
 
-    /// Resolve a callable path:
-    /// 1. When `path` has a qualifier that lowers to a `Ty` (`Self::m`, `T::m`, `u64::m`,
-    ///    `Vec::<u8>::new`, `Alias::new`, `Enum::Variant`, or UFCS `Type::method`), resolve on that `Ty`.
-    /// 2. Otherwise resolve as a module or value path (`foo`, `mod::bar`, `Enum::Variant`).
     pub(crate) fn resolve_callable_path(
         &mut self,
         path: &ast::Path,
@@ -694,7 +674,7 @@ impl<'a> BodyInferer<'a> {
                         .index
                         .children_of(*def)
                         .into_iter()
-                        .find(|&c| self.index.get_def(c).name == *last)
+                        .find(|&c| self.index.get_def(c).name == last.as_str())
                 {
                     return Some((
                         self.tuple_constructor_sig(c, &turbofish),
@@ -777,14 +757,6 @@ impl<'a> BodyInferer<'a> {
             params,
             ret: Ty::Adt { def: owner, args },
             param_bounds: Vec::new(),
-        }
-    }
-
-    fn resolve_all_types(&mut self) {
-        let mut s = Solver::new(self.index, &mut self.table);
-        for ty in self.result.types.values_mut() {
-            let norm = s.normalize(ty, 0);
-            *ty = s.table.resolve_with_defaults(&norm);
         }
     }
 }

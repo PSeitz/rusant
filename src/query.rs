@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use ra_ap_syntax::ast::{self, HasModuleItem, HasName};
+use ra_ap_syntax::ast::{self, HasName};
 use ra_ap_syntax::{
-    AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken, TextRange,
-    TextSize, WalkEvent,
+    AstNode, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
+    WalkEvent,
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -11,7 +11,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::index::{DefRef, FileId, ImplRef, WorkspaceIndex};
 use crate::parse::{
     DefKind, LineIndex, Pos, Span, TypeHead, contains_ident_word, extract_doc_comments,
-    item_header, node_is_test, path_segments, strip_raw_ident,
+    is_valid_rust_ident, item_header, node_is_test, path_segment_nodes, path_segments,
+    strip_raw_ident,
 };
 use crate::resolve::{
     Namespace, ResolvedItem, module_locations, resolve_path, resolve_use_path_from,
@@ -41,6 +42,12 @@ pub struct WorkspaceSymbol {
 
 type BodyCache = FxHashMap<TextRange, Option<InferResult>>;
 
+fn with_solver<R>(index: &mut WorkspaceIndex, f: impl FnOnce(&mut Solver<'_>) -> R) -> R {
+    let mut table = UnifyTable::new();
+    let mut solver = Solver::new(index, &mut table);
+    f(&mut solver)
+}
+
 fn load_cursor(
     index: &mut WorkspaceIndex,
     path: &Path,
@@ -51,8 +58,7 @@ fn load_cursor(
     let file_id = index.file_id(path)?;
     let parsed = index.file_ast(file_id)?;
     let line_index = LineIndex::new(&src);
-    let offset = line_index.byte_offset(&src, pos)?;
-    let token = ident_token_at(parsed.syntax(), offset)?;
+    let token = ident_token_at(parsed.syntax(), line_index.byte_offset(&src, pos)?)?;
     Some((src, file_id, parsed, line_index, token))
 }
 
@@ -74,17 +80,24 @@ impl CursorTarget {
             CursorTarget::Local { ty, .. } => ty.primary_def(),
         }
     }
+
+    fn local(infer: &InferResult, range: TextRange) -> Self {
+        CursorTarget::Local {
+            range,
+            ty: infer.types.get(&range).cloned().unwrap_or(Ty::Unknown),
+        }
+    }
 }
 
 pub fn definition(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Vec<Location> {
-    let Some((src, file_id, _, line_index, token)) = load_cursor(index, path, pos) else {
+    let Some((src, file_id, _, li, token)) = load_cursor(index, path, pos) else {
         return Vec::new();
     };
     let mut cache = BodyCache::default();
-    match resolve_cursor(index, file_id, &token, &src, &line_index, &mut cache) {
+    match resolve_cursor(index, file_id, &token, &src, &li, &mut cache) {
         Some(CursorTarget::Local { range, .. }) => vec![Location {
             path: path.to_path_buf(),
-            span: line_index.span(&src, range),
+            span: li.span(&src, range),
         }],
         Some(CursorTarget::Items(items)) => resolved_items_to_locations(index, &items),
         Some(CursorTarget::DefSite(dref)) => vec![def_location(index, dref)],
@@ -93,16 +106,14 @@ pub fn definition(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Vec<Loca
 }
 
 pub fn type_definition(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Vec<Location> {
-    let Some((src, file_id, _, line_index, token)) = load_cursor(index, path, pos) else {
+    let Some((src, file_id, _, li, token)) = load_cursor(index, path, pos) else {
         return Vec::new();
     };
     let mut cache = BodyCache::default();
-    if let Some(ty) = cursor_type(index, file_id, &token, &mut cache)
-        && let Some(d) = ty.primary_def()
-    {
+    if let Some(d) = cursor_type(index, file_id, &token, &mut cache).and_then(|t| t.primary_def()) {
         return vec![def_location(index, d)];
     }
-    let Some(res) = resolve_cursor(index, file_id, &token, &src, &line_index, &mut cache) else {
+    let Some(res) = resolve_cursor(index, file_id, &token, &src, &li, &mut cache) else {
         return Vec::new();
     };
     if let CursorTarget::Local { ty, .. } = res {
@@ -114,26 +125,20 @@ pub fn type_definition(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Vec
     let Some(dref) = res.primary_def() else {
         return Vec::new();
     };
-    let def = index.get_def(dref).clone();
-    let mut table = UnifyTable::new();
-    let mut s = Solver::new(index, &mut table);
-    let target = match def.kind {
+    let (kind, parent) = {
+        let d = index.get_def(dref);
+        (
+            d.kind,
+            d.parent_def.map(|def_idx| DefRef {
+                file_id: dref.file_id,
+                def_idx,
+            }),
+        )
+    };
+    let target = with_solver(index, |s| match kind {
         DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait => Some(dref),
-        DefKind::Variant => def.parent_def.map(|p| DefRef {
-            file_id: dref.file_id,
-            def_idx: p,
-        }),
-        DefKind::Field => def.parent_def.and_then(|p| {
-            s.field_type(
-                DefRef {
-                    file_id: dref.file_id,
-                    def_idx: p,
-                },
-                &[],
-                dref,
-            )
-            .primary_def()
-        }),
+        DefKind::Variant => parent,
+        DefKind::Field => parent.and_then(|p| s.field_type(p, &[], dref).primary_def()),
         DefKind::Function | DefKind::Method => s
             .fn_signature(dref, None, None, None, &[])
             .ret
@@ -148,18 +153,18 @@ pub fn type_definition(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Vec
                     .primary_def()
             }),
         _ => None,
-    };
+    });
     target
         .map(|d| vec![def_location(index, d)])
         .unwrap_or_default()
 }
 
 pub fn implementation(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Vec<Location> {
-    let Some((src, file_id, _, line_index, token)) = load_cursor(index, path, pos) else {
+    let Some((src, file_id, _, li, token)) = load_cursor(index, path, pos) else {
         return Vec::new();
     };
     let mut cache = BodyCache::default();
-    let Some(target) = resolve_cursor(index, file_id, &token, &src, &line_index, &mut cache)
+    let Some(target) = resolve_cursor(index, file_id, &token, &src, &li, &mut cache)
         .and_then(CursorTarget::primary_def)
     else {
         return Vec::new();
@@ -169,12 +174,12 @@ pub fn implementation(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Vec<
         DefKind::Trait => impls_of_trait(index, target, None),
         DefKind::Method => def
             .parent_def
-            .map(|p| DefRef {
+            .map(|def_idx| DefRef {
                 file_id: target.file_id,
-                def_idx: p,
+                def_idx,
             })
             .filter(|&p| index.get_def(p).kind == DefKind::Trait)
-            .map(|p| impls_of_trait(index, p, Some(&def.name)))
+            .map(|p| impls_of_trait(index, p, Some(def.name.as_str())))
             .unwrap_or_default(),
         DefKind::Struct | DefKind::Enum | DefKind::Union => impls_for_adt(index, target),
         _ => Vec::new(),
@@ -182,10 +187,10 @@ pub fn implementation(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Vec<
 }
 
 pub fn hover(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Option<HoverContent> {
-    let (src, file_id, _, line_index, token) = load_cursor(index, path, pos)?;
-    let span = line_index.span(&src, token.text_range());
+    let (src, file_id, _, li, token) = load_cursor(index, path, pos)?;
+    let span = li.span(&src, token.text_range());
     let mut cache = BodyCache::default();
-    match resolve_cursor(index, file_id, &token, &src, &line_index, &mut cache)? {
+    match resolve_cursor(index, file_id, &token, &src, &li, &mut cache)? {
         CursorTarget::Local { ty, .. } => Some(HoverContent {
             markdown: format!(
                 "```rust\nlet {}: {}\n```",
@@ -194,14 +199,15 @@ pub fn hover(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Option<HoverC
             ),
             span: Some(span),
         }),
+        CursorTarget::DefSite(dref) => Some(format_def_hover(index, dref, Some(span))),
         CursorTarget::Items(items) => items.into_iter().find_map(|item| match item {
             ResolvedItem::Def(dref) => Some(format_def_hover(index, dref, Some(span))),
             ResolvedItem::Module(mid) => {
                 let m = mid
                     .path
                     .last()
-                    .cloned()
-                    .or_else(|| index.crate_name(mid.crate_id).map(str::to_string))?;
+                    .map(|s| s.as_str())
+                    .or_else(|| index.crate_name(mid.crate_id))?;
                 Some(HoverContent {
                     markdown: format!("```rust\nmod {m}\n```"),
                     span: Some(span),
@@ -209,32 +215,30 @@ pub fn hover(index: &mut WorkspaceIndex, path: &Path, pos: Pos) -> Option<HoverC
             }
             ResolvedItem::Primitive(_) => None,
         }),
-        CursorTarget::DefSite(dref) => Some(format_def_hover(index, dref, Some(span))),
     }
 }
 
 fn format_def_hover(index: &mut WorkspaceIndex, dref: DefRef, span: Option<Span>) -> HoverContent {
     let def = index.get_def(dref).clone();
+    let container = index.def_container(dref);
+    let trait_name = index.def_trait_name(dref).map(str::to_string);
     let syntax = index.syntax_at(dref.file_id, def.range);
     let sig = match def.kind {
-        DefKind::Macro => syntax.as_ref().map_or_else(
-            || format!("macro_rules! {}", def.name),
-            |n| {
-                if n.kind() == SyntaxKind::MACRO_RULES {
-                    format!("macro_rules! {}", def.name)
-                } else {
-                    item_header(n)
-                }
-            },
-        ),
+        DefKind::Macro
+            if syntax
+                .as_ref()
+                .is_none_or(|n| n.kind() == SyntaxKind::MACRO_RULES) =>
+        {
+            format!("macro_rules! {}", def.name)
+        }
         DefKind::Module => format!("mod {}", def.name),
         _ => syntax
             .as_ref()
-            .map_or_else(|| def.name.clone(), item_header),
+            .map_or_else(|| def.name.to_string(), item_header),
     };
     let mut md = String::new();
-    if let Some(c) = &def.container {
-        match &def.trait_name {
+    if let Some(c) = &container {
+        match &trait_name {
             Some(tr) => md.push_str(&format!("`impl {tr} for {c}`\n\n")),
             None => md.push_str(&format!("`{c}`\n\n")),
         }
@@ -270,12 +274,12 @@ fn resolve_cursor(
     file_id: FileId,
     token: &SyntaxToken,
     src: &str,
-    line_index: &LineIndex,
+    li: &LineIndex,
     body_cache: &mut BodyCache,
 ) -> Option<CursorTarget> {
     let parent = token.parent()?;
-    let tr = token.text_range();
-    let pr = parent.text_range();
+    let (tr, pr) = (token.text_range(), parent.text_range());
+    let mod_id = index.enclosing_mod_id(file_id, &parent);
 
     // 1. External module declaration: `mod foo;`
     if parent.kind() == SyntaxKind::NAME
@@ -283,19 +287,17 @@ fn resolve_cursor(
         && m.item_list().is_none()
         && let Some(name) = m.name()
     {
-        let mod_name = strip_raw_ident(&name.text());
-        let parent_mod = index.enclosing_mod_id(file_id, &parent);
+        let mod_name = strip_raw_ident(name.text());
         let child = index
             .modules
-            .get(&parent_mod)
-            .and_then(|s| s.children.get(&mod_name))
+            .get(&mod_id)
+            .and_then(|s| s.children.get(mod_name))
             .cloned()
-            .unwrap_or_else(|| parent_mod.child(mod_name));
+            .unwrap_or_else(|| mod_id.child(mod_name));
         return Some(CursorTarget::Items(vec![ResolvedItem::Module(child)]));
     }
 
     // 2. Inside a `use` statement path.
-    let mod_id = index.enclosing_mod_id(file_id, &parent);
     if let Some(use_tree) = parent.ancestors().find_map(ast::UseTree::cast)
         && let Some((segs, cursor_idx)) = use_tree_path_at_token(&use_tree, token)
     {
@@ -319,10 +321,7 @@ fn resolve_cursor(
             return Some(CursorTarget::Items(vec![item.clone()]));
         }
         if let Some(&def_r) = infer.local_defs.get(&tr) {
-            return Some(CursorTarget::Local {
-                range: def_r,
-                ty: infer.types.get(&def_r).cloned().unwrap_or(Ty::Unknown),
-            });
+            return Some(CursorTarget::local(infer, def_r));
         }
         if parent.kind() == SyntaxKind::TOKEN_TREE
             && let Some((_, item)) = infer.resolutions.iter().find(|(r, _)| r.contains_range(tr))
@@ -333,12 +332,10 @@ fn resolve_cursor(
     }
 
     // 4. `&self` parameter or local binding `NAME` (including match-arm const/variant patterns).
-    let is_self_param = parent.kind() == SyntaxKind::SELF_PARAM
-        || (parent.kind() == SyntaxKind::NAME
-            && parent
-                .parent()
-                .is_some_and(|p| p.kind() == SyntaxKind::SELF_PARAM));
-    if is_self_param && let Some(infer) = infer_body_cached(index, file_id, &parent, body_cache) {
+    let gp_kind = parent.parent().map(|p| p.kind());
+    if parent.kind() == SyntaxKind::SELF_PARAM
+        || (parent.kind() == SyntaxKind::NAME && gp_kind == Some(SyntaxKind::SELF_PARAM))
+    {
         let sp = if parent.kind() == SyntaxKind::SELF_PARAM {
             parent.clone()
         } else {
@@ -347,117 +344,105 @@ fn resolve_cursor(
         let r = ast::SelfParam::cast(sp.clone())
             .and_then(|s| s.name())
             .map_or_else(|| sp.text_range(), |n| n.syntax().text_range());
-        if let Some(ty) = infer.types.get(&r) {
-            return Some(CursorTarget::Local {
-                range: r,
-                ty: ty.clone(),
-            });
+        if let Some(infer) = infer_body_cached(index, file_id, &parent, body_cache)
+            && infer.types.contains_key(&r)
+        {
+            return Some(CursorTarget::local(infer, r));
         }
     }
     if parent.kind() == SyntaxKind::NAME
-        && parent
-            .parent()
-            .is_some_and(|p| p.kind() == SyntaxKind::IDENT_PAT)
+        && gp_kind == Some(SyntaxKind::IDENT_PAT)
         && let Some(infer) = infer_body_cached(index, file_id, &parent, body_cache)
     {
         if let Some(item) = infer.resolutions.get(&pr) {
             return Some(CursorTarget::Items(vec![item.clone()]));
         }
-        if let Some(ty) = infer.types.get(&pr) {
-            return Some(CursorTarget::Local {
-                range: pr,
-                ty: ty.clone(),
-            });
+        if infer.types.contains_key(&pr) {
+            return Some(CursorTarget::local(infer, pr));
         }
     }
 
     // 5. Directly on a definition's name token.
     if parent.kind() == SyntaxKind::NAME {
-        let tok_span = line_index.span(src, tr);
-        if let Some((def_idx, _)) = index
+        let tok_span = li.span(src, tr);
+        if let Some(def_idx) = index
             .get_file(file_id)
             .summary
             .defs
             .iter()
-            .enumerate()
-            .find(|(_, d)| d.name_span == tok_span)
+            .position(|d| d.name_span == tok_span)
         {
-            return Some(CursorTarget::DefSite(DefRef { file_id, def_idx }));
+            return Some(CursorTarget::DefSite(DefRef {
+                file_id,
+                def_idx: def_idx as u32,
+            }));
         }
     }
 
     // 6. General `Path` (type, value, macro, `Self`, `self`, local var).
-    if let Some(full_path) = outermost_path(&parent) {
-        let segs = path_segments(&full_path);
-        if segs.is_empty() {
-            return None;
-        }
-        let cursor_idx = path_segment_nodes(&full_path)
-            .iter()
-            .position(|s| s.syntax().text_range().contains_range(tr))
-            .unwrap_or(segs.len() - 1);
-        let is_last = cursor_idx + 1 == segs.len();
-
-        if segs[cursor_idx] == "Self" {
-            return resolve_self_keyword(index, file_id, &parent);
-        }
-        if is_last
-            && full_path
-                .syntax()
-                .parent()
-                .is_some_and(|p| p.kind() == SyntaxKind::MACRO_CALL)
-        {
-            let hits = resolve_path(index, &mod_id, &segs, Namespace::Macro);
-            return (!hits.is_empty()).then_some(CursorTarget::Items(hits));
-        }
-        let is_type = full_path.syntax().parent().is_some_and(|p| {
-            matches!(
-                p.kind(),
-                SyntaxKind::PATH_TYPE | SyntaxKind::RECORD_EXPR | SyntaxKind::RECORD_PAT
-            )
-        });
-        let need_body_first = is_last
-            && !is_type
-            && (segs.len() == 1
-                || segs[0] == "Self"
-                || full_path
-                    .qualifier()
-                    .and_then(|q| q.segment())
-                    .and_then(|s| s.type_anchor())
-                    .is_some());
-        if need_body_first
-            && let Some(hit) =
-                resolve_path_in_body(index, file_id, &parent, &full_path, body_cache, true)
-        {
-            return Some(hit);
-        }
-        let ns = if !is_last || is_type {
-            Namespace::Type
-        } else {
-            Namespace::Any
-        };
-        let hits = resolve_path(index, &mod_id, &segs[..=cursor_idx], ns);
-        if !hits.is_empty() {
-            return Some(CursorTarget::Items(hits));
-        }
-        if is_last
-            && let Some(qual) = full_path.qualifier()
-            && let Some(last) = segs.last()
-        {
-            let mut table = UnifyTable::new();
-            let mut s = Solver::new(index, &mut table);
-            let recv = s.lower_path(&LowerScope::new(mod_id.clone()), &qual);
-            if !recv.is_unknown()
-                && let Some(mres) = s.resolve_assoc_fn(&mod_id, &recv, last, &[], false, &mut None)
-            {
-                return Some(CursorTarget::Items(vec![ResolvedItem::Def(mres.def)]));
-            }
-        }
-        if is_last && !need_body_first {
-            return resolve_path_in_body(index, file_id, &parent, &full_path, body_cache, false);
-        }
+    let full_path = outermost_path(&parent)?;
+    let segs = path_segments(&full_path);
+    if segs.is_empty() {
+        return None;
     }
-    None
+    let cursor_idx = path_segment_nodes(&full_path)
+        .iter()
+        .position(|s| s.syntax().text_range().contains_range(tr))
+        .unwrap_or(segs.len() - 1);
+    let is_last = cursor_idx + 1 == segs.len();
+
+    if segs[cursor_idx] == "Self" {
+        return resolve_self_keyword(index, file_id, &parent);
+    }
+    let path_parent = full_path.syntax().parent().map(|p| p.kind());
+    if is_last && path_parent == Some(SyntaxKind::MACRO_CALL) {
+        let hits = resolve_path(index, &mod_id, &segs, Namespace::Macro);
+        return (!hits.is_empty()).then_some(CursorTarget::Items(hits));
+    }
+    let is_type = matches!(
+        path_parent,
+        Some(SyntaxKind::PATH_TYPE | SyntaxKind::RECORD_EXPR | SyntaxKind::RECORD_PAT)
+    );
+    let need_body_first = is_last
+        && !is_type
+        && (segs.len() == 1
+            || segs[0] == "Self"
+            || full_path
+                .qualifier()
+                .and_then(|q| q.segment())
+                .and_then(|s| s.type_anchor())
+                .is_some());
+    if need_body_first
+        && let Some(hit) =
+            resolve_path_in_body(index, file_id, &parent, &full_path, body_cache, true)
+    {
+        return Some(hit);
+    }
+    let ns = if !is_last || is_type {
+        Namespace::Type
+    } else {
+        Namespace::Any
+    };
+    let hits = resolve_path(index, &mod_id, &segs[..=cursor_idx], ns);
+    if !hits.is_empty() {
+        return Some(CursorTarget::Items(hits));
+    }
+    if is_last
+        && let Some(qual) = full_path.qualifier()
+        && let Some(last) = segs.last()
+        && let Some(def) = with_solver(index, |s| {
+            let recv = s.lower_path(&LowerScope::new(mod_id.clone()), &qual);
+            (!recv.is_unknown())
+                .then(|| s.resolve_assoc_fn(&mod_id, &recv, last, &[], false, &mut None))
+                .flatten()
+                .map(|m| m.def)
+        })
+    {
+        return Some(CursorTarget::Items(vec![ResolvedItem::Def(def)]));
+    }
+    (is_last && !need_body_first)
+        .then(|| resolve_path_in_body(index, file_id, &parent, &full_path, body_cache, false))
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,12 +469,9 @@ fn classify_member_ref(parent: &SyntaxNode) -> Option<MemberSite> {
     {
         return Some(MemberSite::MethodCall);
     }
-    if ast::FieldExpr::cast(gp)
+    ast::FieldExpr::cast(gp)
         .is_some_and(|fe| fe.name_ref().is_some_and(|n| n.syntax().text_range() == pr))
-    {
-        return Some(MemberSite::FieldAccess);
-    }
-    None
+        .then_some(MemberSite::FieldAccess)
 }
 
 fn resolve_path_in_body(
@@ -510,10 +492,7 @@ fn resolve_path_in_body(
         && let Some(er) = expr_r
         && let Some(&dr) = infer.local_defs.get(&er)
     {
-        return Some(CursorTarget::Local {
-            range: dr,
-            ty: infer.types.get(&dr).cloned().unwrap_or(Ty::Unknown),
-        });
+        return Some(CursorTarget::local(infer, dr));
     }
     expr_r
         .and_then(|er| infer.resolutions.get(&er))
@@ -528,22 +507,17 @@ fn resolve_self_keyword(
 ) -> Option<CursorTarget> {
     let mod_id = index.enclosing_mod_id(file_id, node);
     for anc in node.ancestors() {
-        if let Some(imp) = ast::Impl::cast(anc.clone())
-            && let Some(sty) = imp.self_ty()
-        {
-            let ty =
-                Solver::new(index, &mut UnifyTable::new()).lower_ty(&LowerScope::new(mod_id), &sty);
-            return ty
-                .primary_def()
-                .map(|d| CursorTarget::Items(vec![ResolvedItem::Def(d)]));
+        if let Some(sty) = ast::Impl::cast(anc.clone()).and_then(|i| i.self_ty()) {
+            return with_solver(index, |s| {
+                s.lower_ty(&LowerScope::new(mod_id), &sty).primary_def()
+            })
+            .map(|d| CursorTarget::Items(vec![ResolvedItem::Def(d)]));
         }
-        if let Some(tr) = ast::Trait::cast(anc)
-            && let Some(n) = tr.name()
-        {
+        if let Some(n) = ast::Trait::cast(anc).and_then(|t| t.name()) {
             let hits = resolve_path(
                 index,
                 &mod_id,
-                &[strip_raw_ident(&n.text())],
+                &[strip_raw_ident(n.text()).to_string()],
                 Namespace::Type,
             );
             return (!hits.is_empty()).then_some(CursorTarget::Items(hits));
@@ -560,52 +534,58 @@ fn cursor_type(
 ) -> Option<Ty> {
     let parent = token.parent()?;
     let infer = infer_body_cached(index, file_id, &parent, cache)?;
-    for anc in parent.ancestors() {
-        if let Some(ty) = infer.types.get(&anc.text_range())
-            && !ty.is_unknown()
-        {
-            return Some(ty.clone());
-        }
-        if ast::Item::can_cast(anc.kind()) {
-            break;
-        }
+    parent
+        .ancestors()
+        .take_while(|a| !ast::Item::can_cast(a.kind()))
+        .find_map(|a| {
+            infer
+                .types
+                .get(&a.text_range())
+                .filter(|t| !t.is_unknown())
+                .cloned()
+        })
+}
+
+fn resolve_impl_trait_def(s: &mut Solver<'_>, iref: ImplRef) -> Option<DefRef> {
+    let trait_ast = s.index.impl_node(iref)?.trait_()?;
+    let mod_id = s.index.impl_mod_id(iref);
+    s.lower_trait_bound(&LowerScope::new(mod_id), &trait_ast, 0)
+        .map(|tb| tb.trait_def)
+}
+
+fn impl_header_loc(index: &WorkspaceIndex, iref: ImplRef) -> Location {
+    Location {
+        path: index.get_file(iref.file_id).path.clone(),
+        span: index.get_impl(iref).header_span,
     }
-    None
 }
 
 fn matching_trait_impls(index: &mut WorkspaceIndex, trait_def: DefRef) -> Vec<ImplRef> {
     let name = index.get_def(trait_def).name.clone();
     let impls = index.impls_by_trait.get(&name).cloned().unwrap_or_default();
-    let mut table = UnifyTable::new();
-    let mut s = Solver::new(index, &mut table);
-    impls
-        .into_iter()
-        .filter(|&iref| {
-            s.index
-                .impl_node(iref)
-                .and_then(|n| n.trait_())
-                .and_then(|t| {
-                    s.lower_trait_bound(&LowerScope::new(s.index.impl_mod_id(iref)), &t, 0)
-                })
-                .is_some_and(|tb| tb.trait_def == trait_def)
-        })
-        .collect()
+    with_solver(index, |s| {
+        impls
+            .into_iter()
+            .filter(|&iref| resolve_impl_trait_def(s, iref) == Some(trait_def))
+            .collect()
+    })
 }
 
 fn trait_impl_methods(index: &mut WorkspaceIndex, trait_def: DefRef, mname: &str) -> Vec<DefRef> {
-    let mut out = Vec::new();
-    for iref in matching_trait_impls(index, trait_def) {
-        for &idx in &index.get_impl(iref).items {
-            let r = DefRef {
-                file_id: iref.file_id,
-                def_idx: idx,
-            };
-            if index.get_def(r).name == mname {
-                out.push(r);
-            }
-        }
-    }
-    out
+    matching_trait_impls(index, trait_def)
+        .into_iter()
+        .flat_map(|iref| {
+            index
+                .get_impl(iref)
+                .items
+                .iter()
+                .map(move |&def_idx| DefRef {
+                    file_id: iref.file_id,
+                    def_idx,
+                })
+        })
+        .filter(|&r| index.get_def(r).name == mname)
+        .collect()
 }
 
 fn impls_of_trait(
@@ -620,98 +600,76 @@ fn impls_of_trait(
             .collect(),
         None => matching_trait_impls(index, trait_def)
             .into_iter()
-            .map(|iref| Location {
-                path: index.get_file(iref.file_id).path.clone(),
-                span: index.get_impl(iref).header_span,
-            })
+            .map(|iref| impl_header_loc(index, iref))
             .collect(),
     };
     dedup_locations(locs)
 }
 
 fn impls_for_adt(index: &mut WorkspaceIndex, adt_def: DefRef) -> Vec<Location> {
-    let name = index.get_def(adt_def).name.clone();
-    let impls = index
-        .impls_by_head
-        .get(&TypeHead::Named(name))
-        .cloned()
-        .unwrap_or_default();
-    let mut table = UnifyTable::new();
-    let mut s = Solver::new(index, &mut table);
-    let mut locs = Vec::new();
-    for iref in impls {
-        if s.index
-            .impl_node(iref)
-            .and_then(|n| n.self_ty())
-            .is_some_and(|st| {
-                s.lower_ty(&LowerScope::new(s.index.impl_mod_id(iref)), &st)
+    let head = TypeHead::Named(index.get_def(adt_def).name.clone());
+    let impls = index.impls_by_head.get(&head).cloned().unwrap_or_default();
+    let locs = with_solver(index, |s| {
+        impls
+            .into_iter()
+            .filter_map(|iref| {
+                let st = s.index.impl_node(iref)?.self_ty()?;
+                (s.lower_ty(&LowerScope::new(s.index.impl_mod_id(iref)), &st)
                     .primary_def()
-                    == Some(adt_def)
+                    == Some(adt_def))
+                .then(|| impl_header_loc(s.index, iref))
             })
-        {
-            locs.push(Location {
-                path: s.index.get_file(iref.file_id).path.clone(),
-                span: s.index.get_impl(iref).header_span,
-            });
-        }
-    }
+            .collect()
+    });
     dedup_locations(locs)
 }
 
 fn expand_trait_method_targets(index: &mut WorkspaceIndex, items: &mut FxHashSet<ResolvedItem>) {
-    // First lift any `impl Trait for T { fn m() }` method up to its `Trait::m`.
-    for item in items.iter().cloned().collect::<Vec<_>>() {
-        let ResolvedItem::Def(dref) = item else {
-            continue;
-        };
+    let defs: Vec<DefRef> = items
+        .iter()
+        .filter_map(|i| match *i {
+            ResolvedItem::Def(d) => Some(d),
+            _ => None,
+        })
+        .collect();
+    let mut trait_methods = Vec::new();
+    for dref in defs {
         let def = index.get_def(dref).clone();
-        if def.kind == DefKind::Method
-            && let Some(impl_idx) = def.impl_idx
-        {
+        if def.kind != DefKind::Method {
+            continue;
+        }
+        if let Some(impl_idx) = def.impl_idx {
             let iref = ImplRef {
                 file_id: dref.file_id,
                 impl_idx,
             };
             if index.get_impl(iref).trait_short.is_some()
-                && let Some(tref) = resolve_impl_trait_def(index, iref)
+                && let Some(tref) = with_solver(index, |s| resolve_impl_trait_def(s, iref))
                 && let Some(tm) = index.children_of(tref).into_iter().find(|&c| {
                     let cd = index.get_def(c);
                     cd.kind == DefKind::Method && cd.name == def.name
                 })
             {
                 items.insert(ResolvedItem::Def(tm));
+                trait_methods.push((tref, def.name));
             }
-        }
-    }
-    // Then expand every `Trait::m` down to all matching `impl Trait` methods.
-    for item in items.iter().cloned().collect::<Vec<_>>() {
-        let ResolvedItem::Def(dref) = item else {
-            continue;
-        };
-        let def = index.get_def(dref).clone();
-        if def.kind == DefKind::Method
-            && let Some(pidx) = def.parent_def
-        {
+        } else if let Some(def_idx) = def.parent_def {
             let parent = DefRef {
                 file_id: dref.file_id,
-                def_idx: pidx,
+                def_idx,
             };
             if index.get_def(parent).kind == DefKind::Trait {
-                for mref in trait_impl_methods(index, parent, &def.name) {
-                    items.insert(ResolvedItem::Def(mref));
-                }
+                trait_methods.push((parent, def.name));
             }
         }
     }
-}
-
-fn resolve_impl_trait_def(index: &mut WorkspaceIndex, iref: ImplRef) -> Option<DefRef> {
-    let trait_ast = index.impl_node(iref)?.trait_()?;
-    let mut table = UnifyTable::new();
-    let mut s = Solver::new(index, &mut table);
-    let mod_id = s.index.impl_mod_id(iref);
-    s.lower_trait_bound(&LowerScope::new(mod_id), &trait_ast, 0)
-        .map(|tb| tb.trait_def)
+    for (tref, name) in trait_methods {
+        items.extend(
+            trait_impl_methods(index, tref, name.as_str())
+                .into_iter()
+                .map(ResolvedItem::Def),
+        );
+    }
 }
 
 fn file_can_reference_target(
@@ -720,13 +678,13 @@ fn file_can_reference_target(
     target: &FxHashSet<ResolvedItem>,
 ) -> bool {
     let file = index.get_file(fid);
-    target.iter().any(|item| match item {
+    target.iter().any(|item| match *item {
         ResolvedItem::Def(dref) => {
-            let def = index.get_def(*dref);
+            let def = index.get_def(dref);
             if def.is_pub || def.kind == DefKind::Variant {
                 return true;
             }
-            let tmod = index.def_mod_id(*dref);
+            let tmod = index.def_mod_id(dref);
             file.crate_id == tmod.crate_id
                 && (def.parent_def.is_some()
                     || def.impl_idx.is_some()
@@ -747,19 +705,18 @@ fn target_is_test_only(
     index: &mut WorkspaceIndex,
     target: Option<&FxHashSet<ResolvedItem>>,
 ) -> bool {
-    let Some(items) = target else {
-        return false;
-    };
-    !items.is_empty()
-        && items.iter().all(|it| match *it {
-            ResolvedItem::Def(dref) => {
-                index.is_test_file(dref.file_id)
-                    || index
-                        .syntax_at(dref.file_id, index.get_def(dref).range)
-                        .is_some_and(|n| node_is_test(&n))
-            }
-            _ => false,
-        })
+    target.is_some_and(|items| {
+        !items.is_empty()
+            && items.iter().all(|it| match *it {
+                ResolvedItem::Def(dref) => {
+                    index.is_test_file(dref.file_id)
+                        || index
+                            .syntax_at(dref.file_id, index.get_def(dref).range)
+                            .is_some_and(|n| node_is_test(&n))
+                }
+                _ => false,
+            })
+    })
 }
 
 pub fn references(
@@ -768,18 +725,16 @@ pub fn references(
     pos: Pos,
     opts: ReferenceOptions,
 ) -> Vec<Location> {
-    let include_declaration = opts.include_declaration;
-    let Some((src, cur_fid, parsed, line_index, token)) = load_cursor(index, path, pos) else {
+    let Some((src, cur_fid, parsed, li, token)) = load_cursor(index, path, pos) else {
         return Vec::new();
     };
-    let name = strip_raw_ident(token.text());
+    let name = strip_raw_ident(token.text()).to_string();
     if name.is_empty() {
         return Vec::new();
     }
-    let cur_span = line_index.span(&src, token.text_range());
-
+    let cur_span = li.span(&src, token.text_range());
     let mut cur_cache = BodyCache::default();
-    let cursor_target = resolve_cursor(index, cur_fid, &token, &src, &line_index, &mut cur_cache);
+    let cursor_target = resolve_cursor(index, cur_fid, &token, &src, &li, &mut cur_cache);
 
     if let Some(CursorTarget::Local {
         range: target_range,
@@ -787,20 +742,21 @@ pub fn references(
     }) = cursor_target
     {
         let mut locs = Vec::new();
-        if include_declaration {
+        if opts.include_declaration {
             locs.push(Location {
                 path: path.to_path_buf(),
-                span: line_index.span(&src, target_range),
+                span: li.span(&src, target_range),
             });
         }
-        if let Some(parent) = token.parent()
-            && let Some(infer) = infer_body_cached(index, cur_fid, &parent, &mut cur_cache)
+        if let Some(infer) = token
+            .parent()
+            .and_then(|p| infer_body_cached(index, cur_fid, &p, &mut cur_cache))
         {
             for (&use_r, &def_r) in &infer.local_defs {
                 if def_r == target_range {
                     locs.push(Location {
                         path: path.to_path_buf(),
-                        span: line_index.span(&src, use_r),
+                        span: li.span(&src, use_r),
                     });
                 }
             }
@@ -819,13 +775,12 @@ pub fn references(
     let pre_filter = target.as_ref().map_or(ReferencePreFilter::Any, |t| {
         build_reference_filter(index, t)
     });
-
     let filter_tests = opts.exclude_tests && !target_is_test_only(index, target.as_ref());
+    let (cur_crate, cur_ext) = {
+        let f = index.get_file(cur_fid);
+        (f.crate_id, f.is_external)
+    };
 
-    let (cur_crate, cur_ext) = (
-        index.get_file(cur_fid).crate_id,
-        index.get_file(cur_fid).is_external,
-    );
     let eligible: Vec<(FileId, PathBuf, Option<String>)> = index
         .files
         .iter()
@@ -888,18 +843,17 @@ pub fn references(
             if tok.kind() != SyntaxKind::IDENT || strip_raw_ident(tok.text()) != name {
                 continue;
             }
-            if filter_tests && tok.parent().is_some_and(|p| node_is_test(&p)) {
-                continue;
-            }
-            if !token_passes_filter(index, fid, &tok, pre_filter) {
+            if (filter_tests && tok.parent().is_some_and(|p| node_is_test(&p)))
+                || !token_passes_filter(&tok, pre_filter)
+            {
                 continue;
             }
             let span = fline.span(&ftext, tok.text_range());
             let matched = match &target {
-                None => include_declaration || !(fid == cur_fid && span == cur_span),
+                None => opts.include_declaration || !(fid == cur_fid && span == cur_span),
                 Some(tgt) => match resolve_cursor(index, fid, &tok, &ftext, &fline, bcache) {
                     Some(CursorTarget::DefSite(d)) => {
-                        include_declaration && tgt.contains(&ResolvedItem::Def(d))
+                        opts.include_declaration && tgt.contains(&ResolvedItem::Def(d))
                     }
                     Some(CursorTarget::Items(items)) => items.iter().any(|it| tgt.contains(it)),
                     Some(CursorTarget::Local { .. }) => {
@@ -907,9 +861,10 @@ pub fn references(
                             .is_some_and(|it| tgt.contains(&it))
                     }
                     None => {
-                        tok.parent_ancestors()
-                            .any(|n| n.kind() == SyntaxKind::MACRO_CALL)
-                            && !is_member_target
+                        !is_member_target
+                            && tok
+                                .parent_ancestors()
+                                .any(|n| n.kind() == SyntaxKind::MACRO_CALL)
                             && tok.parent().is_some_and(|p| {
                                 let mid = index.enclosing_mod_id(fid, &p);
                                 resolve_path(
@@ -948,110 +903,57 @@ pub fn references(
 enum ReferencePreFilter {
     Any,
     Field,
-    Method {
-        has_self: bool,
-        inherent_owner: Option<DefRef>,
-    },
-    TypeOnly,
-    FnOrConst,
+    Method { has_self: bool },
+    NonMember,
 }
 
 fn build_reference_filter(
-    index: &mut WorkspaceIndex,
+    index: &WorkspaceIndex,
     target: &FxHashSet<ResolvedItem>,
 ) -> ReferencePreFilter {
-    let mut defs = Vec::with_capacity(target.len());
-    for item in target {
-        let ResolvedItem::Def(dref) = item else {
-            return ReferencePreFilter::Any;
-        };
-        defs.push(*dref);
-    }
+    let Some(defs): Option<Vec<_>> = target
+        .iter()
+        .map(|it| match *it {
+            ResolvedItem::Def(d) => Some(index.get_def(d)),
+            _ => None,
+        })
+        .collect()
+    else {
+        return ReferencePreFilter::Any;
+    };
     if defs.is_empty() {
         return ReferencePreFilter::Any;
     }
-
-    if defs
-        .iter()
-        .all(|&d| index.get_def(d).kind == DefKind::Field)
-    {
+    if defs.iter().all(|d| d.kind == DefKind::Field) {
         return ReferencePreFilter::Field;
     }
-    if defs
-        .iter()
-        .all(|&d| index.get_def(d).kind == DefKind::Method)
-    {
-        let mut has_self: Option<bool> = None;
-        let mut owner: Option<Option<DefRef>> = None;
-        for &d in &defs {
-            let fn_has_self = index.get_def(d).has_self;
-            match has_self {
-                None => has_self = Some(fn_has_self),
-                Some(prev) if prev != fn_has_self => return ReferencePreFilter::Any,
-                _ => {}
-            }
-            let cur_owner = inherent_method_owner(index, d);
-            match owner {
-                None => owner = Some(cur_owner),
-                Some(prev) if prev != cur_owner => owner = Some(None),
-                _ => {}
-            }
-        }
-        return ReferencePreFilter::Method {
-            has_self: has_self.unwrap_or(false),
-            inherent_owner: owner.flatten(),
+    if defs.iter().all(|d| d.kind == DefKind::Method) {
+        let has_self = defs[0].has_self;
+        return if defs.iter().all(|d| d.has_self == has_self) {
+            ReferencePreFilter::Method { has_self }
+        } else {
+            ReferencePreFilter::Any
         };
     }
-    if defs.iter().all(|&d| {
+    if defs.iter().all(|d| {
         matches!(
-            index.get_def(d).kind,
-            DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::TypeAlias
+            d.kind,
+            DefKind::Struct
+                | DefKind::Enum
+                | DefKind::Union
+                | DefKind::Trait
+                | DefKind::TypeAlias
+                | DefKind::Function
+                | DefKind::Const
+                | DefKind::Static
         )
     }) {
-        return ReferencePreFilter::TypeOnly;
-    }
-    if defs.iter().all(|&d| {
-        matches!(
-            index.get_def(d).kind,
-            DefKind::Function | DefKind::Const | DefKind::Static
-        )
-    }) {
-        return ReferencePreFilter::FnOrConst;
+        return ReferencePreFilter::NonMember;
     }
     ReferencePreFilter::Any
 }
 
-fn inherent_method_owner(index: &mut WorkspaceIndex, dref: DefRef) -> Option<DefRef> {
-    let impl_idx = index.get_def(dref).impl_idx?;
-    let iref = ImplRef {
-        file_id: dref.file_id,
-        impl_idx,
-    };
-    let imp = index.impl_node(iref)?;
-    if imp.trait_().is_some() {
-        return None;
-    }
-    let self_ty = imp.self_ty()?;
-    let mut table = UnifyTable::new();
-    let mut s = Solver::new(index, &mut table);
-    let mod_id = s.index.impl_mod_id(iref);
-    let ty = s.lower_ty(&LowerScope::new(mod_id), &self_ty);
-    let Ty::Adt { def: owner, .. } = ty else {
-        return None;
-    };
-    matches!(
-        s.index.get_def(owner).kind,
-        DefKind::Struct | DefKind::Enum | DefKind::Union
-    )
-    .then_some(owner)
-}
-
-fn token_passes_filter(
-    index: &mut WorkspaceIndex,
-    fid: FileId,
-    tok: &SyntaxToken,
-    filter: ReferencePreFilter,
-) -> bool {
+fn token_passes_filter(tok: &SyntaxToken, filter: ReferencePreFilter) -> bool {
     if matches!(filter, ReferencePreFilter::Any) {
         return true;
     }
@@ -1067,119 +969,52 @@ fn token_passes_filter(
     if parent.kind() == SyntaxKind::NAME {
         return match filter {
             ReferencePreFilter::Field => {
-                matches!(
-                    gp_kind,
-                    Some(SyntaxKind::RECORD_FIELD | SyntaxKind::IDENT_PAT)
-                ) && (gp_kind == Some(SyntaxKind::RECORD_FIELD)
-                    || gp
-                        .as_ref()
-                        .and_then(SyntaxNode::parent)
-                        .is_some_and(|ggp| ggp.kind() == SyntaxKind::RECORD_PAT_FIELD))
+                gp_kind == Some(SyntaxKind::RECORD_FIELD)
+                    || (gp_kind == Some(SyntaxKind::IDENT_PAT)
+                        && gp
+                            .as_ref()
+                            .and_then(SyntaxNode::parent)
+                            .is_some_and(|g| g.kind() == SyntaxKind::RECORD_PAT_FIELD))
             }
             ReferencePreFilter::Method { .. } => gp_kind == Some(SyntaxKind::FN),
-            ReferencePreFilter::TypeOnly => matches!(
-                gp_kind,
-                Some(
-                    SyntaxKind::STRUCT
-                        | SyntaxKind::ENUM
-                        | SyntaxKind::UNION
-                        | SyntaxKind::TRAIT
-                        | SyntaxKind::TYPE_ALIAS
-                        | SyntaxKind::IDENT_PAT
-                )
-            ),
-            ReferencePreFilter::FnOrConst => matches!(
-                gp_kind,
-                Some(
-                    SyntaxKind::FN | SyntaxKind::CONST | SyntaxKind::STATIC | SyntaxKind::IDENT_PAT
-                )
-            ),
+            ReferencePreFilter::NonMember => !matches!(gp_kind, Some(SyntaxKind::RECORD_FIELD)),
             ReferencePreFilter::Any => true,
         };
     }
-
     if parent.kind() != SyntaxKind::NAME_REF {
         return true;
     }
-
-    let pr = parent.text_range();
     let member = classify_member_ref(&parent);
-
     match filter {
         ReferencePreFilter::Field => {
-            if matches!(
+            matches!(
                 member,
                 Some(MemberSite::FieldAccess | MemberSite::RecordField)
-            ) {
-                return true;
-            }
-            // Shorthand `Foo { bar }` parses `bar` as a `PathExpr` directly inside `RecordExprField`.
-            gp_kind == Some(SyntaxKind::PATH_SEGMENT)
+            ) || (gp_kind == Some(SyntaxKind::PATH_SEGMENT)
                 && parent.ancestors().take(5).any(|a| {
                     ast::RecordExprField::cast(a)
                         .is_some_and(|rf| rf.name_ref().is_none() && rf.expr().is_some())
-                })
+                }))
         }
-        ReferencePreFilter::Method {
-            has_self,
-            inherent_owner,
-        } => {
+        ReferencePreFilter::Method { has_self } => {
             if member == Some(MemberSite::MethodCall) {
                 return has_self;
             }
-            if member.is_some()
-                || parent.ancestors().any(|a| a.kind() == SyntaxKind::USE_TREE)
-                || gp_kind != Some(SyntaxKind::PATH_SEGMENT)
-            {
-                return false;
-            }
-            let Some(full_path) = outermost_path(&parent) else {
-                return false;
-            };
-            // Methods require a qualified value path (`Qual::method`).
-            if full_path
-                .syntax()
-                .parent()
-                .is_some_and(|p| p.kind() == SyntaxKind::PATH_TYPE)
-            {
-                return false;
-            }
-            let Some(qual) = full_path.qualifier() else {
-                return false;
-            };
-            // Require the token to be the final segment of `Qual::method`.
-            if !full_path
-                .segment()
-                .is_some_and(|s| s.syntax().text_range().contains_range(pr))
-            {
-                return false;
-            }
-            if let Some(owner) = inherent_owner
-                && qual.segment().and_then(|s| s.type_anchor()).is_none()
-            {
-                let qual_segs = path_segments(&qual);
-                if !qual_segs.is_empty() && qual_segs.as_slice() != ["Self"] {
-                    let mod_id = index.enclosing_mod_id(fid, &parent);
-                    let hits = resolve_path(index, &mod_id, &qual_segs, Namespace::Type);
-                    if !hits.is_empty()
-                        && hits.iter().all(|h| match h {
-                            ResolvedItem::Def(d) => {
-                                *d != owner
-                                    && matches!(
-                                        index.get_def(*d).kind,
-                                        DefKind::Struct | DefKind::Enum | DefKind::Union
-                                    )
-                            }
-                            _ => false,
+            member.is_none()
+                && gp_kind == Some(SyntaxKind::PATH_SEGMENT)
+                && !parent.ancestors().any(|a| a.kind() == SyntaxKind::USE_TREE)
+                && outermost_path(&parent).is_some_and(|fp| {
+                    fp.qualifier().is_some()
+                        && !fp
+                            .syntax()
+                            .parent()
+                            .is_some_and(|p| p.kind() == SyntaxKind::PATH_TYPE)
+                        && fp.segment().is_some_and(|s| {
+                            s.syntax().text_range().contains_range(parent.text_range())
                         })
-                    {
-                        return false;
-                    }
-                }
-            }
-            true
+                })
         }
-        ReferencePreFilter::TypeOnly | ReferencePreFilter::FnOrConst => member.is_none(),
+        ReferencePreFilter::NonMember => member.is_none(),
         ReferencePreFilter::Any => true,
     }
 }
@@ -1213,16 +1048,18 @@ fn shorthand_field_resolution(
     if field.name_ref().is_some() {
         return None;
     }
-    let path = match field.expr()? {
-        ast::Expr::PathExpr(pe) => pe.path()?,
-        _ => return None,
-    };
-    let pr = path.syntax().text_range();
-    if !pr.contains_range(tok.text_range()) {
+    let ast::Expr::PathExpr(pe) = field.expr()? else {
         return None;
-    }
-    let infer = infer_body_cached(index, fid, field.syntax(), bcache)?;
-    infer.resolutions.get(&pr).cloned()
+    };
+    let pr = pe.path()?.syntax().text_range();
+    pr.contains_range(tok.text_range())
+        .then(|| {
+            infer_body_cached(index, fid, field.syntax(), bcache)?
+                .resolutions
+                .get(&pr)
+                .cloned()
+        })
+        .flatten()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1269,18 +1106,16 @@ pub fn rename(
     );
     let mut by_path: FxHashMap<PathBuf, Vec<Span>> = FxHashMap::default();
     for loc in locs {
-        if index
+        if !index
             .file_id(&loc.path)
             .is_some_and(|fid| index.get_file(fid).is_external)
         {
-            continue;
+            by_path.entry(loc.path).or_default().push(loc.span);
         }
-        by_path.entry(loc.path).or_default().push(loc.span);
     }
 
     let mut out = Vec::new();
     for (fpath, spans) in by_path {
-        let mut edits = Vec::new();
         let ast_ctx = (kind != RenameKind::Item)
             .then(|| {
                 let fid = index.file_id(&fpath)?;
@@ -1290,18 +1125,19 @@ pub fn rename(
                 Some((sf, text, li))
             })
             .flatten();
+        let mut edits = Vec::new();
         for span in spans {
             if let Some((sf, text, li)) = &ast_ctx
-                && let Some(shorthand_edits) =
+                && let Some(sh) =
                     shorthand_rename_edits(sf, text, li, span, &old_name, new_name, kind)
             {
-                edits.extend(shorthand_edits);
-                continue;
+                edits.extend(sh);
+            } else {
+                edits.push(RenameEdit {
+                    span,
+                    new_text: new_name.to_string(),
+                });
             }
-            edits.push(RenameEdit {
-                span,
-                new_text: new_name.to_string(),
-            });
         }
         edits.sort_by_key(|e| (e.span.start, e.span.end));
         edits.dedup_by_key(|e| (e.span.start, e.span.end));
@@ -1318,58 +1154,52 @@ fn resolve_rename_target(
     path: &Path,
     pos: Pos,
 ) -> Option<(Span, String, RenameKind)> {
-    let (src, cur_fid, _, line_index, token) = load_cursor(index, path, pos)?;
+    let (src, cur_fid, _, li, token) = load_cursor(index, path, pos)?;
     if token.kind() != SyntaxKind::IDENT || index.get_file(cur_fid).is_external {
         return None;
     }
-    let name = strip_raw_ident(token.text());
+    let name = strip_raw_ident(token.text()).to_string();
     if name.is_empty() || matches!(name.as_str(), "self" | "Self" | "super" | "crate" | "_") {
         return None;
     }
-    let span = line_index.span(&src, token.text_range());
+    let span = li.span(&src, token.text_range());
     let mut cache = BodyCache::default();
-    let res = resolve_cursor(index, cur_fid, &token, &src, &line_index, &mut cache)?;
-    match res {
+    match resolve_cursor(index, cur_fid, &token, &src, &li, &mut cache)? {
         CursorTarget::Local { .. } => Some((span, name, RenameKind::Local)),
         other => {
             let set = expand_cursor_items(index, other, false)?;
-            validate_rename_defs(index, &set).map(|k| (span, name, k))
+            let mut is_field = false;
+            for it in &set {
+                let ResolvedItem::Def(dref) = *it else {
+                    return None;
+                };
+                if index.get_file(dref.file_id).is_external {
+                    return None;
+                }
+                let kind = index.get_def(dref).kind;
+                match kind {
+                    DefKind::Module
+                        if !index
+                            .def_node::<ast::Module>(dref)
+                            .is_some_and(|m| m.item_list().is_some()) =>
+                    {
+                        return None;
+                    }
+                    DefKind::Field => is_field = true,
+                    _ => {}
+                }
+            }
+            Some((
+                span,
+                name,
+                if is_field {
+                    RenameKind::Field
+                } else {
+                    RenameKind::Item
+                },
+            ))
         }
     }
-}
-
-fn validate_rename_defs(
-    index: &mut WorkspaceIndex,
-    items: &FxHashSet<ResolvedItem>,
-) -> Option<RenameKind> {
-    if items.is_empty() {
-        return None;
-    }
-    let mut is_field = false;
-    for it in items {
-        let ResolvedItem::Def(dref) = *it else {
-            return None;
-        };
-        if index.get_file(dref.file_id).is_external {
-            return None;
-        }
-        let kind = index.get_def(dref).kind;
-        if kind == DefKind::Module
-            && !index
-                .def_node::<ast::Module>(dref)
-                .is_some_and(|m| m.item_list().is_some())
-        {
-            return None;
-        }
-        if kind == DefKind::Field {
-            is_field = true;
-        }
-    }
-    Some(if is_field {
-        RenameKind::Field
-    } else {
-        RenameKind::Item
-    })
 }
 
 fn shorthand_rename_edits(
@@ -1381,8 +1211,7 @@ fn shorthand_rename_edits(
     new_name: &str,
     kind: RenameKind,
 ) -> Option<Vec<RenameEdit>> {
-    let off = li.byte_offset(text, span.start)?;
-    let tok = ident_token_at(sf.syntax(), off)?;
+    let tok = ident_token_at(sf.syntax(), li.byte_offset(text, span.start)?)?;
     let tr = tok.text_range();
     let inner_range = tok
         .parent_ancestors()
@@ -1401,28 +1230,22 @@ fn shorthand_rename_edits(
                 .flatten()
         })
         .filter(|r| r.contains_range(tr))?;
-    let start_off = inner_range.start();
-    let insert_pos = li.pos(text, start_off.into());
+    let insert_pos = li.pos(text, inner_range.start().into());
+    let ins = |s: String| RenameEdit {
+        span: Span {
+            start: insert_pos,
+            end: insert_pos,
+        },
+        new_text: s,
+    };
     match kind {
-        RenameKind::Field => Some(vec![RenameEdit {
-            span: Span {
-                start: insert_pos,
-                end: insert_pos,
-            },
-            new_text: format!("{new_name}: "),
-        }]),
-        RenameKind::Local if start_off == tr.start() => Some(vec![RenameEdit {
+        RenameKind::Field => Some(vec![ins(format!("{new_name}: "))]),
+        RenameKind::Local if inner_range.start() == tr.start() => Some(vec![RenameEdit {
             span,
             new_text: format!("{old_name}: {new_name}"),
         }]),
         RenameKind::Local => Some(vec![
-            RenameEdit {
-                span: Span {
-                    start: insert_pos,
-                    end: insert_pos,
-                },
-                new_text: format!("{old_name}: "),
-            },
+            ins(format!("{old_name}: ")),
             RenameEdit {
                 span,
                 new_text: new_name.to_string(),
@@ -1432,31 +1255,18 @@ fn shorthand_rename_edits(
     }
 }
 
-fn is_valid_rust_ident(s: &str) -> bool {
-    let ident = s.strip_prefix("r#").unwrap_or(s);
-    if ident.is_empty() || matches!(ident, "_" | "self" | "Self" | "super" | "crate") {
-        return false;
-    }
-    let parsed = SourceFile::parse(&format!("fn {s}() {{}}"), Edition::Edition2024);
-    if !parsed.errors().is_empty() {
-        return false;
-    }
-    let mut items = parsed.tree().items();
-    matches!(
-        (items.next(), items.next()),
-        (Some(ast::Item::Fn(f)), None) if f.name().is_some_and(|n| n.syntax().text() == s)
-    )
-}
-
 pub fn workspace_symbols(index: &WorkspaceIndex, query: &str) -> Vec<WorkspaceSymbol> {
     const LIMIT: usize = 200;
     let make_symbol = |fi: usize, di: usize| {
         let file = &index.files[fi];
         let def = &file.summary.defs[di];
         WorkspaceSymbol {
-            name: def.name.clone(),
+            name: def.name.to_string(),
             kind: def.kind,
-            container: def.container.clone(),
+            container: index.def_container(DefRef {
+                file_id: FileId(fi as u32),
+                def_idx: di as u32,
+            }),
             location: Location {
                 path: file.path.clone(),
                 span: def.name_span,
@@ -1471,24 +1281,25 @@ pub fn workspace_symbols(index: &WorkspaceIndex, query: &str) -> Vec<WorkspaceSy
             .iter()
             .enumerate()
             .filter(|(_, f)| !f.is_external)
-            .flat_map(|(fi, file)| (0..file.summary.defs.len()).map(move |di| make_symbol(fi, di)))
+            .flat_map(|(fi, f)| (0..f.summary.defs.len()).map(move |di| make_symbol(fi, di)))
             .collect();
     }
-    let mut scored: Vec<(i32, usize, usize)> = Vec::new();
-    for (fi, file) in index.files.iter().enumerate() {
-        if file.is_external {
-            continue;
-        }
-        for (di, def) in file.summary.defs.iter().enumerate() {
-            let Some(score) = fuzzy_score(def.name.as_bytes(), qb) else {
-                continue;
-            };
-            scored.push((score, fi, di));
-        }
-    }
+    let mut scored: Vec<(i32, usize, usize)> = index
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.is_external)
+        .flat_map(|(fi, f)| {
+            f.summary
+                .defs
+                .iter()
+                .enumerate()
+                .filter_map(move |(di, d)| Some((fuzzy_score(d.name.as_bytes(), qb)?, fi, di)))
+        })
+        .collect();
     let cmp = |a: &(i32, usize, usize), b: &(i32, usize, usize)| {
-        let an = &index.files[a.1].summary.defs[a.2].name;
-        let bn = &index.files[b.1].summary.defs[b.2].name;
+        let an = index.files[a.1].summary.defs[a.2].name.as_str();
+        let bn = index.files[b.1].summary.defs[b.2].name.as_str();
         a.0.cmp(&b.0)
             .then_with(|| an.len().cmp(&bn.len()))
             .then_with(|| an.cmp(bn))
@@ -1553,18 +1364,6 @@ fn outermost_path(node: &SyntaxNode) -> Option<ast::Path> {
     Some(cur)
 }
 
-fn path_segment_nodes(path: &ast::Path) -> Vec<ast::PathSegment> {
-    let (mut segs, mut cur) = (Vec::new(), Some(path.clone()));
-    while let Some(p) = cur {
-        if let Some(s) = p.segment() {
-            segs.push(s);
-        }
-        cur = p.qualifier();
-    }
-    segs.reverse();
-    segs
-}
-
 fn use_tree_path_at_token(
     use_tree: &ast::UseTree,
     token: &SyntaxToken,
@@ -1579,12 +1378,13 @@ fn use_tree_path_at_token(
     for ut in trees {
         let Some(path) = ut.path() else { continue };
         for s in path_segment_nodes(&path) {
-            let text = strip_raw_ident(&s.syntax().text().to_string());
+            let raw = s.syntax().text().to_string();
+            let text = strip_raw_ident(&raw);
             if s.syntax().text_range().contains_range(token.text_range()) {
                 cursor_idx = Some(segs.len());
             }
             if text != "self" || segs.is_empty() {
-                segs.push(text);
+                segs.push(text.to_string());
             } else if cursor_idx == Some(segs.len()) {
                 cursor_idx = segs.len().checked_sub(1);
             }
