@@ -130,19 +130,8 @@ Settings and commands:
 
 ### Filtering test references (`excludeTests`)
 
-By default, `textDocument/references` excludes usages inside test code so reading production call graphs stays focused and fast.
-
-Test filtering excludes:
-- Integration test files under `<crate_root>/tests/`
-- External modules declared with `#[cfg(test)] mod ...;` and their submodules
-- Inline `#[cfg(test)]` items and modules (while keeping `#[cfg(not(test))]`)
-- Functions with test attributes (`#[test]`, `#[tokio::test]` and any `#[*::test]`, `#[rstest]`, `#[test_case]`, `#[proptest]`, `#[quickcheck]`, `#[*_test]`)
-
-When you request references for a helper defined inside test code, test references remain included so navigation within test suites continues to work.
-
-#### Including tests
-
-Pass `--include-tests` on the command line, or set `excludeTests = false` via LSP settings (`settings` or `initializationOptions`):
+By default test code is excluded.
+You can include them by passing `--include-tests` on the command line, or set `excludeTests = false` via LSP settings (`settings` or `initializationOptions`):
 
 ```lua
 vim.lsp.config("rusant", {
@@ -156,23 +145,6 @@ vim.lsp.config("rusant", {
 		},
 	},
 })
-```
-
-#### Toggling live in Neovim
-
-`rusant` handles `workspace/didChangeConfiguration`, so you can switch test filtering on and off without restarting the server:
-
-```lua
-local exclude_tests = true
-vim.api.nvim_create_user_command("RusantToggleTests", function()
-	exclude_tests = not exclude_tests
-	for _, client in ipairs(vim.lsp.get_clients({ name = "rusant" })) do
-		client:notify("workspace/didChangeConfiguration", {
-			settings = { rusant = { references = { excludeTests = exclude_tests } } },
-		})
-	end
-	vim.notify("rusant excludeTests = " .. tostring(exclude_tests))
-end, {})
 ```
 
 ## CLI options
