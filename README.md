@@ -24,10 +24,8 @@ Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`7e8ddb
 | --- | ---: | ---: |
 | Cold startup | 0.58 s | 12.1 s |
 | Warm startup | 0.58 s | 10.8 s |
-| Warm `definition` / `hover` | 4.7 / 4.5 ms | 0.17 / 0.36 ms |
 | Warm `references` / `symbol` | 13.0 / 0.54 ms | 6.0 / 3.7 ms |
-| Memory (steady) | 50.8 MiB | 3.77–4.87 GiB |
-| Memory (peak) | 50.8 MiB | 7.42 GiB |
+| Memory | 50.8 MiB | 3.77–4.87 GiB |
 | Disk (`target/`) | 0 MiB | 2.74 GiB |
 
 ## Supported LSP features
