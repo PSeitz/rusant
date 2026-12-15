@@ -18,49 +18,17 @@ It's opinionated, since I have very good opinions:
 
 ## `rusant` vs `rust-analyzer`
 
-Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`7e8ddb7e1`, 35 crates, 703 `.rs` files) on Apple M4 Max (64 GiB RAM), comparing `rusant 0.2.0` against `rust-analyzer 0.3.2929-standalone` over stdio LSP. Both servers opened `quickwit-search/src/leaf.rs` and resolved the same cross-crate method definition (`caching_directory.with_memory_reserver` → `quickwit-directories/src/caching_directory.rs:168`).
-
-### At a glance (cold checkout, no `target/`)
-
-| | `rusant` | `rust-analyzer` |
-| --- | --- | --- |
-| **Steady-state RAM** (after navigation) | **50.8 MiB** | **3.77 GiB** (~76×) |
-| **Peak startup RAM** (server + children) | **50.8 MiB** | **7.42 GiB** (~150×) |
-| **Disk written to `target/`** | **0 MiB** | **2.74 GiB** |
-| **Time to first cross-crate `definition`** | **0.58 s** | **12.1 s** (~21×) |
-| **Time until startup work finishes** | **0.58 s** | **110.1 s** (~190×) |
-| **Navigation & inlay hints** | Definition, type def, impls, references, rename, hover, inlay hints, symbols | Full navigation + inlay hints |
-| **Diagnostics, completions, assists** | Delegated to `cargo` / `rustc` | Built-in (`cargo check` + IDE features) |
-| **Macros & build scripts** | Skipped (syntax-level source only) | Full proc-macro & `build.rs` expansion |
-| **Disabled `#[cfg]` / other-target code** | Navigable | Only active target configuration |
-| **Test references** | Excluded by default (live toggleable) | Included |
-
-### Detailed Quickwit benchmark
-
-#### Cold checkout (fresh worktree, no `target/`)
+Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`7e8ddb7e1`, 35 crates, 703 `.rs` files) on Apple M4 Max (64 GiB RAM), comparing `rusant 0.2.0` against `rust-analyzer 0.3.2929-standalone` over stdio LSP.
 
 | Metric | `rusant` | `rust-analyzer` |
 | --- | ---: | ---: |
-| Time to first working cross-crate `definition` | **0.58 s** | **12.1 s** |
-| Time until background indexing / check finishes | **0.58 s** | **110.1 s** |
-| Workspace scan RSS (`rusant --bench`) | **27.2 MiB** | — |
-| Steady-state RSS after navigation (server + children) | **50.8 MiB** | **3.77 GiB** (3,861 MiB) |
-| Peak RSS during startup (server + children) | **50.8 MiB** | **7.42 GiB** (7,602 MiB) |
-| Disk written to `target/` | **0 MiB** | **2.74 GiB** (2,807 MiB) |
-| Warm `textDocument/definition` | **4.7 ms** | **0.17 ms** |
-| Warm `textDocument/hover` | **4.5 ms** | **0.36 ms** |
-| Warm `textDocument/inlayHint` (80-line viewport) | **5.9 ms** | — |
-| Warm `textDocument/references` (`SearcherContext`) | **13.0 ms** (46 non-test / 115 all) | **6.0 ms** (119) |
-| Warm `workspace/symbol` (`"SearcherContext"`) | **0.54 ms** | **3.7 ms** |
-
-#### Warm reopen (`target/` already built)
-
-| Metric | `rusant` | `rust-analyzer` |
-| --- | ---: | ---: |
-| Time to first working cross-crate `definition` | **0.58 s** | **10.8 s** |
-| Time until background indexing / check finishes | **0.58 s** | **12.2 s** |
-| Steady-state RSS after navigation (server + children) | **50.8 MiB** | **4.87 GiB** (4,991 MiB) |
-| Disk written to `target/` | **0 MiB** | **2.74 GiB** (pre-existing) |
+| **Cold startup** — first cross-crate `definition` (no `target/`) | **0.58 s** | **12.1 s** |
+| **Cold startup** — background indexing / check done | **0.58 s** | **110.1 s** |
+| **Warm reopen** — first cross-crate `definition` (`target/` built) | **0.58 s** | **10.8 s** |
+| **Warm queries** — `definition` / `hover` / `references` / `symbol` | **4.7 / 4.5 / 13.0 / 0.54 ms** | **0.17 / 0.36 / 6.0 / 3.7 ms** |
+| **Memory** — steady-state RSS (cold / warm reopen) | **50.8 / 50.8 MiB** | **3.77 / 4.87 GiB** |
+| **Memory** — peak startup RSS (server + children) | **50.8 MiB** | **7.42 GiB** |
+| **Disk** — written to `target/` | **0 MiB** | **2.74 GiB** |
 
 ## Supported LSP features
 
