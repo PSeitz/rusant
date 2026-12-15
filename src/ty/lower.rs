@@ -520,14 +520,10 @@ impl<'a> Solver<'a> {
         trait_context: Option<(DefRef, Vec<Ty>)>,
         explicit_args: &[Ty],
     ) -> FnSig {
-        let Some(fn_node) = self.index.def_node::<ast::Fn>(fn_def) else {
-            return FnSig {
-                params: Vec::new(),
-                ret: Ty::Unknown,
-                param_bounds: Vec::new(),
-            };
+        let (kind, owner) = {
+            let d = self.index.get_def(fn_def);
+            (d.kind, d.owner)
         };
-        let owner = self.index.get_def(fn_def).owner;
         let mut scope = LowerScope::new(self.index.def_mod_id(fn_def));
         scope.self_ty = self_ty.clone();
 
@@ -549,6 +545,25 @@ impl<'a> Solver<'a> {
             scope.bind_generics(self.table, gpl.as_ref(), targs);
         }
         scope.trait_context = trait_context;
+
+        if kind == DefKind::Const {
+            let ret = self
+                .index
+                .def_ty_ast(fn_def)
+                .map_or(Ty::Unknown, |t| self.lower_ty(&scope, &t));
+            return FnSig {
+                params: Vec::new(),
+                ret,
+                param_bounds: Vec::new(),
+            };
+        }
+        let Some(fn_node) = self.index.def_node::<ast::Fn>(fn_def) else {
+            return FnSig {
+                params: Vec::new(),
+                ret: Ty::Unknown,
+                param_bounds: Vec::new(),
+            };
+        };
 
         let (gpl, wc) = (fn_node.generic_param_list(), fn_node.where_clause());
         scope.bind_generics(self.table, gpl.as_ref(), explicit_args);

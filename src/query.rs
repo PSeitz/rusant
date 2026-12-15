@@ -60,7 +60,7 @@ fn load_file(
     let src = index.file_text(path)?;
     index.load_unloaded_mod_for_path(path);
     let file_id = index.file_id(path)?;
-    let sf = index.file_ast(file_id)?;
+    let sf = index.file_ast_with_text(file_id, &src);
     let line_index = LineIndex::new(&src);
     Some((src, file_id, sf, line_index))
 }
@@ -752,7 +752,7 @@ pub fn references(
             2
         };
         let sf = index.file_ast_with_text(fid, &ftext);
-        let fline = LineIndex::new(&ftext);
+        let mut fline = None;
         let mut other_cache = BodyCache::default();
         let bcache = if fid == cur_fid {
             &mut cur_cache
@@ -806,11 +806,12 @@ pub fn references(
                 },
             };
             if matched {
+                let li = fline.get_or_insert_with(|| LineIndex::new(&ftext));
                 results.push((
                     rank,
                     Location {
                         path: fpath.clone(),
-                        span: fline.span(&ftext, tok.text_range()),
+                        span: li.span(&ftext, tok.text_range()),
                     },
                 ));
             }

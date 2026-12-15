@@ -738,27 +738,29 @@ impl WorkspaceIndex {
             }
         }
 
-        for ab in &file.summary.assoc_bounds {
+        let assoc_bounds = std::mem::take(&mut self.files[file_id.0 as usize].summary.assoc_bounds);
+        for ab in assoc_bounds {
             let owner = DefRef {
                 file_id,
                 def_idx: ab.owner_trait_idx,
             };
             self.assoc_bounds_by_trait
-                .entry(ab.bound_trait_short.clone())
+                .entry(ab.bound_trait_short)
                 .or_default()
-                .push((owner, ab.assoc_name.clone()));
+                .push((owner, ab.assoc_name));
         }
 
         self.register_mod_decls(file_id);
     }
 
     fn register_mod_decls(&mut self, file_id: FileId) {
+        let mod_decls = std::mem::take(&mut self.files[file_id.0 as usize].summary.mod_decls);
         let file = &self.files[file_id.0 as usize];
         let in_crate_src = file
             .crate_id
             .is_some_and(|cid| file.path.starts_with(&self.crates[cid].src_dir));
 
-        for md in &file.summary.mod_decls {
+        for md in mod_decls {
             let parent = file.sub_mod(md.mod_idx);
             let child = parent.child(md.name.clone());
             if md.is_cfg_test {
@@ -781,9 +783,9 @@ impl WorkspaceIndex {
                 if md.is_cfg_test {
                     self.test_mods.insert(tmod.clone());
                 }
-                link_child_mod(&mut self.modules, parent, md.name.clone(), tmod);
+                link_child_mod(&mut self.modules, parent, md.name, tmod);
             } else if target_path.is_file() {
-                link_child_mod(&mut self.modules, parent, md.name.clone(), child.clone());
+                link_child_mod(&mut self.modules, parent, md.name, child.clone());
                 self.unloaded_mods
                     .insert(child, (target_path, file.is_external));
             }

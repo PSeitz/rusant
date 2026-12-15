@@ -570,6 +570,9 @@ impl<'a> Solver<'a> {
         turbofish: &[Ty],
         require_self: bool,
     ) -> Option<ResolvedAssocFn> {
+        if matches!(step, Ty::Ref { .. }) {
+            return None;
+        }
         for iref in self
             .index
             .impls_by_head

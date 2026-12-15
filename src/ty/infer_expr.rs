@@ -324,10 +324,11 @@ impl<'a> BodyInferer<'a> {
             self.set_resolution(pr, ResolvedItem::Def(d));
             return match sig {
                 Some(sig)
-                    if matches!(
-                        self.index.get_def(d).kind,
-                        DefKind::Function | DefKind::Method
-                    ) =>
+                    if !sig.params.is_empty()
+                        || matches!(
+                            self.index.get_def(d).kind,
+                            DefKind::Function | DefKind::Method
+                        ) =>
                 {
                     Ty::Fn {
                         params: sig.params,
