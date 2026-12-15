@@ -23,7 +23,7 @@ use lsp_types::{
 use serde::de::DeserializeOwned;
 
 use crate::index::{DefRef, FileId, WorkspaceIndex, canonicalize_or_keep, resolve_workspace_root};
-use crate::parse::{DefKind, LineIndex, Pos, Span};
+use crate::parse::{DefKind, DefOwner, LineIndex, Pos, Span};
 use crate::query;
 
 pub fn server_capabilities() -> ServerCapabilities {
@@ -439,10 +439,13 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<DocumentSy
     let file = index.get_file(fid);
     let src = index.file_text(&file.path);
     let line_index = src.as_deref().map(LineIndex::new);
+    let defs = &file.summary.defs;
+    let mut def_children: Vec<Vec<DocumentSymbol>> = vec![Vec::new(); defs.len()];
+    let mut impl_children: rustc_hash::FxHashMap<String, Vec<DocumentSymbol>> = Default::default();
     let mut top_level = Vec::new();
-    let mut by_container: rustc_hash::FxHashMap<String, Vec<DocumentSymbol>> = Default::default();
 
-    for (def_idx, def) in file.summary.defs.iter().enumerate() {
+    // Walk in reverse so every child (`def_idx > parent_idx`) attaches before its parent is finalized.
+    for (def_idx, def) in defs.iter().enumerate().rev() {
         let dref = DefRef {
             file_id: fid,
             def_idx: def_idx as u32,
@@ -451,6 +454,8 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<DocumentSy
             (Some(s), Some(li)) => li.span(s, def.range),
             _ => def.name_span,
         };
+        let mut children = std::mem::take(&mut def_children[def_idx]);
+        children.reverse();
         #[allow(deprecated)]
         let sym = DocumentSymbol {
             name: def.name.to_string(),
@@ -460,17 +465,28 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<DocumentSy
             deprecated: None,
             range: to_lsp_range(full_span),
             selection_range: to_lsp_range(def.name_span),
-            children: None,
+            children: (!children.is_empty()).then_some(children),
         };
-        match index.def_container(dref) {
-            Some(c) => by_container.entry(c).or_default().push(sym),
-            None => top_level.push(sym),
+        match def.owner {
+            DefOwner::Module => top_level.push(sym),
+            DefOwner::Def(pidx) => def_children[pidx as usize].push(sym),
+            DefOwner::Impl(_) => {
+                if let Some(c) = index.def_container(dref) {
+                    impl_children.entry(c).or_default().push(sym);
+                } else {
+                    top_level.push(sym);
+                }
+            }
         }
     }
     for sym in &mut top_level {
-        sym.children = by_container.remove(&sym.name);
+        if let Some(mut methods) = impl_children.remove(&sym.name) {
+            methods.reverse();
+            sym.children.get_or_insert_with(Vec::new).extend(methods);
+        }
     }
-    for (container, mut orphans) in by_container {
+    for (container, mut orphans) in impl_children {
+        orphans.reverse();
         for sym in &mut orphans {
             sym.name = format!("{container}::{}", sym.name);
         }

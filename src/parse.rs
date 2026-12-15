@@ -147,6 +147,13 @@ impl TypeHead {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefOwner {
+    Module,
+    Def(u32),
+    Impl(u32),
+}
+
 #[derive(Debug, Clone)]
 pub struct Def {
     pub name: SmolStr,
@@ -156,8 +163,7 @@ pub struct Def {
     pub mod_idx: u16,
     pub range: TextRange,
     pub name_span: Span,
-    pub parent_def: Option<u32>,
-    pub impl_idx: Option<u32>,
+    pub owner: DefOwner,
 }
 
 #[derive(Debug, Clone)]
@@ -227,10 +233,10 @@ impl FileSummary {
     }
 }
 
-/// Parse `src` synchronously, bypassing `ra_ap_syntax::Parse`'s background drop thread.
-pub fn parse_source_file(src: &str) -> SourceFile {
+/// Parse `src` synchronously at `entry`, bypassing `ra_ap_syntax::Parse`'s background drop thread.
+fn parse_entry(entry: ra_ap_parser::TopEntryPoint, src: &str) -> SyntaxNode {
     let lexed = ra_ap_parser::LexedStr::new(Edition::CURRENT, src);
-    let output = ra_ap_parser::TopEntryPoint::SourceFile.parse(&lexed.to_input(Edition::CURRENT));
+    let output = entry.parse(&lexed.to_input(Edition::CURRENT));
     let mut builder = rowan::GreenNodeBuilder::new();
     lexed.intersperse_trivia(&output, &mut |step| match step {
         ra_ap_parser::StrStep::Token { kind, text } => {
@@ -240,7 +246,15 @@ pub fn parse_source_file(src: &str) -> SourceFile {
         ra_ap_parser::StrStep::Exit => builder.finish_node(),
         ra_ap_parser::StrStep::Error { .. } => {}
     });
-    SourceFile::cast(SyntaxNode::new_root(builder.finish())).unwrap()
+    SyntaxNode::new_root(builder.finish())
+}
+
+pub fn parse_source_file(src: &str) -> SourceFile {
+    SourceFile::cast(parse_entry(ra_ap_parser::TopEntryPoint::SourceFile, src)).unwrap()
+}
+
+pub fn parse_expr_snippet(src: &str) -> Option<ast::Expr> {
+    ast::Expr::cast(parse_entry(ra_ap_parser::TopEntryPoint::Expr, src))
 }
 
 pub fn is_valid_rust_ident(s: &str) -> bool {
@@ -304,6 +318,7 @@ impl<'a> Collector<'a> {
         is_pub: bool,
         range: TextRange,
         name_range: TextRange,
+        owner: DefOwner,
     ) -> u32 {
         let idx = self.out.defs.len() as u32;
         self.out.defs.push(Def {
@@ -314,8 +329,7 @@ impl<'a> Collector<'a> {
             mod_idx: self.cur_mod_idx,
             range,
             name_span: self.lines.span(self.src, name_range),
-            parent_def: None,
-            impl_idx: None,
+            owner,
         });
         idx
     }
@@ -326,10 +340,18 @@ impl<'a> Collector<'a> {
         is_pub: bool,
         name: Option<ast::Name>,
         node: &SyntaxNode,
+        owner: DefOwner,
     ) -> Option<u32> {
         let n = name?;
         let s = SmolStr::new(strip_raw_ident(n.text()));
-        Some(self.push_def(s, kind, is_pub, node.text_range(), n.syntax().text_range()))
+        Some(self.push_def(
+            s,
+            kind,
+            is_pub,
+            node.text_range(),
+            n.syntax().text_range(),
+            owner,
+        ))
     }
 
     fn push_item_def<N: AstNode + HasName + HasVisibility>(
@@ -342,6 +364,7 @@ impl<'a> Collector<'a> {
             node.visibility().is_some(),
             node.name(),
             node.syntax(),
+            DefOwner::Module,
         )
     }
 
@@ -353,9 +376,13 @@ impl<'a> Collector<'a> {
     ) {
         for f in fields.fields() {
             let is_pub = force_pub.unwrap_or_else(|| f.visibility().is_some());
-            if let Some(idx) = self.push_named_def(DefKind::Field, is_pub, f.name(), f.syntax()) {
-                self.out.defs[idx as usize].parent_def = Some(parent);
-            }
+            self.push_named_def(
+                DefKind::Field,
+                is_pub,
+                f.name(),
+                f.syntax(),
+                DefOwner::Def(parent),
+            );
         }
     }
 
@@ -382,14 +409,14 @@ impl<'a> Collector<'a> {
                     Some(ast::FieldList::TupleFieldList(fs)) => {
                         for (fi, f) in fs.fields().enumerate() {
                             let r = f.syntax().text_range();
-                            let fidx = self.push_def(
+                            self.push_def(
                                 ra_ap_syntax::format_smolstr!("{fi}"),
                                 DefKind::Field,
                                 f.visibility().is_some(),
                                 r,
                                 r,
+                                DefOwner::Def(idx),
                             );
-                            self.out.defs[fidx as usize].parent_def = Some(idx);
                         }
                     }
                     None => {}
@@ -401,12 +428,15 @@ impl<'a> Collector<'a> {
                     return;
                 };
                 for v in e.variant_list().into_iter().flat_map(|vl| vl.variants()) {
-                    let Some(vidx) =
-                        self.push_named_def(DefKind::Variant, is_pub, v.name(), v.syntax())
-                    else {
+                    let Some(vidx) = self.push_named_def(
+                        DefKind::Variant,
+                        is_pub,
+                        v.name(),
+                        v.syntax(),
+                        DefOwner::Def(eidx),
+                    ) else {
                         continue;
                     };
-                    self.out.defs[vidx as usize].parent_def = Some(eidx);
                     if let Some(ast::FieldList::RecordFieldList(fs)) = v.field_list() {
                         self.push_named_fields(fs, vidx, Some(is_pub));
                     }
@@ -428,7 +458,7 @@ impl<'a> Collector<'a> {
                     .into_iter()
                     .flat_map(|al| al.assoc_items())
                 {
-                    self.collect_assoc(&a, true, Some(tidx), None);
+                    self.collect_assoc(&a, true, DefOwner::Def(tidx));
                 }
                 for (assoc_name, bounds) in trait_assoc_bound_lists(t) {
                     for b in bounds.bounds() {
@@ -460,7 +490,7 @@ impl<'a> Collector<'a> {
                     .into_iter()
                     .flat_map(|al| al.assoc_items())
                 {
-                    self.collect_assoc(&a, trait_short.is_some(), None, Some(impl_idx));
+                    self.collect_assoc(&a, trait_short.is_some(), DefOwner::Impl(impl_idx));
                 }
                 self.out.impls.push(ImplBlock {
                     self_head,
@@ -492,7 +522,13 @@ impl<'a> Collector<'a> {
                 let is_pub = m
                     .attrs()
                     .any(|a| a.simple_name().as_deref() == Some("macro_export"));
-                self.push_named_def(DefKind::Macro, is_pub, m.name(), m.syntax());
+                self.push_named_def(
+                    DefKind::Macro,
+                    is_pub,
+                    m.name(),
+                    m.syntax(),
+                    DefOwner::Module,
+                );
             }
             ast::Item::Module(m) => {
                 let Some(n) = m.name() else { return };
@@ -560,13 +596,7 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn collect_assoc(
-        &mut self,
-        assoc: &ast::AssocItem,
-        in_trait: bool,
-        parent: Option<u32>,
-        impl_idx: Option<u32>,
-    ) {
+    fn collect_assoc(&mut self, assoc: &ast::AssocItem, in_trait: bool, owner: DefOwner) {
         let (kind, vis, name, node, has_self) = match assoc {
             ast::AssocItem::Fn(f) => (
                 DefKind::Method,
@@ -591,11 +621,8 @@ impl<'a> Collector<'a> {
             ),
             ast::AssocItem::MacroCall(_) => return,
         };
-        if let Some(idx) = self.push_named_def(kind, vis || in_trait, name, node) {
-            let d = &mut self.out.defs[idx as usize];
-            d.has_self = has_self;
-            d.parent_def = parent;
-            d.impl_idx = impl_idx;
+        if let Some(idx) = self.push_named_def(kind, vis || in_trait, name, node, owner) {
+            self.out.defs[idx as usize].has_self = has_self;
         }
     }
 }

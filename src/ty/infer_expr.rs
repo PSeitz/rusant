@@ -1,8 +1,8 @@
+use ra_ap_syntax::AstNode;
 use ra_ap_syntax::ast::{self, HasArgList, HasGenericArgs, HasLoopBody, RangeItem};
-use ra_ap_syntax::{AstNode, SourceFile};
 
 use crate::index::DefRef;
-use crate::parse::{DefKind, PrimTy, parse_source_file, strip_raw_ident};
+use crate::parse::{DefKind, PrimTy, parse_expr_snippet, strip_raw_ident};
 use crate::resolve::{Namespace, ResolvedItem, resolve_core_item, resolve_path};
 use crate::ty::infer::BodyInferer;
 use crate::ty::{FnSig, Ty, core_fn_traits};
@@ -198,20 +198,20 @@ impl<'a> BodyInferer<'a> {
             })
     }
 
-    fn parse_macro_snippet<R>(
+    fn infer_macro_snippet<R>(
         &mut self,
         prefix: &str,
         inner: &str,
         suffix: &str,
         start: u32,
-        f: impl FnOnce(&mut Self, &SourceFile) -> R,
-    ) -> R {
-        let sf = parse_source_file(&format!("{prefix}{inner}{suffix}"));
+        f: impl FnOnce(&mut Self, ast::Expr) -> R,
+    ) -> Option<R> {
+        let expr = parse_expr_snippet(&format!("{prefix}{inner}{suffix}"))?;
         let saved = self.range_offset;
         self.range_offset = saved + start as i32 - prefix.len() as i32;
-        let out = f(self, &sf);
+        let out = f(self, expr);
         self.range_offset = saved;
-        out
+        Some(out)
     }
 
     fn infer_macro_call(&mut self, mc: &ast::MacroCall, expected: Option<&Ty>) -> Ty {
@@ -231,19 +231,14 @@ impl<'a> BodyInferer<'a> {
             .map(|n| strip_raw_ident(n.text()).to_string());
 
         if mname.as_deref() == Some("vec") {
-            let elem_ty =
-                self.parse_macro_snippet("fn _(){let _=[", inner, "];}", start, |this, sf| {
-                    sf.syntax()
-                        .descendants()
-                        .find_map(ast::ArrayExpr::cast)
-                        .and_then(
-                            |arr| match this.infer_expr(&ast::Expr::ArrayExpr(arr), None) {
-                                Ty::Array(e) => Some(*e),
-                                _ => None,
-                            },
-                        )
-                        .unwrap_or_else(|| this.table.new_var())
-                });
+            let elem_ty = self
+                .infer_macro_snippet("[", inner, "]", start, |this, expr| {
+                    match this.infer_expr(&expr, None) {
+                        Ty::Array(e) => *e,
+                        _ => this.table.new_var(),
+                    }
+                })
+                .unwrap_or_else(|| self.table.new_var());
             return self.resolve_type_def("Vec").map_or(Ty::Unknown, |def| {
                 let res = Ty::Adt {
                     def,
@@ -256,18 +251,17 @@ impl<'a> BodyInferer<'a> {
             });
         }
 
-        let arg_tys = self.parse_macro_snippet("fn _(){_m(", inner, ");}", start, |this, sf| {
-            sf.syntax()
-                .descendants()
-                .find_map(ast::CallExpr::cast)
-                .and_then(|c| c.arg_list())
-                .map(|al| {
-                    al.args()
-                        .map(|a| this.infer_expr(&a, None))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        });
+        let arg_tys = self
+            .infer_macro_snippet("_m(", inner, ")", start, |this, expr| match expr {
+                ast::Expr::CallExpr(c) => c
+                    .arg_list()
+                    .into_iter()
+                    .flat_map(|al| al.args())
+                    .map(|a| this.infer_expr(&a, None))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
         match mname.as_deref() {
             Some("format") => self
                 .resolve_type_def("String")

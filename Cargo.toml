@@ -18,7 +18,6 @@ lsp-types = "0.97.0"
 memchr = "2"
 ra_ap_parser = "0.0.370"
 ra_ap_syntax = "0.0.370"
-rayon = "1.12.0"
 rowan = "0.18.0-alpha.2"
 rustc-hash = "2.1.4"
 serde = { version = "1", features = ["derive"] }

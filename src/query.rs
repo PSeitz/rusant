@@ -5,12 +5,11 @@ use ra_ap_syntax::{
     AstNode, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
     WalkEvent,
 };
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::index::{DefRef, FileId, ImplRef, WorkspaceIndex};
+use crate::index::{DefRef, FileId, ImplRef, WorkspaceIndex, par_filter_map};
 use crate::parse::{
-    DefKind, LineIndex, Pos, Span, TypeHead, contains_ident_word, extract_doc_comments,
+    DefKind, DefOwner, LineIndex, Pos, Span, TypeHead, contains_ident_word, extract_doc_comments,
     is_valid_rust_ident, item_header, node_is_test, path_segments, strip_raw_ident,
 };
 use crate::resolve::{
@@ -573,22 +572,30 @@ fn expand_trait_method_targets(index: &mut WorkspaceIndex, items: &mut FxHashSet
         if def.kind != DefKind::Method {
             continue;
         }
-        if let Some(impl_idx) = def.impl_idx {
-            let iref = ImplRef {
-                file_id: dref.file_id,
-                impl_idx,
-            };
-            if index.get_impl(iref).trait_short.is_some()
-                && let Some(tref) = with_solver(index, |s| resolve_impl_trait_def(s, iref))
-                && let Some(tm) = index.find_child(tref, &def.name, Some(DefKind::Method))
-            {
-                items.insert(ResolvedItem::Def(tm));
-                trait_methods.push((tref, def.name));
+        match def.owner {
+            DefOwner::Impl(impl_idx) => {
+                let iref = ImplRef {
+                    file_id: dref.file_id,
+                    impl_idx,
+                };
+                if index.get_impl(iref).trait_short.is_some()
+                    && let Some(tref) = with_solver(index, |s| resolve_impl_trait_def(s, iref))
+                    && let Some(tm) = index.find_child(tref, &def.name, Some(DefKind::Method))
+                {
+                    items.insert(ResolvedItem::Def(tm));
+                    trait_methods.push((tref, def.name));
+                }
             }
-        } else if let Some(parent) = index.parent_of(dref)
-            && index.get_def(parent).kind == DefKind::Trait
-        {
-            trait_methods.push((parent, def.name));
+            DefOwner::Def(parent_idx) => {
+                let parent = DefRef {
+                    file_id: dref.file_id,
+                    def_idx: parent_idx,
+                };
+                if index.get_def(parent).kind == DefKind::Trait {
+                    trait_methods.push((parent, def.name));
+                }
+            }
+            DefOwner::Module => {}
         }
     }
     for (tref, name) in trait_methods {
@@ -614,8 +621,7 @@ fn file_can_reference_target(
             }
             let tmod = index.def_mod_id(dref);
             file.crate_id == tmod.crate_id
-                && (def.parent_def.is_some()
-                    || def.impl_idx.is_some()
+                && (def.owner != DefOwner::Module
                     || fid == dref.file_id
                     || file.mod_path.starts_with(&tmod.path))
         }
@@ -729,13 +735,10 @@ pub fn references(
         })
         .collect();
 
-    let candidates: Vec<(FileId, String)> = eligible
-        .into_par_iter()
-        .filter_map(|(fid, fpath, open)| {
-            let text = open.or_else(|| std::fs::read_to_string(&fpath).ok())?;
-            contains_ident_word(text.as_bytes(), name.as_bytes()).then_some((fid, text))
-        })
-        .collect();
+    let candidates = par_filter_map(eligible, |(fid, fpath, open)| {
+        let text = open.or_else(|| std::fs::read_to_string(&fpath).ok())?;
+        contains_ident_word(text.as_bytes(), name.as_bytes()).then_some((fid, text))
+    });
 
     let mut results = Vec::new();
     for (fid, ftext) in candidates {
@@ -1300,16 +1303,10 @@ pub fn inlay_hints(index: &mut WorkspaceIndex, path: &Path, range: Span) -> Vec<
             walk.skip_subtree();
             continue;
         }
-        let body = match node.kind() {
-            SyntaxKind::FN => {
-                ast::Fn::cast(node).and_then(|n| n.body().map(|b| b.syntax().clone()))
-            }
-            SyntaxKind::CONST => {
-                ast::Const::cast(node).and_then(|n| n.body().map(|b| b.syntax().clone()))
-            }
-            SyntaxKind::STATIC => {
-                ast::Static::cast(node).and_then(|n| n.body().map(|b| b.syntax().clone()))
-            }
+        let body = match ast::Item::cast(node) {
+            Some(ast::Item::Fn(n)) => n.body().map(|b| b.syntax().clone()),
+            Some(ast::Item::Const(n)) => n.body().map(|b| b.syntax().clone()),
+            Some(ast::Item::Static(n)) => n.body().map(|b| b.syntax().clone()),
             _ => None,
         };
         if let Some(b) = body

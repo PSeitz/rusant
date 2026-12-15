@@ -3,7 +3,7 @@ use ra_ap_syntax::ast::{self, HasGenericArgs, HasGenericParams, HasName, HasType
 use rustc_hash::FxHashMap;
 
 use crate::index::{DefRef, ImplRef, ModId, WorkspaceIndex};
-use crate::parse::{DefKind, path_segments, strip_raw_ident, type_params_of};
+use crate::parse::{DefKind, DefOwner, path_segments, strip_raw_ident, type_params_of};
 use crate::resolve::{Namespace, ResolvedItem, core_trait, resolve_path};
 use crate::ty::{Solver, TraitBound, Ty, UnifyTable};
 
@@ -527,13 +527,13 @@ impl<'a> Solver<'a> {
                 param_bounds: Vec::new(),
             };
         };
-        let impl_idx = self.index.get_def(fn_def).impl_idx;
+        let owner = self.index.get_def(fn_def).owner;
         let mut scope = LowerScope::new(self.index.def_mod_id(fn_def));
         scope.self_ty = self_ty.clone();
 
         if let Some(bindings) = impl_bindings {
             scope.params = bindings.clone();
-        } else if let Some(impl_idx) = impl_idx
+        } else if let DefOwner::Impl(impl_idx) = owner
             && let Some(imp) = self.index.impl_node(ImplRef {
                 file_id: fn_def.file_id,
                 impl_idx,

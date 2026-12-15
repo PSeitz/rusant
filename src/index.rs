@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use ignore::WalkBuilder;
 use ra_ap_syntax::ast::{self, HasName};
 use ra_ap_syntax::{AstNode, NodeOrToken, SmolStr, SourceFile, SyntaxNode, TextRange};
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::deps::{ExternalCrateCatalog, manifest_has_workspace};
 use crate::parse::{
-    Def, DefKind, FileSummary, ImplBlock, TypeHead, parse_file, parse_source_file, strip_raw_ident,
+    Def, DefKind, DefOwner, FileSummary, ImplBlock, TypeHead, parse_file, parse_source_file,
+    strip_raw_ident,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -182,10 +182,13 @@ impl WorkspaceIndex {
     }
 
     fn ingest_paths(&mut self, rs_paths: Vec<PathBuf>, crate_id: Option<usize>, is_external: bool) {
-        let fids: Vec<FileId> = parse_paths_parallel(rs_paths)
-            .into_iter()
-            .map(|(path, summary)| self.push_file(path, summary, crate_id, None, is_external))
-            .collect();
+        let fids: Vec<FileId> = par_filter_map(rs_paths, |p| {
+            let text = fs::read_to_string(&p).ok()?;
+            Some((p, parse_file(&text)))
+        })
+        .into_iter()
+        .map(|(path, summary)| self.push_file(path, summary, crate_id, None, is_external))
+        .collect();
         for fid in fids {
             self.register_file(fid);
         }
@@ -315,38 +318,44 @@ impl WorkspaceIndex {
 
     pub fn def_container(&self, r: DefRef) -> Option<String> {
         let sum = &self.get_file(r.file_id).summary;
-        let d = &sum.defs[r.def_idx as usize];
-        if let Some(pidx) = d.parent_def {
-            let p = &sum.defs[pidx as usize];
-            return Some(match p.parent_def {
-                Some(gp) => format!("{}::{}", sum.defs[gp as usize].name, p.name),
-                None => p.name.to_string(),
-            });
+        match sum.defs[r.def_idx as usize].owner {
+            DefOwner::Module => None,
+            DefOwner::Def(pidx) => {
+                let p = &sum.defs[pidx as usize];
+                Some(match p.owner {
+                    DefOwner::Def(gp) => format!("{}::{}", sum.defs[gp as usize].name, p.name),
+                    _ => p.name.to_string(),
+                })
+            }
+            DefOwner::Impl(iidx) => Some(
+                sum.impls[iidx as usize]
+                    .self_head
+                    .short_name()
+                    .map_or_else(|| "Self".into(), |s| s.to_string()),
+            ),
         }
-        d.impl_idx.map(|iidx| {
-            sum.impls[iidx as usize]
-                .self_head
-                .short_name()
-                .map_or_else(|| "Self".into(), |s| s.to_string())
-        })
     }
 
     pub fn def_trait_name(&self, r: DefRef) -> Option<&str> {
         let sum = &self.get_file(r.file_id).summary;
-        let d = &sum.defs[r.def_idx as usize];
-        if let Some(pidx) = d.parent_def {
-            let p = &sum.defs[pidx as usize];
-            return (p.kind == DefKind::Trait).then_some(p.name.as_str());
+        match sum.defs[r.def_idx as usize].owner {
+            DefOwner::Def(pidx) => {
+                let p = &sum.defs[pidx as usize];
+                (p.kind == DefKind::Trait).then_some(p.name.as_str())
+            }
+            DefOwner::Impl(iidx) => sum.impls[iidx as usize].trait_short.as_deref(),
+            DefOwner::Module => None,
         }
-        d.impl_idx
-            .and_then(|iidx| sum.impls[iidx as usize].trait_short.as_deref())
     }
 
     pub fn parent_of(&self, r: DefRef) -> Option<DefRef> {
-        self.get_def(r).parent_def.map(|def_idx| DefRef {
-            file_id: r.file_id,
-            def_idx,
-        })
+        match self.get_def(r).owner {
+            DefOwner::Def(def_idx) => Some(DefRef {
+                file_id: r.file_id,
+                def_idx,
+            }),
+            _ => None,
+        }
     }
 
     pub fn children_of(&self, parent: DefRef) -> impl Iterator<Item = DefRef> + '_ {
@@ -355,7 +364,7 @@ impl WorkspaceIndex {
             .defs
             .iter()
             .enumerate()
-            .filter(move |(_, d)| d.parent_def == Some(parent.def_idx))
+            .filter(move |(_, d)| d.owner == DefOwner::Def(parent.def_idx))
             .map(move |(def_idx, _)| DefRef {
                 file_id: parent.file_id,
                 def_idx: def_idx as u32,
@@ -413,7 +422,7 @@ impl WorkspaceIndex {
             .defs
             .iter()
             .enumerate()
-            .filter(move |(_, d)| d.impl_idx == Some(iref.impl_idx))
+            .filter(move |(_, d)| d.owner == DefOwner::Impl(iref.impl_idx))
             .map(move |(def_idx, _)| DefRef {
                 file_id: iref.file_id,
                 def_idx: def_idx as u32,
@@ -674,7 +683,7 @@ impl WorkspaceIndex {
         self.modules.entry(file_mod).or_default().add_file(file_id);
 
         for (def_idx, d) in file.summary.defs.iter().enumerate() {
-            if d.parent_def.is_some() || d.impl_idx.is_some() {
+            if d.owner != DefOwner::Module {
                 continue;
             }
             let mod_id = file.sub_mod(d.mod_idx);
@@ -838,22 +847,34 @@ fn link_child_mod(
     modules.entry(child).or_default().parent = Some(parent);
 }
 
-fn parse_paths_parallel(rs_paths: Vec<PathBuf>) -> Vec<(PathBuf, FileSummary)> {
-    if rs_paths.is_empty() {
-        return Vec::new();
+pub fn par_filter_map<T: Send, R: Send>(
+    items: Vec<T>,
+    f: impl Fn(T) -> Option<R> + Sync,
+) -> Vec<R> {
+    let n = items.len();
+    if n <= 1 {
+        return items.into_iter().filter_map(f).collect();
     }
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .map(|pool| {
-            pool.install(|| {
-                rs_paths
-                    .into_par_iter()
-                    .filter_map(|p| Some((p.clone(), parse_file(&fs::read_to_string(&p).ok()?))))
-                    .collect()
+    let threads = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(4)
+        .min(n);
+    let queue = std::sync::Mutex::new(items.into_iter());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    std::iter::from_fn(|| queue.lock().unwrap().next())
+                        .filter_map(&f)
+                        .collect::<Vec<_>>()
+                })
             })
-        })
-        .unwrap_or_default()
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    })
 }
 
 #[cfg(target_os = "macos")]
