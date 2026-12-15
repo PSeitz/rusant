@@ -167,7 +167,6 @@ pub struct ImplBlock {
     pub mod_idx: u16,
     pub range: TextRange,
     pub header_span: Span,
-    pub items: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,12 +179,8 @@ pub struct UseImport {
 }
 
 impl UseImport {
-    pub fn last_seg(&self) -> Option<&str> {
-        self.path.rsplit("::").next().filter(|s| !s.is_empty())
-    }
-
-    pub fn segments(&self) -> Vec<String> {
-        self.path.split("::").map(str::to_string).collect()
+    pub fn last_seg(&self) -> &str {
+        self.path.rsplit_once("::").map_or(&self.path, |(_, s)| s)
     }
 }
 
@@ -224,17 +219,18 @@ pub struct FileSummary {
 
 impl FileSummary {
     pub fn mod_path(&self, mod_idx: u16) -> &[SmolStr] {
-        mod_idx
-            .checked_sub(1)
-            .and_then(|i| self.inline_mods.get(i as usize))
-            .map_or(&[], Vec::as_slice)
+        if mod_idx == 0 {
+            &[]
+        } else {
+            &self.inline_mods[mod_idx as usize - 1]
+        }
     }
 }
 
-fn parse_green(src: &str, edition: Edition) -> (rowan::GreenNode, bool) {
-    let lexed = ra_ap_parser::LexedStr::new(edition, src);
-    let mut has_err = lexed.errors().next().is_some();
-    let output = ra_ap_parser::TopEntryPoint::SourceFile.parse(&lexed.to_input(edition));
+/// Parse `src` synchronously, bypassing `ra_ap_syntax::Parse`'s background drop thread.
+pub fn parse_source_file(src: &str) -> SourceFile {
+    let lexed = ra_ap_parser::LexedStr::new(Edition::CURRENT, src);
+    let output = ra_ap_parser::TopEntryPoint::SourceFile.parse(&lexed.to_input(Edition::CURRENT));
     let mut builder = rowan::GreenNodeBuilder::new();
     lexed.intersperse_trivia(&output, &mut |step| match step {
         ra_ap_parser::StrStep::Token { kind, text } => {
@@ -242,20 +238,16 @@ fn parse_green(src: &str, edition: Edition) -> (rowan::GreenNode, bool) {
         }
         ra_ap_parser::StrStep::Enter { kind } => builder.start_node(rowan::SyntaxKind(kind.into())),
         ra_ap_parser::StrStep::Exit => builder.finish_node(),
-        ra_ap_parser::StrStep::Error { .. } => has_err = true,
+        ra_ap_parser::StrStep::Error { .. } => {}
     });
-    (builder.finish(), has_err)
-}
-
-/// Parse `src` synchronously, bypassing `ra_ap_syntax::Parse`'s background drop thread.
-pub fn parse_source_file(src: &str) -> SourceFile {
-    let (green, _) = parse_green(src, Edition::CURRENT);
-    SourceFile::cast(SyntaxNode::new_root(green)).unwrap()
+    SourceFile::cast(SyntaxNode::new_root(builder.finish())).unwrap()
 }
 
 pub fn is_valid_rust_ident(s: &str) -> bool {
-    let ident = strip_raw_ident(s);
-    if ident.is_empty() || matches!(ident, "_" | "self" | "Self" | "super" | "crate") {
+    if matches!(
+        strip_raw_ident(s),
+        "_" | "self" | "Self" | "super" | "crate"
+    ) {
         return false;
     }
     let lexed = ra_ap_parser::LexedStr::new(Edition::Edition2024, s);
@@ -353,23 +345,6 @@ impl<'a> Collector<'a> {
         )
     }
 
-    fn collect_assoc_bounds(
-        &mut self,
-        owner_trait_idx: u32,
-        assoc_name: &str,
-        bounds: Option<ast::TypeBoundList>,
-    ) {
-        for b in bounds.into_iter().flat_map(|l| l.bounds()) {
-            if let Some(short) = b.ty().and_then(|t| ast_type_head(&t, &[]).short_name()) {
-                self.out.assoc_bounds.push(AssocBound {
-                    owner_trait_idx,
-                    assoc_name: SmolStr::new(assoc_name),
-                    bound_trait_short: short,
-                });
-            }
-        }
-    }
-
     fn push_named_fields(
         &mut self,
         fields: ast::RecordFieldList,
@@ -388,10 +363,7 @@ impl<'a> Collector<'a> {
         for child in node.children() {
             if let Some(item) = ast::Item::cast(child.clone()) {
                 self.collect_item(&item);
-            } else if !matches!(
-                child.kind(),
-                SyntaxKind::FN | SyntaxKind::MODULE | SyntaxKind::IMPL | SyntaxKind::TRAIT
-            ) {
+            } else {
                 self.collect_in_body(&child);
             }
         }
@@ -456,61 +428,46 @@ impl<'a> Collector<'a> {
                     .into_iter()
                     .flat_map(|al| al.assoc_items())
                 {
-                    if let ast::AssocItem::TypeAlias(ta) = &a
-                        && let Some(aname) = ta.name()
-                    {
-                        self.collect_assoc_bounds(
-                            tidx,
-                            strip_raw_ident(aname.text()),
-                            ta.type_bound_list(),
-                        );
-                    }
                     self.collect_assoc(&a, true, Some(tidx), None);
                 }
-                for pred in t.where_clause().into_iter().flat_map(|w| w.predicates()) {
-                    if let Some(ast::Type::PathType(pt)) = pred.ty()
-                        && let Some(p) = pt.path()
-                    {
-                        let segs = path_segments(&p);
-                        if segs.len() == 2 && segs[0] == "Self" {
-                            self.collect_assoc_bounds(tidx, &segs[1], pred.type_bound_list());
+                for (assoc_name, bounds) in trait_assoc_bound_lists(t) {
+                    for b in bounds.bounds() {
+                        if let Some(short) =
+                            b.ty().and_then(|t| ast_type_head(&t, &[]).short_name())
+                        {
+                            self.out.assoc_bounds.push(AssocBound {
+                                owner_trait_idx: tidx,
+                                assoc_name: assoc_name.clone(),
+                                bound_trait_short: short,
+                            });
                         }
                     }
                 }
             }
             ast::Item::Impl(imp) => {
                 let Some(self_ty) = imp.self_ty() else { return };
-                let tps: Vec<SmolStr> = imp
-                    .generic_param_list()
+                let tps: Vec<SmolStr> = type_params_of(imp.generic_param_list().as_ref())
                     .into_iter()
-                    .flat_map(|g| g.generic_params())
-                    .filter_map(|p| match p {
-                        ast::GenericParam::TypeParam(tp) => {
-                            tp.name().map(|n| SmolStr::new(strip_raw_ident(n.text())))
-                        }
-                        _ => None,
-                    })
+                    .filter_map(|tp| tp.name().map(|n| SmolStr::new(strip_raw_ident(n.text()))))
                     .collect();
                 let self_head = ast_type_head(&self_ty, &tps);
                 let trait_short = imp
                     .trait_()
                     .and_then(|t| ast_type_head(&t, &[]).short_name());
                 let impl_idx = self.out.impls.len() as u32;
-                let items = imp
+                for a in imp
                     .assoc_item_list()
                     .into_iter()
                     .flat_map(|al| al.assoc_items())
-                    .filter_map(|a| {
-                        self.collect_assoc(&a, trait_short.is_some(), None, Some(impl_idx))
-                    })
-                    .collect();
+                {
+                    self.collect_assoc(&a, trait_short.is_some(), None, Some(impl_idx));
+                }
                 self.out.impls.push(ImplBlock {
                     self_head,
                     trait_short,
                     mod_idx: self.cur_mod_idx,
                     range: imp.syntax().text_range(),
                     header_span: self.lines.span(self.src, self_ty.syntax().text_range()),
-                    items,
                 });
             }
             ast::Item::Fn(f) => {
@@ -588,8 +545,12 @@ impl<'a> Collector<'a> {
                     .flat_map(|l| l.extern_items())
                 {
                     match ext {
-                        ast::ExternItem::Fn(f) => self.collect_item(&ast::Item::Fn(f)),
-                        ast::ExternItem::Static(st) => self.collect_item(&ast::Item::Static(st)),
+                        ast::ExternItem::Fn(f) => {
+                            self.push_item_def(DefKind::Function, &f);
+                        }
+                        ast::ExternItem::Static(st) => {
+                            self.push_item_def(DefKind::Static, &st);
+                        }
                         _ => {}
                     }
                 }
@@ -604,7 +565,7 @@ impl<'a> Collector<'a> {
         in_trait: bool,
         parent: Option<u32>,
         impl_idx: Option<u32>,
-    ) -> Option<u32> {
+    ) {
         let (kind, vis, name, node, has_self) = match assoc {
             ast::AssocItem::Fn(f) => (
                 DefKind::Method,
@@ -627,14 +588,14 @@ impl<'a> Collector<'a> {
                 c.syntax(),
                 false,
             ),
-            ast::AssocItem::MacroCall(_) => return None,
+            ast::AssocItem::MacroCall(_) => return,
         };
-        let idx = self.push_named_def(kind, vis || in_trait, name, node)?;
-        let d = &mut self.out.defs[idx as usize];
-        d.has_self = has_self;
-        d.parent_def = parent;
-        d.impl_idx = impl_idx;
-        Some(idx)
+        if let Some(idx) = self.push_named_def(kind, vis || in_trait, name, node) {
+            let d = &mut self.out.defs[idx as usize];
+            d.has_self = has_self;
+            d.parent_def = parent;
+            d.impl_idx = impl_idx;
+        }
     }
 }
 
@@ -647,18 +608,19 @@ fn ast_type_head(ty: &ast::Type, tps: &[SmolStr]) -> TypeHead {
             .ty()
             .map_or(TypeHead::Blanket, |t| ast_type_head(&t, tps)),
         ast::Type::PathType(pt) => {
-            let Some(segs) = pt.path().map(|p| path_segments(&p)) else {
+            let Some(p) = pt.path() else {
                 return TypeHead::Blanket;
             };
-            let Some(last) = segs.last() else {
+            let Some(nr) = p.segment().and_then(|s| s.name_ref()) else {
                 return TypeHead::Blanket;
             };
-            if segs.len() == 1 {
-                if tps.iter().any(|p| p.as_str() == last.as_str()) {
+            let last = strip_raw_ident(nr.text());
+            if p.qualifier().is_none() {
+                if tps.iter().any(|tp| tp.as_str() == last) {
                     return TypeHead::Blanket;
                 }
-                if let Some(p) = PrimTy::from_name(last) {
-                    return TypeHead::Primitive(p);
+                if let Some(prim) = PrimTy::from_name(last) {
+                    return TypeHead::Primitive(prim);
                 }
             }
             TypeHead::Named(SmolStr::new(last))
@@ -682,15 +644,12 @@ fn ast_type_head(ty: &ast::Type, tps: &[SmolStr]) -> TypeHead {
 pub fn extract_derive_paths(attrs: ast::AstChildren<ast::Attr>) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for attr in attrs {
-        let Some(ast::Meta::TokenTreeMeta(meta)) = attr.meta() else {
+        let Some((name, tt)) = attr.as_simple_call() else {
             continue;
         };
-        if meta.path().is_none_or(|p| p.syntax().text() != "derive") {
+        if name != "derive" {
             continue;
         }
-        let Some(tt) = meta.token_tree() else {
-            continue;
-        };
         let mut cur = Vec::new();
         for event in tt.syntax().preorder_with_tokens() {
             let WalkEvent::Enter(NodeOrToken::Token(tok)) = event else {
@@ -758,29 +717,9 @@ fn collect_use_tree(
     prefix.truncate(prefix.len() - added);
 }
 
-pub fn path_segment_nodes(path: &ast::Path) -> Vec<ast::PathSegment> {
-    let (mut segs, mut cur) = (Vec::new(), Some(path.clone()));
-    while let Some(p) = cur {
-        if let Some(s) = p.segment() {
-            segs.push(s);
-        }
-        cur = p.qualifier();
-    }
-    segs.reverse();
-    segs
-}
-
 pub fn path_segments(path: &ast::Path) -> Vec<String> {
-    path_segment_nodes(path)
-        .into_iter()
-        .filter_map(|s| {
-            s.name_ref()
-                .map(|n| strip_raw_ident(n.text()).to_string())
-                .or_else(|| s.self_token().map(|_| "self".into()))
-                .or_else(|| s.super_token().map(|_| "super".into()))
-                .or_else(|| s.crate_token().map(|_| "crate".into()))
-                .or_else(|| s.self_type_token().map(|_| "Self".into()))
-        })
+    path.segments()
+        .filter_map(|s| s.name_ref().map(|n| strip_raw_ident(n.text()).to_string()))
         .collect()
 }
 
@@ -799,20 +738,53 @@ fn extract_path_attr(m: &ast::Module) -> Option<Box<str>> {
     })
 }
 
+pub fn type_params_of(gpl: Option<&ast::GenericParamList>) -> Vec<ast::TypeParam> {
+    gpl.into_iter()
+        .flat_map(|g| g.generic_params())
+        .filter_map(|p| match p {
+            ast::GenericParam::TypeParam(tp) => Some(tp),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn trait_assoc_bound_lists(tr: &ast::Trait) -> Vec<(SmolStr, ast::TypeBoundList)> {
+    let mut out: Vec<(SmolStr, ast::TypeBoundList)> = tr
+        .assoc_item_list()
+        .into_iter()
+        .flat_map(|l| l.assoc_items())
+        .filter_map(|item| match item {
+            ast::AssocItem::TypeAlias(ta) => Some((
+                SmolStr::new(strip_raw_ident(ta.name()?.text())),
+                ta.type_bound_list()?,
+            )),
+            _ => None,
+        })
+        .collect();
+    for pred in tr.where_clause().into_iter().flat_map(|w| w.predicates()) {
+        if let Some(ast::Type::PathType(pt)) = pred.ty()
+            && let Some(p) = pt.path()
+            && let [first, assoc] = path_segments(&p).as_slice()
+            && first == "Self"
+            && let Some(bl) = pred.type_bound_list()
+        {
+            out.push((SmolStr::new(assoc), bl));
+        }
+    }
+    out
+}
+
 pub fn extract_doc_comments(node: &SyntaxNode) -> Option<String> {
     let mut lines = Vec::new();
     for doc in node.children().filter_map(ast::DocComment::cast) {
-        let raw = doc.syntax().text().to_string();
-        if let Some(rest) = raw.strip_prefix("///") {
-            if !rest.starts_with('/') {
-                lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-            }
-        } else if let Some(inner) = raw.strip_prefix("/**").and_then(|s| s.strip_suffix("*/")) {
+        let text = doc.text();
+        if doc.shape() == ast::CommentShape::Block {
             lines.extend(
-                inner
-                    .lines()
+                text.lines()
                     .map(|l| l.trim().trim_start_matches('*').trim_start().to_string()),
             );
+        } else {
+            lines.push(text.strip_prefix(' ').unwrap_or(text).to_string());
         }
     }
     if lines.is_empty() {
@@ -888,17 +860,12 @@ fn cfg_pred_is_test(pred: &ast::CfgPredicate) -> bool {
 }
 
 fn is_test_attr(attr: &ast::Attr) -> bool {
-    let path = match attr.meta() {
-        Some(ast::Meta::PathMeta(m)) => m.path(),
-        Some(ast::Meta::TokenTreeMeta(m)) => m.path(),
-        Some(ast::Meta::KeyValueMeta(m)) => m.path(),
-        _ => return false,
-    };
-    let Some(last) = path.and_then(|p| path_segments(&p).pop()) else {
+    let Some(nr) = attr.path().and_then(|p| p.segment()?.name_ref()) else {
         return false;
     };
+    let last = strip_raw_ident(nr.text());
     matches!(
-        last.as_str(),
+        last,
         "test" | "rstest" | "test_case" | "proptest" | "quickcheck"
     ) || last.ends_with("_test")
 }

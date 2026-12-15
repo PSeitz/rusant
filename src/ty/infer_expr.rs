@@ -1,9 +1,9 @@
 use ra_ap_syntax::ast::{self, HasArgList, HasGenericArgs, HasLoopBody, RangeItem};
 use ra_ap_syntax::{AstNode, SourceFile};
 
-use crate::index::{DefRef, ModId};
-use crate::parse::{DefKind, PrimTy, parse_source_file, path_segments, strip_raw_ident};
-use crate::resolve::{Namespace, ResolvedItem, core_trait, resolve_path, resolve_path_no_prelude};
+use crate::index::DefRef;
+use crate::parse::{DefKind, PrimTy, parse_source_file, strip_raw_ident};
+use crate::resolve::{Namespace, ResolvedItem, resolve_core_item, resolve_path};
 use crate::ty::infer::BodyInferer;
 use crate::ty::{FnSig, Ty, core_fn_traits};
 
@@ -56,6 +56,10 @@ impl<'a> BodyInferer<'a> {
         }
     }
 
+    fn infer_opt_expr(&mut self, expr: Option<ast::Expr>, expected: Option<&Ty>) -> Ty {
+        expr.map_or(Ty::Unknown, |e| self.infer_expr(&e, expected))
+    }
+
     pub(crate) fn infer_expr(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> Ty {
         let ty = match expr {
             ast::Expr::Literal(lit) => self.infer_literal(lit, expected),
@@ -84,10 +88,7 @@ impl<'a> BodyInferer<'a> {
                 });
                 Ty::Ref {
                     mutable: re.mut_token().is_some(),
-                    inner: Box::new(
-                        re.expr()
-                            .map_or(Ty::Unknown, |e| self.infer_expr(&e, exp.as_ref())),
-                    ),
+                    inner: Box::new(self.infer_opt_expr(re.expr(), exp.as_ref())),
                 }
             }
             ast::Expr::PrefixExpr(pe) => self.infer_prefix_expr(pe, expected),
@@ -98,9 +99,7 @@ impl<'a> BodyInferer<'a> {
                 }
                 ce.ty().map_or(Ty::Unknown, |t| self.lower_ty(&t))
             }
-            ast::Expr::ParenExpr(pe) => pe
-                .expr()
-                .map_or(Ty::Unknown, |e| self.infer_expr(&e, expected)),
+            ast::Expr::ParenExpr(pe) => self.infer_opt_expr(pe.expr(), expected),
             ast::Expr::BlockExpr(be) => self.infer_block(be, expected),
             ast::Expr::IfExpr(ie) => self.infer_if_expr(ie, expected),
             ast::Expr::MatchExpr(me) => self.infer_match_expr(me, expected),
@@ -126,10 +125,10 @@ impl<'a> BodyInferer<'a> {
                 Ty::unit()
             }),
             ast::Expr::ForExpr(fe) => {
-                let iter_ty = fe
-                    .iterable()
-                    .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                let item_ty = self.project_core_trait(iter_ty, "IntoIterator", Vec::new(), "Item");
+                let iter_ty = self.infer_opt_expr(fe.iterable(), None);
+                let item_ty =
+                    self.solver()
+                        .project_core_trait(iter_ty, "IntoIterator", Vec::new(), "Item");
                 self.in_scope(|this| {
                     if let Some(p) = fe.pat() {
                         this.bind_pat(&p, &item_ty);
@@ -141,12 +140,14 @@ impl<'a> BodyInferer<'a> {
                 })
             }
             ast::Expr::TryExpr(te) => {
-                let norm = te.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                self.project_core_trait(norm, "Try", Vec::new(), "Output")
+                let norm = self.infer_opt_expr(te.expr(), None);
+                self.solver()
+                    .project_core_trait(norm, "Try", Vec::new(), "Output")
             }
             ast::Expr::AwaitExpr(ae) => {
-                let norm = ae.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                self.project_core_trait(norm, "Future", Vec::new(), "Output")
+                let norm = self.infer_opt_expr(ae.expr(), None);
+                self.solver()
+                    .project_core_trait(norm, "Future", Vec::new(), "Output")
             }
             ast::Expr::IndexExpr(ie) => self.infer_index_expr(ie),
             ast::Expr::RangeExpr(re) => self.infer_range_expr(re),
@@ -170,7 +171,7 @@ impl<'a> BodyInferer<'a> {
             }
             ast::Expr::ContinueExpr(_) => Ty::Never,
             ast::Expr::LetExpr(le) => {
-                let rhs = le.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
+                let rhs = self.infer_opt_expr(le.expr(), None);
                 if let Some(p) = le.pat() {
                     self.bind_pat(&p, &rhs);
                 }
@@ -189,17 +190,12 @@ impl<'a> BodyInferer<'a> {
     }
 
     fn resolve_type_def(&mut self, name: &str) -> Option<DefRef> {
-        resolve_path(
-            self.index,
-            &self.lowering.mod_id,
-            &[name.to_string()],
-            Namespace::Type,
-        )
-        .into_iter()
-        .find_map(|r| match r {
-            ResolvedItem::Def(d) => Some(d),
-            _ => None,
-        })
+        resolve_path(self.index, &self.lowering.mod_id, &[name], Namespace::Type)
+            .into_iter()
+            .find_map(|r| match r {
+                ResolvedItem::Def(d) => Some(d),
+                _ => None,
+            })
     }
 
     fn parse_macro_snippet<R>(
@@ -323,38 +319,31 @@ impl<'a> BodyInferer<'a> {
         let Some(path) = pe.path() else {
             return Ty::Unknown;
         };
-        let segs = path_segments(&path);
-        if segs.is_empty() {
-            return Ty::Unknown;
-        }
         let pr = pe.syntax().text_range();
-
-        if segs.len() == 1
-            && let Some((ty, dr)) = self.lookup_local(&segs[0])
+        if let Some(nr) = path.as_single_name_ref()
+            && let Some((ty, dr)) = self.lookup_local(strip_raw_ident(nr.text()))
         {
             self.result.local_defs.insert(self.map_range(pr), dr);
             return ty;
         }
-        let turbofish = self.lower_generic_args(path.segment().and_then(|s| s.generic_arg_list()));
-        if let Some((sig, item)) = self.resolve_callable_path(&path) {
-            self.set_resolution(pr, item.clone());
-            return match item {
-                ResolvedItem::Def(d) => self.value_type_for_def(d, &turbofish),
-                _ => Ty::Fn {
-                    params: sig.params,
-                    ret: Box::new(sig.ret),
-                    is_closure: false,
-                },
+        if let Some((d, sig)) = self.resolve_value_path(&path) {
+            self.set_resolution(pr, ResolvedItem::Def(d));
+            return match sig {
+                Some(sig)
+                    if matches!(
+                        self.index.get_def(d).kind,
+                        DefKind::Function | DefKind::Method
+                    ) =>
+                {
+                    Ty::Fn {
+                        params: sig.params,
+                        ret: Box::new(sig.ret),
+                        is_closure: false,
+                    }
+                }
+                Some(sig) => sig.ret,
+                None => self.solver().def_type(d),
             };
-        }
-        if let Some(item) = resolve_path(self.index, &self.lowering.mod_id, &segs, Namespace::Value)
-            .into_iter()
-            .next()
-        {
-            self.set_resolution(pr, item.clone());
-            if let ResolvedItem::Def(d) = item {
-                return self.value_type_for_def(d, &turbofish);
-            }
         }
         Ty::Unknown
     }
@@ -379,13 +368,13 @@ impl<'a> BodyInferer<'a> {
         };
         if let ast::Expr::PathExpr(pe) = &callee
             && let Some(path) = pe.path()
+            && !path
+                .as_single_name_ref()
+                .is_some_and(|nr| self.lookup_local(strip_raw_ident(nr.text())).is_some())
+            && let Some((d, Some(sig))) = self.resolve_value_path(&path)
         {
-            let segs = path_segments(&path);
-            let is_local = segs.len() == 1 && self.lookup_local(&segs[0]).is_some();
-            if !is_local && let Some((sig, item)) = self.resolve_callable_path(&path) {
-                self.set_resolution(pe.syntax().text_range(), item);
-                return self.finish_call(&sig, ce.arg_list(), expected);
-            }
+            self.set_resolution(pe.syntax().text_range(), ResolvedItem::Def(d));
+            return self.finish_call(&sig, ce.arg_list(), expected);
         }
         let norm_callee = self.infer_expr(&callee, None);
         let (params, ret) = match &norm_callee {
@@ -408,26 +397,14 @@ impl<'a> BodyInferer<'a> {
     }
 
     fn infer_method_call(&mut self, mc: &ast::MethodCallExpr, expected: Option<&Ty>) -> Ty {
-        let norm_recv = mc
-            .receiver()
-            .map_or(Ty::Unknown, |r| self.infer_expr(&r, None));
+        let norm_recv = self.infer_opt_expr(mc.receiver(), None);
         let Some(nr) = mc.name_ref() else {
             return Ty::Unknown;
         };
         let turbofish = self.lower_generic_args(mc.generic_arg_list());
-        let mut cached = self.cached_traits.take();
-        let mod_id = self.lowering.mod_id.clone();
-        let mres = self.solver().resolve_assoc_fn(
-            &mod_id,
-            &norm_recv,
-            strip_raw_ident(nr.text()),
-            &turbofish,
-            true,
-            &mut cached,
-        );
-        self.cached_traits = cached;
-
-        let Some(mres) = mres else {
+        let Some(mres) =
+            self.resolve_assoc_fn(&norm_recv, strip_raw_ident(nr.text()), &turbofish, true)
+        else {
             for arg in mc.arg_list().into_iter().flat_map(|al| al.args()) {
                 self.infer_expr(&arg, None);
             }
@@ -438,92 +415,43 @@ impl<'a> BodyInferer<'a> {
     }
 
     fn infer_field_expr(&mut self, fe: &ast::FieldExpr) -> Ty {
-        let norm_recv = fe.expr().map_or(Ty::Unknown, |r| self.infer_expr(&r, None));
+        let norm_recv = self.infer_opt_expr(fe.expr(), None);
         let Some(nr) = fe.name_ref() else {
             return Ty::Unknown;
         };
-        let Some(fres) = self
+        let Some((def, ty)) = self
             .solver()
             .resolve_field_access(&norm_recv, strip_raw_ident(nr.text()))
         else {
             return Ty::Unknown;
         };
-        if let Some(fd) = fres.def {
+        if let Some(fd) = def {
             self.set_resolution(nr.syntax().text_range(), ResolvedItem::Def(fd));
         }
-        fres.ty
+        ty
     }
 
     fn infer_record_expr(&mut self, re: &ast::RecordExpr, expected: Option<&Ty>) -> Ty {
-        let Some(path) = re.path() else {
-            return Ty::Unknown;
-        };
-        let segs = path_segments(&path);
-        let target_def = self.resolve_self_member(&segs).or_else(|| {
-            resolve_path(self.index, &self.lowering.mod_id, &segs, Namespace::Any)
-                .into_iter()
-                .find_map(|r| match r {
-                    ResolvedItem::Def(d)
-                        if matches!(
-                            self.index.get_def(d).kind,
-                            DefKind::Struct
-                                | DefKind::Union
-                                | DefKind::Variant
-                                | DefKind::TypeAlias
-                        ) =>
-                    {
-                        Some(d)
-                    }
-                    _ => None,
-                })
-        });
-        let Some(mut target_def) = target_def else {
-            for f in re
-                .record_expr_field_list()
-                .into_iter()
-                .flat_map(|fl| fl.fields())
-            {
-                if let Some(e) = f.expr() {
-                    self.infer_expr(&e, None);
-                }
-            }
-            return Ty::Unknown;
-        };
-        self.set_resolution(path.syntax().text_range(), ResolvedItem::Def(target_def));
-        if self.index.get_def(target_def).kind == DefKind::TypeAlias
-            && let Ty::Adt { def, .. } = self.lower_path(&path)
-        {
-            target_def = def;
-        }
-        let owner = self.owner_adt(target_def);
-        let explicit = self.lower_generic_args(path.segment().and_then(|s| s.generic_arg_list()));
-        let adt_args = self.fresh_adt_args(owner, &explicit);
-        let adt_ty = Ty::Adt {
-            def: owner,
-            args: adt_args.clone(),
-        };
-        if let Some(exp) = expected {
-            self.table.unify(&adt_ty, exp);
-        }
-
+        let resolved = re.path().and_then(|p| self.resolve_adt_path(&p, expected));
+        let adt_ty = resolved
+            .as_ref()
+            .map_or(Ty::Unknown, |&(_, owner, ref args)| Ty::Adt {
+                def: owner,
+                args: args.clone(),
+            });
         if let Some(fl) = re.record_expr_field_list() {
             for field in fl.fields() {
-                let (fname, nr) = if let Some(nr) = field.name_ref() {
-                    (
-                        strip_raw_ident(nr.text()).to_string(),
-                        Some(nr.syntax().text_range()),
-                    )
-                } else if let Some(ast::Expr::PathExpr(pe)) = field.expr()
-                    && let Some(p) = pe.path()
-                {
-                    (
-                        path_segments(&p).pop().unwrap_or_default(),
-                        Some(p.syntax().text_range()),
-                    )
-                } else {
-                    continue;
-                };
-                let fty = self.resolve_record_field(target_def, owner, &adt_args, &fname, nr);
+                let fty = resolved.as_ref().zip(field.field_name()).and_then(
+                    |(&(target, owner, ref args), nr)| {
+                        self.resolve_record_field(
+                            target,
+                            owner,
+                            args,
+                            strip_raw_ident(nr.text()),
+                            nr.syntax().text_range(),
+                        )
+                    },
+                );
                 if let Some(expr) = field.expr() {
                     let ety = self.infer_expr(&expr, fty.as_ref());
                     if let Some(ft) = fty {
@@ -532,7 +460,7 @@ impl<'a> BodyInferer<'a> {
                 }
             }
             if let Some(spread) = fl.spread() {
-                self.infer_expr(&spread, Some(&adt_ty));
+                self.infer_expr(&spread, (!adt_ty.is_unknown()).then_some(&adt_ty));
             }
         }
         self.normalize(&adt_ty)
@@ -545,7 +473,9 @@ impl<'a> BodyInferer<'a> {
         match pe.op_kind() {
             Some(ast::UnaryOp::Deref) => match self.infer_expr(&inner, None) {
                 Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } => *inner,
-                other => self.project_core_trait(other, "Deref", Vec::new(), "Target"),
+                other => self
+                    .solver()
+                    .project_core_trait(other, "Deref", Vec::new(), "Target"),
             },
             Some(ast::UnaryOp::Not | ast::UnaryOp::Neg) => self.infer_expr(&inner, expected),
             None => self.infer_expr(&inner, None),
@@ -553,39 +483,30 @@ impl<'a> BodyInferer<'a> {
     }
 
     fn infer_bin_expr(&mut self, be: &ast::BinExpr, expected: Option<&Ty>) -> Ty {
-        let op = be.op_kind();
-        let (is_cmp, is_logic, is_assign) = (
-            matches!(op, Some(ast::BinaryOp::CmpOp(_))),
-            matches!(op, Some(ast::BinaryOp::LogicOp(_))),
-            matches!(op, Some(ast::BinaryOp::Assignment { .. })),
-        );
-        let lhs_exp = if is_logic {
-            Some(Ty::Primitive(PrimTy::BOOL))
-        } else if !is_cmp && !is_assign {
-            expected.cloned()
-        } else {
-            None
-        };
-        let lhs_ty = be
-            .lhs()
-            .map_or(Ty::Unknown, |e| self.infer_expr(&e, lhs_exp.as_ref()));
-        let rhs_exp = if is_logic {
-            Ty::Primitive(PrimTy::BOOL)
-        } else {
-            lhs_ty.clone()
-        };
-        if let Some(rhs) = be.rhs() {
-            let rhs_ty = self.infer_expr(&rhs, Some(&rhs_exp));
-            if !is_logic {
-                self.table.unify(&lhs_ty, &rhs_ty);
+        let bool_ty = Ty::Primitive(PrimTy::BOOL);
+        match be.op_kind() {
+            Some(ast::BinaryOp::LogicOp(_)) => {
+                self.infer_opt_expr(be.lhs(), Some(&bool_ty));
+                self.infer_opt_expr(be.rhs(), Some(&bool_ty));
+                bool_ty
             }
-        }
-        if is_cmp || is_logic {
-            Ty::Primitive(PrimTy::BOOL)
-        } else if is_assign {
-            Ty::unit()
-        } else {
-            lhs_ty
+            op => {
+                let is_cmp = matches!(op, Some(ast::BinaryOp::CmpOp(_)));
+                let is_assign = matches!(op, Some(ast::BinaryOp::Assignment { .. }));
+                let lhs_exp = (!is_cmp && !is_assign).then_some(expected).flatten();
+                let lhs_ty = self.infer_opt_expr(be.lhs(), lhs_exp);
+                if let Some(rhs) = be.rhs() {
+                    let rhs_ty = self.infer_expr(&rhs, Some(&lhs_ty));
+                    self.table.unify(&lhs_ty, &rhs_ty);
+                }
+                if is_cmp {
+                    bool_ty
+                } else if is_assign {
+                    Ty::unit()
+                } else {
+                    lhs_ty
+                }
+            }
         }
     }
 
@@ -596,17 +517,11 @@ impl<'a> BodyInferer<'a> {
                 _ => None,
             })
             .unwrap_or_else(|| self.table.new_var());
-        if ae.semicolon_token().is_some() {
-            let mut it = ae.exprs();
-            if let Some(v) = it.next() {
-                let vt = self.infer_expr(&v, Some(&elem));
-                self.table.unify(&elem, &vt);
-            }
-            if let Some(l) = it.next() {
-                self.infer_expr(&l, Some(&Ty::Primitive(PrimTy::USIZE)));
-            }
-        } else {
-            for e in ae.exprs() {
+        let is_repeat = ae.semicolon_token().is_some();
+        for (i, e) in ae.exprs().enumerate() {
+            if is_repeat && i == 1 {
+                self.infer_expr(&e, Some(&Ty::Primitive(PrimTy::USIZE)));
+            } else {
                 let et = self.infer_expr(&e, Some(&elem));
                 self.table.unify(&elem, &et);
             }
@@ -641,7 +556,7 @@ impl<'a> BodyInferer<'a> {
     }
 
     fn infer_match_expr(&mut self, me: &ast::MatchExpr, expected: Option<&Ty>) -> Ty {
-        let scrut = me.expr().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
+        let scrut = self.infer_opt_expr(me.expr(), None);
         let res = expected.cloned().unwrap_or_else(|| self.table.new_var());
         for arm in me.match_arm_list().into_iter().flat_map(|al| al.arms()) {
             self.in_scope(|this| {
@@ -660,40 +575,17 @@ impl<'a> BodyInferer<'a> {
         self.normalize(&res)
     }
 
-    fn project_core_trait(
-        &mut self,
-        self_ty: Ty,
-        trait_name: &str,
-        trait_args: Vec<Ty>,
-        assoc: &str,
-    ) -> Ty {
-        let Some(trait_def) = core_trait(self.index, trait_name) else {
-            return Ty::Unknown;
-        };
-        let norm = self.normalize(&Ty::Projection {
-            self_ty: Box::new(self_ty),
-            trait_def,
-            trait_args,
-            assoc: assoc.into(),
-        });
-        if matches!(norm, Ty::Projection { .. }) {
-            Ty::Unknown
-        } else {
-            norm
-        }
-    }
-
     fn infer_index_expr(&mut self, ie: &ast::IndexExpr) -> Ty {
-        let base_ty = ie.base().map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-        let idx_ty = ie
-            .index()
-            .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
+        let base_ty = self.infer_opt_expr(ie.base(), None);
+        let idx_ty = self.infer_opt_expr(ie.index(), None);
         if self.table.is_int_var(&idx_ty) {
             self.table.unify(&idx_ty, &Ty::Primitive(PrimTy::USIZE));
         }
         let norm_idx = self.normalize(&idx_ty);
         for step in self.solver().autoderef_chain(&base_ty) {
-            let out = self.project_core_trait(step, "Index", vec![norm_idx.clone()], "Output");
+            let out =
+                self.solver()
+                    .project_core_trait(step, "Index", vec![norm_idx.clone()], "Output");
             if !out.is_unknown() {
                 return out;
             }
@@ -712,23 +604,10 @@ impl<'a> BodyInferer<'a> {
             (false, true, _) => "RangeTo",
             (false, false, _) => "RangeFull",
         };
-        self.index.ensure_external_crate("core");
-        if let Some(cid) = self.index.crate_id_by_name("core")
-            && let Some(ResolvedItem::Def(def)) = resolve_path_no_prelude(
-                self.index,
-                &ModId::crate_root(Some(cid)),
-                &["ops".into(), rname.into()],
-                Namespace::Type,
-            )
-            .into_iter()
-            .next()
-        {
-            return Ty::Adt {
-                def,
-                args: start.or(end).into_iter().collect(),
-            };
-        }
-        Ty::Unknown
+        resolve_core_item(self.index, &["ops", rname]).map_or(Ty::Unknown, |def| Ty::Adt {
+            def,
+            args: start.or(end).into_iter().collect(),
+        })
     }
 
     fn infer_closure_expr(&mut self, ce: &ast::ClosureExpr, expected: Option<&Ty>) -> Ty {

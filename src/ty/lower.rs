@@ -3,7 +3,7 @@ use ra_ap_syntax::ast::{self, HasGenericArgs, HasGenericParams, HasName, HasType
 use rustc_hash::FxHashMap;
 
 use crate::index::{DefRef, ImplRef, ModId, WorkspaceIndex};
-use crate::parse::{DefKind, path_segments, strip_raw_ident};
+use crate::parse::{DefKind, path_segments, strip_raw_ident, type_params_of};
 use crate::resolve::{Namespace, ResolvedItem, core_trait, resolve_path};
 use crate::ty::{Solver, TraitBound, Ty, UnifyTable};
 
@@ -14,12 +14,12 @@ pub struct FnSig {
     pub param_bounds: Vec<(Ty, TraitBound)>,
 }
 
-pub enum BoundSubject {
+enum BoundSubject {
     Param(String),
     Type(ast::Type),
 }
 
-pub fn generic_bounds(
+fn generic_bounds(
     gpl: Option<&ast::GenericParamList>,
     wc: Option<&ast::WhereClause>,
 ) -> Vec<(BoundSubject, Vec<ast::Type>)> {
@@ -42,25 +42,16 @@ pub fn generic_bounds(
         if bs.is_empty() {
             continue;
         }
-        let subj = match &ty {
-            ast::Type::PathType(pt) if pt.path().is_some_and(|p| path_segments(&p).len() == 1) => {
-                BoundSubject::Param(path_segments(&pt.path().unwrap()).pop().unwrap())
-            }
-            _ => BoundSubject::Type(ty),
+        let subj = if let ast::Type::PathType(pt) = &ty
+            && let Some(nr) = pt.path().and_then(|p| p.as_single_name_ref())
+        {
+            BoundSubject::Param(strip_raw_ident(nr.text()).to_string())
+        } else {
+            BoundSubject::Type(ty)
         };
         out.push((subj, bs));
     }
     out
-}
-
-pub fn type_params_of(gpl: Option<&ast::GenericParamList>) -> Vec<ast::TypeParam> {
-    gpl.into_iter()
-        .flat_map(|g| g.generic_params())
-        .filter_map(|p| match p {
-            ast::GenericParam::TypeParam(tp) => Some(tp),
-            _ => None,
-        })
-        .collect()
 }
 
 pub fn bound_types(list: Option<ast::TypeBoundList>) -> Vec<ast::Type> {
@@ -71,13 +62,13 @@ pub fn bound_types(list: Option<ast::TypeBoundList>) -> Vec<ast::Type> {
         .collect()
 }
 
-pub fn def_generics(
+pub fn def_generic_params(
     index: &mut WorkspaceIndex,
     dref: DefRef,
-) -> (Option<ast::GenericParamList>, Option<ast::WhereClause>) {
+) -> Option<ast::GenericParamList> {
     index
-        .def_node::<ast::AnyHasGenericParams>(dref)
-        .map_or((None, None), |n| (n.generic_param_list(), n.where_clause()))
+        .def_node::<ast::AnyHasGenericParams>(dref)?
+        .generic_param_list()
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +89,18 @@ impl LowerScope {
             params: FxHashMap::default(),
             param_ast_bounds: FxHashMap::default(),
         }
+    }
+
+    pub fn for_def(
+        index: &mut WorkspaceIndex,
+        table: &mut UnifyTable,
+        dref: DefRef,
+        args: &[Ty],
+    ) -> Self {
+        let mut scope = Self::new(index.def_mod_id(dref));
+        let gpl = def_generic_params(index, dref);
+        scope.bind_generics(table, gpl.as_ref(), args);
+        scope
     }
 
     pub fn bind_generics(
@@ -129,6 +132,16 @@ impl LowerScope {
 }
 
 impl<'a> Solver<'a> {
+    pub fn impl_scope(&mut self, iref: ImplRef, imp: &ast::Impl, with_bounds: bool) -> LowerScope {
+        let mut scope = LowerScope::new(self.index.impl_mod_id(iref));
+        let (gpl, wc) = (imp.generic_param_list(), imp.where_clause());
+        scope.bind_generics(self.table, gpl.as_ref(), &[]);
+        if with_bounds {
+            scope.add_param_bounds(gpl.as_ref(), wc.as_ref());
+        }
+        scope
+    }
+
     pub fn add_rigid_generics(
         &mut self,
         scope: &mut LowerScope,
@@ -164,6 +177,30 @@ impl<'a> Solver<'a> {
                 }
             }
         }
+    }
+
+    pub fn lower_generic_bounds(
+        &mut self,
+        scope: &LowerScope,
+        gpl: Option<&ast::GenericParamList>,
+        wc: Option<&ast::WhereClause>,
+    ) -> Vec<(Ty, TraitBound)> {
+        let mut out = Vec::new();
+        for (subj, bs) in generic_bounds(gpl, wc) {
+            let subj_ty = match subj {
+                BoundSubject::Param(name) => match scope.params.get(&name).cloned() {
+                    Some(t) => t,
+                    None => continue,
+                },
+                BoundSubject::Type(ty) => self.lower_ty(scope, &ty),
+            };
+            for b in bs {
+                if let Some(tb) = self.lower_trait_bound(scope, &b, 0) {
+                    out.push((subj_ty.clone(), tb));
+                }
+            }
+        }
+        out
     }
 
     pub fn lower_ty(&mut self, scope: &LowerScope, ty: &ast::Type) -> Ty {
@@ -315,7 +352,7 @@ impl<'a> Solver<'a> {
                 ResolvedItem::Primitive(p) => return Ty::Primitive(p),
                 ResolvedItem::Def(def_ref) => match self.index.get_def(def_ref).kind {
                     DefKind::Struct | DefKind::Enum | DefKind::Union => {
-                        let (gpl, _) = def_generics(self.index, def_ref);
+                        let gpl = def_generic_params(self.index, def_ref);
                         let mut def_scope = LowerScope::new(self.index.def_mod_id(def_ref));
                         let args = self.bind_generics_with_defaults(
                             &mut def_scope,
@@ -409,10 +446,11 @@ impl<'a> Solver<'a> {
             if let Some((_, v)) = b.assoc_bindings.iter().find(|(k, _)| k == assoc) {
                 return Some(v.clone());
             }
-            if self.index.children_of(b.trait_def).into_iter().any(|c| {
-                let d = self.index.get_def(c);
-                d.kind == DefKind::TypeAlias && d.name == assoc
-            }) {
+            if self
+                .index
+                .find_child(b.trait_def, assoc, Some(DefKind::TypeAlias))
+                .is_some()
+            {
                 return Some(Ty::Projection {
                     self_ty: Box::new(self_ty.clone()),
                     trait_def: b.trait_def,
@@ -427,20 +465,14 @@ impl<'a> Solver<'a> {
     fn lower_assoc_on_ty(&mut self, scope: &LowerScope, ty: &Ty, assoc: &str, is_self: bool) -> Ty {
         let resolved = self.table.resolve_shallow(ty);
         if is_self && let Some((tdef, targs)) = &scope.trait_context {
-            let root = TraitBound {
-                trait_def: *tdef,
-                args: targs.clone(),
-                assoc_bindings: Vec::new(),
-            };
+            let root = TraitBound::new(*tdef, targs.clone());
             if let Some(proj) = self.project_from_bound(&resolved, &root, assoc) {
                 return proj;
             }
         }
-        if let Ty::RigidParam { bounds, .. } | Ty::Opaque { bounds, .. } = &resolved {
-            for b in bounds.clone() {
-                if let Some(proj) = self.project_from_bound(&resolved, &b, assoc) {
-                    return proj;
-                }
+        for b in resolved.bounds().to_vec() {
+            if let Some(proj) = self.project_from_bound(&resolved, &b, assoc) {
+                return proj;
             }
         }
         Ty::Unknown
@@ -504,12 +536,9 @@ impl<'a> Solver<'a> {
         let impl_idx = self.index.get_def(fn_def).impl_idx;
         let mut scope = LowerScope::new(self.index.def_mod_id(fn_def));
         scope.self_ty = self_ty.clone();
-        scope.trait_context = trait_context;
 
         if let Some(bindings) = impl_bindings {
-            scope
-                .params
-                .extend(bindings.iter().map(|(k, v)| (k.clone(), v.clone())));
+            scope.params = bindings.clone();
         } else if let Some(impl_idx) = impl_idx
             && let Some(imp) = self.index.impl_node(ImplRef {
                 file_id: fn_def.file_id,
@@ -521,26 +550,15 @@ impl<'a> Solver<'a> {
                 let ls = self.lower_ty(&scope, &imp_self);
                 self.table.unify(&ls, sty);
             }
+        } else if let Some((tdef, targs)) = &trait_context {
+            let gpl = def_generic_params(self.index, *tdef);
+            scope.bind_generics(self.table, gpl.as_ref(), targs);
         }
+        scope.trait_context = trait_context;
 
         let (gpl, wc) = (fn_node.generic_param_list(), fn_node.where_clause());
         scope.bind_generics(self.table, gpl.as_ref(), explicit_args);
-
-        let mut param_bounds = Vec::new();
-        for (subj, bs) in generic_bounds(gpl.as_ref(), wc.as_ref()) {
-            let subj_ty = match subj {
-                BoundSubject::Param(name) => match scope.params.get(&name).cloned() {
-                    Some(t) => t,
-                    None => continue,
-                },
-                BoundSubject::Type(ty) => self.lower_ty(&scope, &ty),
-            };
-            for b in bs {
-                if let Some(tb) = self.lower_trait_bound(&scope, &b, 0) {
-                    param_bounds.push((subj_ty.clone(), tb));
-                }
-            }
-        }
+        let param_bounds = self.lower_generic_bounds(&scope, gpl.as_ref(), wc.as_ref());
 
         let params = fn_node
             .param_list()
@@ -573,54 +591,24 @@ impl<'a> Solver<'a> {
     }
 
     pub fn field_type(&mut self, adt_def: DefRef, adt_args: &[Ty], field_def: DefRef) -> Ty {
-        let Some(ast_ty) = self
-            .index
-            .def_node::<ast::RecordField>(field_def)
-            .and_then(|f| f.ty())
-            .or_else(|| {
-                self.index
-                    .def_node::<ast::TupleField>(field_def)
-                    .and_then(|f| f.ty())
-            })
-        else {
+        let Some(ast_ty) = self.index.def_ty_ast(field_def) else {
             return Ty::Unknown;
         };
-        let mut scope = LowerScope::new(self.index.def_mod_id(adt_def));
-        let (gpl, _) = def_generics(self.index, adt_def);
-        scope.bind_generics(self.table, gpl.as_ref(), adt_args);
+        let scope = LowerScope::for_def(self.index, self.table, adt_def, adt_args);
         self.lower_ty(&scope, &ast_ty)
     }
 
-    pub fn const_or_static_type(&mut self, def_ref: DefRef) -> Ty {
-        let Some(ast_ty) = self
-            .index
-            .def_node::<ast::Const>(def_ref)
-            .and_then(|c| c.ty())
-            .or_else(|| {
-                self.index
-                    .def_node::<ast::Static>(def_ref)
-                    .and_then(|s| s.ty())
-            })
-        else {
+    pub fn def_type(&mut self, def_ref: DefRef) -> Ty {
+        let Some(ast_ty) = self.index.def_ty_ast(def_ref) else {
             return Ty::Unknown;
         };
-        let scope = LowerScope::new(self.index.def_mod_id(def_ref));
-        self.lower_ty(&scope, &ast_ty)
+        self.lower_ty(&LowerScope::new(self.index.def_mod_id(def_ref)), &ast_ty)
     }
 }
 
 fn split_qualified_path(path: &ast::Path) -> Option<(ast::Type, Option<ast::Type>, String)> {
-    let assoc = path
-        .segment()
-        .and_then(|s| s.name_ref())
-        .map(|n| strip_raw_ident(n.text()).to_string())?;
-    let mut cur = path.qualifier();
-    while let Some(p) = cur {
-        if let Some(ta) = p.segment().and_then(|s| s.type_anchor()) {
-            let mut tys = ta.syntax().children().filter_map(ast::Type::cast);
-            return Some((tys.next()?, tys.next(), assoc));
-        }
-        cur = p.qualifier();
-    }
-    None
+    let assoc = strip_raw_ident(path.segment()?.name_ref()?.text()).to_string();
+    let ta = path.qualifiers().find_map(|p| p.segment()?.type_anchor())?;
+    let mut tys = ta.syntax().children().filter_map(ast::Type::cast);
+    Some((tys.next()?, tys.next(), assoc))
 }

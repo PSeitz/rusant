@@ -228,40 +228,35 @@ impl WorkspaceSet {
     }
 
     fn for_doc(&mut self, doc_path: Option<&Path>) -> &mut WorkspaceIndex {
-        if let Some(path) = doc_path {
-            let canon = canonicalize_or_keep(path);
-            let idx = self
-                .find_existing(&canon)
-                .or_else(|| self.connect_to_existing(&canon))
-                .unwrap_or_else(|| {
-                    let raw = find_project_root(&canon)
-                        .or_else(|| canon.parent().map(Path::to_path_buf))
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    self.add_root(&raw)
-                });
-            self.active = Some(idx);
-            return &mut self.workspaces[idx];
-        }
-        let idx = self.active.unwrap_or_else(|| {
-            if self.workspaces.is_empty() {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let root = find_project_root(&cwd).unwrap_or(cwd);
-                self.add_root(&root);
+        let idx = match doc_path {
+            Some(path) => {
+                let canon = canonicalize_or_keep(path);
+                self.find_existing(&canon)
+                    .or_else(|| self.connect_to_existing(&canon))
+                    .unwrap_or_else(|| {
+                        let raw = find_project_root(&canon)
+                            .or_else(|| canon.parent().map(Path::to_path_buf))
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        self.add_root(&raw)
+                    })
             }
-            0
-        });
+            None => self.active.unwrap_or_else(|| {
+                if self.workspaces.is_empty() {
+                    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                    self.add_root(&find_project_root(&cwd).unwrap_or(cwd));
+                }
+                0
+            }),
+        };
         self.active = Some(idx);
         &mut self.workspaces[idx]
     }
 
     fn connect_to_existing(&mut self, canon: &Path) -> Option<usize> {
-        let order: Vec<usize> = self
-            .active
+        let (active, len) = (self.active, self.workspaces.len());
+        active
             .into_iter()
-            .chain((0..self.workspaces.len()).filter(|&i| Some(i) != self.active))
-            .collect();
-        order
-            .into_iter()
+            .chain((0..len).filter(|&i| Some(i) != active))
             .find(|&i| self.workspaces[i].connect_external_file(canon))
     }
 }
@@ -322,13 +317,12 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
             query::type_definition(index, p, pos)
         }),
         References::METHOD => with_params::<lsp_types::ReferenceParams, _>(id, req.params, |p| {
-            let pos = from_lsp_pos(p.text_document_position.position);
             let opts = query::ReferenceOptions {
                 include_declaration: p.context.include_declaration,
                 exclude_tests: config.exclude_tests,
             };
-            Ok(uri_to_path(&p.text_document_position.text_document.uri)
-                .map(|path| query::references(index, &path, pos, opts))
+            Ok(doc_pos(&p.text_document_position)
+                .map(|(path, pos)| query::references(index, &path, pos, opts))
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(to_lsp_location)
@@ -363,18 +357,15 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
             })
         }
         HoverRequest::METHOD => with_params::<lsp_types::HoverParams, _>(id, req.params, |p| {
-            let pos = from_lsp_pos(p.text_document_position_params.position);
-            Ok(
-                uri_to_path(&p.text_document_position_params.text_document.uri)
-                    .and_then(|path| query::hover(index, &path, pos))
-                    .map(|c| Hover {
-                        contents: HoverContents::Markup(MarkupContent {
-                            kind: MarkupKind::Markdown,
-                            value: c.markdown,
-                        }),
-                        range: c.span.map(to_lsp_range),
+            Ok(doc_pos(&p.text_document_position_params)
+                .and_then(|(path, pos)| query::hover(index, &path, pos))
+                .map(|c| Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: c.markdown,
                     }),
-            )
+                    range: c.span.map(to_lsp_range),
+                }))
         }),
         InlayHintRequest::METHOD => {
             with_params::<lsp_types::InlayHintParams, _>(id, req.params, |p| {
@@ -402,8 +393,8 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
         }
         PrepareRenameRequest::METHOD => {
             with_params::<lsp_types::TextDocumentPositionParams, _>(id, req.params, |p| {
-                Ok(uri_to_path(&p.text_document.uri)
-                    .and_then(|path| query::prepare_rename(index, &path, from_lsp_pos(p.position)))
+                Ok(doc_pos(&p)
+                    .and_then(|(path, pos)| query::prepare_rename(index, &path, pos))
                     .map(
                         |(span, placeholder)| PrepareRenameResponse::RangeWithPlaceholder {
                             range: to_lsp_range(span),
@@ -413,9 +404,8 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
             })
         }
         Rename::METHOD => with_params::<lsp_types::RenameParams, _>(id, req.params, |p| {
-            let pos = from_lsp_pos(p.text_document_position.position);
-            let path = uri_to_path(&p.text_document_position.text_document.uri)
-                .ok_or_else(|| "invalid params".to_string())?;
+            let (path, pos) =
+                doc_pos(&p.text_document_position).ok_or_else(|| "invalid params".to_string())?;
             #[allow(clippy::mutable_key_type)]
             let changes = query::rename(index, &path, pos, &p.new_name)?
                 .into_iter()
@@ -511,20 +501,22 @@ fn to_symbol_kind(kind: DefKind) -> SymbolKind {
     }
 }
 
+fn doc_pos(p: &lsp_types::TextDocumentPositionParams) -> Option<(PathBuf, Pos)> {
+    Some((uri_to_path(&p.text_document.uri)?, from_lsp_pos(p.position)))
+}
+
 fn handle_goto(
     id: RequestId,
     raw: serde_json::Value,
     query_fn: impl FnOnce(&Path, Pos) -> Vec<query::Location>,
 ) -> Response {
     with_params::<lsp_types::GotoDefinitionParams, _>(id, raw, |p| {
-        let pos = from_lsp_pos(p.text_document_position_params.position);
-        let locs: Vec<LspLocation> =
-            uri_to_path(&p.text_document_position_params.text_document.uri)
-                .map(|path| query_fn(&path, pos))
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(to_lsp_location)
-                .collect();
+        let locs: Vec<LspLocation> = doc_pos(&p.text_document_position_params)
+            .map(|(path, pos)| query_fn(&path, pos))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(to_lsp_location)
+            .collect();
         Ok(match locs.len() {
             0 => None,
             1 => Some(GotoDefinitionResponse::Scalar(

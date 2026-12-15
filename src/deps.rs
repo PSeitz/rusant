@@ -6,6 +6,8 @@ use ra_ap_syntax::SmolStr;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 
+use crate::index::canonicalize_or_keep;
+
 #[derive(Debug, Clone)]
 pub enum CrateSource {
     Registry {
@@ -107,7 +109,7 @@ impl ExternalCrateCatalog {
 
     pub fn crate_for_path(&mut self, canon_file: &Path) -> Option<String> {
         if let Some(sysroot) = self.sysroot_library_dir() {
-            let canon_sysroot = fs::canonicalize(&sysroot).unwrap_or(sysroot);
+            let canon_sysroot = canonicalize_or_keep(&sysroot);
             if let Ok(rel) = canon_file.strip_prefix(&canon_sysroot) {
                 return match rel.components().next()?.as_os_str().to_str()? {
                     first @ ("std" | "core" | "alloc") => Some(first.to_string()),
@@ -125,8 +127,7 @@ impl ExternalCrateCatalog {
         if !self.has_crate(&crate_ident) {
             return None;
         }
-        let dir = self.crate_dir(&crate_ident)?;
-        let canon_dir = fs::canonicalize(&dir).unwrap_or(dir);
+        let canon_dir = canonicalize_or_keep(&self.crate_dir(&crate_ident)?);
         canon_file.starts_with(&canon_dir).then_some(crate_ident)
     }
 
@@ -142,23 +143,20 @@ impl ExternalCrateCatalog {
             }) {
                 return Some(p);
             }
-            if let Some(cargo_home) = self.cargo_home.as_ref() {
-                for src in candidates.iter().rev() {
-                    let found = match src {
-                        CrateSource::Registry { pkg_name, version } => {
-                            find_registry_dir(cargo_home, pkg_name, version)
-                        }
-                        CrateSource::Git {
-                            pkg_name,
-                            repo_hint,
-                            rev_prefix,
-                        } => find_git_checkout_dir(cargo_home, pkg_name, repo_hint, rev_prefix),
-                        CrateSource::Path(_) => None,
-                    };
-                    if found.is_some() {
-                        return found;
+            if let Some(cargo_home) = self.cargo_home.as_ref()
+                && let Some(p) = candidates.iter().rev().find_map(|src| match src {
+                    CrateSource::Registry { pkg_name, version } => {
+                        find_registry_dir(cargo_home, pkg_name, version)
                     }
-                }
+                    CrateSource::Git {
+                        pkg_name,
+                        repo_hint,
+                        rev_prefix,
+                    } => find_git_checkout_dir(cargo_home, pkg_name, repo_hint, rev_prefix),
+                    CrateSource::Path(_) => None,
+                })
+            {
+                return Some(p);
             }
         }
         let pkg_name = self.crate_to_package.get(crate_ident)?;
@@ -228,10 +226,7 @@ impl ExternalCrateCatalog {
         crate_dir: &Path,
     ) -> (Option<String>, FxHashMap<SmolStr, SmolStr>) {
         let mut aliases = FxHashMap::default();
-        let Ok(content) = fs::read_to_string(crate_dir.join("Cargo.toml")) else {
-            return (None, aliases);
-        };
-        let Ok(manifest) = toml::from_str::<CargoManifest>(&content) else {
+        let Some(manifest) = read_manifest(&crate_dir.join("Cargo.toml")) else {
             return (None, aliases);
         };
         let all_deps = manifest
@@ -362,21 +357,16 @@ fn find_git_checkout_dir(
     None
 }
 
+fn read_manifest(toml_path: &Path) -> Option<CargoManifest> {
+    toml::from_str(&fs::read_to_string(toml_path).ok()?).ok()
+}
+
 pub fn manifest_has_workspace(manifest: &Path) -> bool {
-    fs::read_to_string(manifest)
-        .ok()
-        .and_then(|c| toml::from_str::<CargoManifest>(&c).ok())
-        .is_some_and(|m| m.workspace.is_some())
+    read_manifest(manifest).is_some_and(|m| m.workspace.is_some())
 }
 
 fn read_package_name(toml_path: &Path) -> Option<String> {
-    let content = fs::read_to_string(toml_path).ok()?;
-    Some(
-        toml::from_str::<CargoManifest>(&content)
-            .ok()?
-            .package?
-            .name,
-    )
+    Some(read_manifest(toml_path)?.package?.name)
 }
 
 fn has_package(toml_path: &Path, pkg_name: &str) -> bool {

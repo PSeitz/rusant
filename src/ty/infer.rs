@@ -1,11 +1,12 @@
 use ra_ap_syntax::ast::{self, HasGenericArgs, HasGenericParams, HasName};
-use ra_ap_syntax::{AstNode, SyntaxNode, TextRange, TextSize};
+use ra_ap_syntax::{AstNode, SyntaxKind, SyntaxNode, TextRange, TextSize};
 use rustc_hash::FxHashMap;
 
 use crate::index::{DefRef, FileId, WorkspaceIndex};
-use crate::parse::{DefKind, path_segments, strip_raw_ident};
+use crate::parse::{DefKind, path_segments, strip_raw_ident, type_params_of};
 use crate::resolve::{Namespace, ResolvedItem, resolve_path};
-use crate::ty::lower::{FnSig, LowerScope, def_generics, type_params_of};
+use crate::ty::lower::{FnSig, LowerScope, def_generic_params};
+use crate::ty::solve::ResolvedAssocFn;
 use crate::ty::{Solver, TraitBound, Ty, UnifyTable, core_fn_traits};
 
 #[derive(Debug, Default)]
@@ -15,19 +16,14 @@ pub struct InferResult {
     pub local_defs: FxHashMap<TextRange, TextRange>,
 }
 
-pub(crate) struct LocalBinding {
-    pub ty: Ty,
-    pub def_range: TextRange,
-}
-
 pub(crate) struct BodyInferer<'a> {
     pub index: &'a mut WorkspaceIndex,
     pub table: UnifyTable,
     pub lowering: LowerScope,
-    pub scopes: Vec<FxHashMap<String, LocalBinding>>,
+    pub scopes: Vec<FxHashMap<String, (Ty, TextRange)>>,
     pub return_ty: Ty,
     pub loop_break_tys: Vec<Ty>,
-    pub cached_traits: Option<(Vec<DefRef>, bool)>,
+    pub cached_traits: Option<Vec<DefRef>>,
     pub range_offset: i32,
     pub result: InferResult,
 }
@@ -38,77 +34,58 @@ pub fn infer_body(
     target_node: &SyntaxNode,
 ) -> Option<InferResult> {
     let mod_id = index.enclosing_mod_id(file_id, target_node);
-    let (mut enclosing_fn, mut enclosing_const, mut enclosing_static) = (None, None, None);
-    let (mut enclosing_impl, mut enclosing_trait) = (None, None);
+    let body_owner = target_node.ancestors().find(|a| {
+        matches!(
+            a.kind(),
+            SyntaxKind::FN | SyntaxKind::CONST | SyntaxKind::STATIC
+        )
+    })?;
+    let container = target_node
+        .ancestors()
+        .find(|a| matches!(a.kind(), SyntaxKind::IMPL | SyntaxKind::TRAIT));
 
-    for anc in target_node.ancestors() {
-        if enclosing_fn.is_none() && enclosing_const.is_none() && enclosing_static.is_none() {
-            enclosing_fn = ast::Fn::cast(anc.clone());
-            enclosing_const = ast::Const::cast(anc.clone());
-            enclosing_static = ast::Static::cast(anc.clone());
-        }
-        enclosing_impl = enclosing_impl.or_else(|| ast::Impl::cast(anc.clone()));
-        enclosing_trait = enclosing_trait.or_else(|| ast::Trait::cast(anc));
-    }
-
-    let mut table = UnifyTable::new();
+    let mut table = UnifyTable::default();
     let mut lowering = LowerScope::new(mod_id.clone());
     let mut next_rigid = 0u32;
     let mut s = Solver::new(index, &mut table);
 
-    if let Some(imp) = &enclosing_impl {
+    if let Some(has_gp) = container.clone().and_then(ast::AnyHasGenericParams::cast) {
         s.add_rigid_generics(
             &mut lowering,
-            imp.generic_param_list().as_ref(),
-            imp.where_clause().as_ref(),
+            has_gp.generic_param_list().as_ref(),
+            has_gp.where_clause().as_ref(),
             &mut next_rigid,
         );
-        if let Some(sty) = imp.self_ty() {
-            lowering.self_ty = Some(s.lower_ty(&lowering, &sty));
-        }
-    } else if let Some(tr) = &enclosing_trait {
-        s.add_rigid_generics(
-            &mut lowering,
-            tr.generic_param_list().as_ref(),
-            tr.where_clause().as_ref(),
-            &mut next_rigid,
-        );
-        if let Some(tdef) = tr.name().and_then(|n| {
-            resolve_path(
-                s.index,
-                &mod_id,
-                &[strip_raw_ident(n.text()).to_string()],
-                Namespace::Type,
-            )
+    }
+    if let Some(sty) = container
+        .clone()
+        .and_then(ast::Impl::cast)
+        .and_then(|i| i.self_ty())
+    {
+        lowering.self_ty = Some(s.lower_ty(&lowering, &sty));
+    } else if let Some(tr) = container.and_then(ast::Trait::cast)
+        && let Some(tdef) =
+            s.index
+                .def_at_range(file_id, tr.syntax().text_range(), Some(DefKind::Trait))
+    {
+        let trait_args: Vec<Ty> = type_params_of(tr.generic_param_list().as_ref())
             .into_iter()
-            .find_map(|r| match r {
-                ResolvedItem::Def(d) if s.index.get_def(d).kind == DefKind::Trait => Some(d),
-                _ => None,
+            .filter_map(|tp| {
+                tp.name()
+                    .and_then(|n| lowering.params.get(strip_raw_ident(n.text())).cloned())
             })
-        }) {
-            let trait_args: Vec<Ty> = type_params_of(tr.generic_param_list().as_ref())
-                .into_iter()
-                .filter_map(|tp| {
-                    tp.name()
-                        .and_then(|n| lowering.params.get(strip_raw_ident(n.text())).cloned())
-                })
-                .collect();
-            let self_id = next_rigid;
-            next_rigid += 1;
-            lowering.trait_context = Some((tdef, trait_args.clone()));
-            lowering.self_ty = Some(Ty::RigidParam {
-                id: self_id,
-                name: "Self".into(),
-                bounds: vec![TraitBound {
-                    trait_def: tdef,
-                    args: trait_args,
-                    assoc_bindings: Vec::new(),
-                }],
-            });
-        }
+            .collect();
+        let self_id = next_rigid;
+        next_rigid += 1;
+        lowering.trait_context = Some((tdef, trait_args.clone()));
+        lowering.self_ty = Some(Ty::RigidParam {
+            id: self_id,
+            name: "Self".into(),
+            bounds: vec![TraitBound::new(tdef, trait_args)],
+        });
     }
 
-    let mut inferer = if let Some(func) = enclosing_fn {
+    let mut inferer = if let Some(func) = ast::Fn::cast(body_owner.clone()) {
         s.add_rigid_generics(
             &mut lowering,
             func.generic_param_list().as_ref(),
@@ -154,9 +131,9 @@ pub fn infer_body(
         }
         inferer
     } else {
-        let (ty_node, body) = enclosing_const
+        let (ty_node, body) = ast::Const::cast(body_owner.clone())
             .map(|c| (c.ty(), c.body()))
-            .or_else(|| enclosing_static.map(|st| (st.ty(), st.body())))?;
+            .or_else(|| ast::Static::cast(body_owner).map(|st| (st.ty(), st.body())))?;
         let expected = match ty_node {
             Some(t) => s.lower_ty(&lowering, &t),
             None => s.table.new_var(),
@@ -232,39 +209,41 @@ impl<'a> BodyInferer<'a> {
         let mapped = self.map_range(def_range);
         self.result.types.insert(mapped, ty.clone());
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(
-                name,
-                LocalBinding {
-                    ty,
-                    def_range: mapped,
-                },
-            );
+            scope.insert(name, (ty, mapped));
         }
     }
 
     pub(crate) fn lookup_local(&self, name: &str) -> Option<(Ty, TextRange)> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|s| s.get(name).map(|b| (b.ty.clone(), b.def_range)))
+        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
+    }
+
+    pub(crate) fn resolve_assoc_fn(
+        &mut self,
+        recv: &Ty,
+        name: &str,
+        turbofish: &[Ty],
+        require_self: bool,
+    ) -> Option<ResolvedAssocFn> {
+        Solver::new(self.index, &mut self.table).resolve_assoc_fn(
+            &self.lowering.mod_id,
+            recv,
+            name,
+            turbofish,
+            require_self,
+            &mut self.cached_traits,
+        )
     }
 
     pub(crate) fn owner_adt(&self, target_def: DefRef) -> DefRef {
-        let d = self.index.get_def(target_def);
-        if d.kind == DefKind::Variant
-            && let Some(p) = d.parent_def
-        {
-            DefRef {
-                file_id: target_def.file_id,
-                def_idx: p,
-            }
+        if self.index.get_def(target_def).kind == DefKind::Variant {
+            self.index.parent_of(target_def).unwrap_or(target_def)
         } else {
             target_def
         }
     }
 
     pub(crate) fn fresh_adt_args(&mut self, owner_adt: DefRef, explicit: &[Ty]) -> Vec<Ty> {
-        let (gpl, _) = def_generics(self.index, owner_adt);
+        let gpl = def_generic_params(self.index, owner_adt);
         (0..type_params_of(gpl.as_ref()).len())
             .map(|i| {
                 explicit
@@ -275,22 +254,23 @@ impl<'a> BodyInferer<'a> {
             .collect()
     }
 
-    pub(crate) fn resolve_self_member(&self, segs: &[String]) -> Option<DefRef> {
-        if segs.first().map(String::as_str) != Some("Self") {
-            return None;
+    fn resolve_self_or_variant(&self, segs: &[String], expected: Option<&Ty>) -> Option<DefRef> {
+        if segs.first().map(String::as_str) == Some("Self")
+            && let Ty::Adt { def, .. } = self.lowering.self_ty.as_ref()?.strip_refs()
+        {
+            return match segs.len() {
+                1 => Some(*def),
+                2 => self.index.find_child(*def, &segs[1], None),
+                _ => None,
+            };
         }
-        let Ty::Adt { def, .. } = self.lowering.self_ty.as_ref()?.strip_refs() else {
-            return None;
-        };
-        match segs.len() {
-            1 => Some(*def),
-            2 => self
-                .index
-                .children_of(*def)
-                .into_iter()
-                .find(|&c| self.index.get_def(c).name == segs[1].as_str()),
-            _ => None,
+        if segs.len() == 1
+            && let Ty::Adt { def, .. } = expected?.strip_refs()
+            && self.index.get_def(*def).kind == DefKind::Enum
+        {
+            return self.index.find_child(*def, &segs[0], None);
         }
+        None
     }
 
     pub(crate) fn resolve_record_field(
@@ -299,15 +279,12 @@ impl<'a> BodyInferer<'a> {
         owner_adt: DefRef,
         adt_args: &[Ty],
         fname: &str,
-        name_range: Option<TextRange>,
+        name_range: TextRange,
     ) -> Option<Ty> {
-        let fd = self.index.children_of(target_def).into_iter().find(|&c| {
-            let d = self.index.get_def(c);
-            d.kind == DefKind::Field && d.name == fname
-        })?;
-        if let Some(nr) = name_range {
-            self.set_resolution(nr, ResolvedItem::Def(fd));
-        }
+        let fd = self
+            .index
+            .find_child(target_def, fname, Some(DefKind::Field))?;
+        self.set_resolution(name_range, ResolvedItem::Def(fd));
         let t = self.solver().field_type(owner_adt, adt_args, fd);
         Some(self.normalize(&t))
     }
@@ -412,111 +389,111 @@ impl<'a> BodyInferer<'a> {
         }
     }
 
-    fn resolve_adt_pat(
+    pub(crate) fn resolve_adt_path(
         &mut self,
         path: &ast::Path,
-        expected: &Ty,
-    ) -> Option<(DefRef, DefRef, Vec<Ty>, Option<bool>)> {
-        let ResolvedItem::Def(target_def) =
-            self.resolve_pat_path(&path_segments(path), expected)?
-        else {
-            return None;
-        };
+        expected: Option<&Ty>,
+    ) -> Option<(DefRef, DefRef, Vec<Ty>)> {
+        let segs = path_segments(path);
+        let mut target_def = self.resolve_self_or_variant(&segs, expected).or_else(|| {
+            resolve_path(self.index, &self.lowering.mod_id, &segs, Namespace::Any)
+                .into_iter()
+                .find_map(|r| match r {
+                    ResolvedItem::Def(d)
+                        if matches!(
+                            self.index.get_def(d).kind,
+                            DefKind::Struct
+                                | DefKind::Union
+                                | DefKind::Variant
+                                | DefKind::TypeAlias
+                        ) =>
+                    {
+                        Some(d)
+                    }
+                    _ => None,
+                })
+        })?;
         self.set_resolution(path.syntax().text_range(), ResolvedItem::Def(target_def));
-        let owner = self.owner_adt(target_def);
-        let args = if let Ty::Adt { def, args } = expected.strip_refs()
-            && *def == owner
+        if self.index.get_def(target_def).kind == DefKind::TypeAlias
+            && let Ty::Adt { def, .. } = self.lower_path(path)
         {
-            args.clone()
-        } else {
-            let fresh = self.fresh_adt_args(owner, &[]);
+            target_def = def;
+        }
+        let owner = self.owner_adt(target_def);
+        let explicit = self.lower_generic_args(path.segment().and_then(|s| s.generic_arg_list()));
+        let args = self.fresh_adt_args(owner, &explicit);
+        if let Some(exp) = expected {
             self.table.unify(
-                expected.strip_refs(),
+                exp.strip_refs(),
                 &Ty::Adt {
                     def: owner,
-                    args: fresh.clone(),
+                    args: args.clone(),
                 },
             );
-            fresh
-        };
-        let ref_wrap = match expected {
-            Ty::Ref { mutable, .. } => Some(*mutable),
-            _ => None,
-        };
-        Some((target_def, owner, args, ref_wrap))
+        }
+        Some((target_def, owner, args))
     }
 
-    fn wrap_ref(ty: Ty, ref_wrap: Option<bool>) -> Ty {
-        match ref_wrap {
-            Some(mutable) => Ty::Ref {
-                mutable,
+    fn wrap_like(ty: Ty, expected: &Ty) -> Ty {
+        match expected {
+            Ty::Ref { mutable, .. } => Ty::Ref {
+                mutable: *mutable,
                 inner: Box::new(ty),
             },
-            None => ty,
+            _ => ty,
         }
     }
 
     fn bind_tuple_struct_pat(&mut self, tsp: &ast::TupleStructPat, expected: &Ty) {
-        let Some((target, owner, args, ref_wrap)) =
-            tsp.path().and_then(|p| self.resolve_adt_pat(&p, expected))
-        else {
-            for sub in tsp.fields() {
-                let v = self.table.new_var();
-                self.bind_pat(&sub, &v);
-            }
-            return;
-        };
-        let field_tys = self.tuple_field_types(owner, &args, target);
+        let resolved = tsp
+            .path()
+            .and_then(|p| self.resolve_adt_path(&p, Some(expected)));
+        let field_tys = resolved
+            .as_ref()
+            .map(|&(target, owner, ref args)| self.tuple_field_types(owner, args, target))
+            .unwrap_or_default();
         for (i, sub) in tsp.fields().enumerate() {
             if matches!(sub, ast::Pat::RestPat(_)) {
                 continue;
             }
-            let fty = Self::wrap_ref(
-                field_tys
+            let fty = if resolved.is_some() {
+                let base = field_tys
                     .get(i)
                     .cloned()
-                    .unwrap_or_else(|| self.table.new_var()),
-                ref_wrap,
-            );
+                    .unwrap_or_else(|| self.table.new_var());
+                Self::wrap_like(base, expected)
+            } else {
+                self.table.new_var()
+            };
             self.bind_pat(&sub, &fty);
         }
     }
 
     fn bind_record_pat(&mut self, rp: &ast::RecordPat, expected: &Ty) {
-        let resolved = rp.path().and_then(|p| self.resolve_adt_pat(&p, expected));
+        let resolved = rp
+            .path()
+            .and_then(|p| self.resolve_adt_path(&p, Some(expected)));
         for field in rp
             .record_pat_field_list()
             .into_iter()
             .flat_map(|fl| fl.fields())
         {
             let Some(sub) = field.pat() else { continue };
-            let fty = if let Some((target, owner, ref args, ref_wrap)) = resolved {
-                let name_info = field
-                    .name_ref()
-                    .map(|nr| {
-                        (
-                            strip_raw_ident(nr.text()).to_string(),
-                            nr.syntax().text_range(),
+            let fty = if let Some((target, owner, ref args)) = resolved {
+                let base = field
+                    .field_name()
+                    .and_then(|fnm| {
+                        let raw = fnm.syntax().text().to_string();
+                        self.resolve_record_field(
+                            target,
+                            owner,
+                            args,
+                            strip_raw_ident(&raw),
+                            fnm.syntax().text_range(),
                         )
                     })
-                    .or_else(|| {
-                        if let ast::Pat::IdentPat(ip) = &sub {
-                            ip.name().map(|n| {
-                                (
-                                    strip_raw_ident(n.text()).to_string(),
-                                    n.syntax().text_range(),
-                                )
-                            })
-                        } else {
-                            None
-                        }
-                    });
-                let base = name_info
-                    .and_then(|(fname, nr)| {
-                        self.resolve_record_field(target, owner, args, &fname, Some(nr))
-                    })
                     .unwrap_or_else(|| self.table.new_var());
-                Self::wrap_ref(base, ref_wrap)
+                Self::wrap_like(base, expected)
             } else {
                 self.table.new_var()
             };
@@ -530,23 +507,14 @@ impl<'a> BodyInferer<'a> {
         adt_args: &[Ty],
         target_def: DefRef,
     ) -> Vec<Ty> {
-        let fl = match self.index.get_def(target_def).kind {
-            DefKind::Variant => self
-                .index
-                .def_node::<ast::Variant>(target_def)
-                .and_then(|v| v.field_list()),
-            DefKind::Struct => self
-                .index
-                .def_node::<ast::Struct>(target_def)
-                .and_then(|s| s.field_list()),
-            _ => None,
-        };
-        let Some(ast::FieldList::TupleFieldList(tfl)) = fl else {
+        let Some(tfl) = self
+            .index
+            .syntax_at(target_def.file_id, self.index.get_def(target_def).range)
+            .and_then(|n| n.children().find_map(ast::TupleFieldList::cast))
+        else {
             return Vec::new();
         };
-        let mut scope = LowerScope::new(self.index.def_mod_id(owner_adt));
-        let (gpl, _) = def_generics(self.index, owner_adt);
-        scope.bind_generics(&mut self.table, gpl.as_ref(), adt_args);
+        let scope = LowerScope::for_def(self.index, &mut self.table, owner_adt, adt_args);
         tfl.fields()
             .map(|f| {
                 let ty = match f.ty() {
@@ -566,19 +534,8 @@ impl<'a> BodyInferer<'a> {
         if segs.is_empty() {
             return None;
         }
-        if let Some(dref) = self.resolve_self_member(segs) {
+        if let Some(dref) = self.resolve_self_or_variant(segs, Some(expected)) {
             return Some(ResolvedItem::Def(dref));
-        }
-        if segs.len() == 1
-            && let Ty::Adt { def, .. } = expected.strip_refs()
-            && self.index.get_def(*def).kind == DefKind::Enum
-            && let Some(c) = self
-                .index
-                .children_of(*def)
-                .into_iter()
-                .find(|&c| self.index.get_def(c).name == segs[0].as_str())
-        {
-            return Some(ResolvedItem::Def(c));
         }
         resolve_path(self.index, &self.lowering.mod_id, segs, Namespace::Value)
             .into_iter()
@@ -627,12 +584,12 @@ impl<'a> BodyInferer<'a> {
                 fn_traits.contains(&Some(tb.trait_def)) && self.table.resolve_shallow(s) == resolved
             })
             .map(|(_, tb)| tb.clone())
-            .or_else(|| match &resolved {
-                Ty::Opaque { bounds, .. } => bounds
+            .or_else(|| {
+                resolved
+                    .bounds()
                     .iter()
                     .find(|tb| fn_traits.contains(&Some(tb.trait_def)))
-                    .cloned(),
-                _ => None,
+                    .cloned()
             })?;
         let (params, ret) = self.fn_sig_from_trait_bound(&bound.args, &bound.assoc_bindings);
         Some(Ty::Fn {
@@ -659,10 +616,10 @@ impl<'a> BodyInferer<'a> {
         (params, ret)
     }
 
-    pub(crate) fn resolve_callable_path(
+    pub(crate) fn resolve_value_path(
         &mut self,
         path: &ast::Path,
-    ) -> Option<(FnSig, ResolvedItem)> {
+    ) -> Option<(DefRef, Option<FnSig>)> {
         let segs = path_segments(path);
         let turbofish = self.lower_generic_args(path.segment().and_then(|s| s.generic_arg_list()));
 
@@ -670,30 +627,14 @@ impl<'a> BodyInferer<'a> {
             let recv = self.lower_path(&qual);
             if !recv.is_unknown() {
                 if let Ty::Adt { def, .. } = recv.strip_refs()
-                    && let Some(c) = self
-                        .index
-                        .children_of(*def)
-                        .into_iter()
-                        .find(|&c| self.index.get_def(c).name == last.as_str())
+                    && let Some(c) = self.index.find_child(*def, last, None)
                 {
-                    return Some((
-                        self.tuple_constructor_sig(c, &turbofish),
-                        ResolvedItem::Def(c),
-                    ));
+                    return Some((c, Some(self.tuple_constructor_sig(c, &turbofish))));
                 }
-                let mut cached = self.cached_traits.take();
-                let mod_id = self.lowering.mod_id.clone();
-                let res = self.solver().resolve_assoc_fn(
-                    &mod_id,
-                    &recv,
-                    last,
-                    &turbofish,
-                    false,
-                    &mut cached,
-                );
-                self.cached_traits = cached;
-                if let Some(mres) = res {
-                    return Some((mres.sig, ResolvedItem::Def(mres.def)));
+                if let Some(mres) = self.resolve_assoc_fn(&recv, last, &turbofish, false) {
+                    let sig =
+                        (self.index.get_def(mres.def).kind != DefKind::Const).then_some(mres.sig);
+                    return Some((mres.def, sig));
                 }
             }
         }
@@ -709,40 +650,17 @@ impl<'a> BodyInferer<'a> {
                         let sig = self
                             .solver()
                             .fn_signature(dref, self_ty, None, None, &turbofish);
-                        return Some((sig, item));
+                        return Some((dref, Some(sig)));
                     }
                     DefKind::Struct | DefKind::Variant => {
-                        return Some((self.tuple_constructor_sig(dref, &turbofish), item));
+                        return Some((dref, Some(self.tuple_constructor_sig(dref, &turbofish))));
                     }
+                    DefKind::Const | DefKind::Static => return Some((dref, None)),
                     _ => {}
                 }
             }
         }
         None
-    }
-
-    pub(crate) fn value_type_for_def(&mut self, dref: DefRef, explicit_args: &[Ty]) -> Ty {
-        match self.index.get_def(dref).kind {
-            DefKind::Const | DefKind::Static => self.solver().const_or_static_type(dref),
-            DefKind::Struct | DefKind::Variant => {
-                let owner = self.owner_adt(dref);
-                Ty::Adt {
-                    def: owner,
-                    args: self.fresh_adt_args(owner, explicit_args),
-                }
-            }
-            DefKind::Function | DefKind::Method => {
-                let sig = self
-                    .solver()
-                    .fn_signature(dref, None, None, None, explicit_args);
-                Ty::Fn {
-                    params: sig.params,
-                    ret: Box::new(sig.ret),
-                    is_closure: false,
-                }
-            }
-            _ => Ty::Unknown,
-        }
     }
 
     pub(crate) fn tuple_constructor_sig(

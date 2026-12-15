@@ -44,6 +44,14 @@ pub struct TraitBound {
 }
 
 impl TraitBound {
+    pub fn new(trait_def: DefRef, args: Vec<Ty>) -> Self {
+        Self {
+            trait_def,
+            args,
+            assoc_bindings: Vec::new(),
+        }
+    }
+
     pub fn fold(&self, f: &mut impl FnMut(&Ty) -> Ty) -> Self {
         Self {
             trait_def: self.trait_def,
@@ -111,6 +119,9 @@ impl Ty {
     pub fn is_unknown(&self) -> bool {
         matches!(self, Ty::Unknown)
     }
+    pub fn is_unresolved(&self) -> bool {
+        matches!(self, Ty::Unknown | Ty::Infer(_) | Ty::Never)
+    }
 
     pub fn strip_refs(&self) -> &Ty {
         let mut cur = self;
@@ -118,6 +129,13 @@ impl Ty {
             cur = inner;
         }
         cur
+    }
+
+    pub fn bounds(&self) -> &[TraitBound] {
+        match self {
+            Ty::RigidParam { bounds, .. } | Ty::Opaque { bounds, .. } => bounds,
+            _ => &[],
+        }
     }
 
     /// Coarse `TypeHead` matching `WorkspaceIndex::impls_by_head` (strips `&` / `&mut`).
@@ -140,6 +158,7 @@ impl Ty {
         }
     }
 
+    /// Primary `DefRef` for `textDocument/typeDefinition` (stripping refs/ptrs/slices/arrays).
     pub fn primary_def(&self) -> Option<DefRef> {
         match self {
             Ty::Adt { def, .. } => Some(*def),
@@ -151,6 +170,7 @@ impl Ty {
         }
     }
 
+    /// Map immediate child `Ty`s through `f`.
     pub fn fold(&self, f: &mut impl FnMut(&Ty) -> Ty) -> Ty {
         match self {
             Ty::Adt { def, args } => Ty::Adt {
@@ -201,6 +221,7 @@ impl Ty {
         }
     }
 
+    /// True if `f` returns true for any immediate child `Ty`.
     pub fn any_child(&self, f: &mut impl FnMut(&Ty) -> bool) -> bool {
         match self {
             Ty::Adt { args, .. } | Ty::Tuple(args) => args.iter().any(f),
@@ -231,22 +252,16 @@ impl Ty {
                 }
             }
             Ty::Primitive(p) => p.as_str().to_string(),
-            Ty::Ref {
-                mutable: false,
-                inner,
-            } => format!("&{}", inner.format(index)),
-            Ty::Ref {
-                mutable: true,
-                inner,
-            } => format!("&mut {}", inner.format(index)),
-            Ty::Ptr {
-                mutable: false,
-                inner,
-            } => format!("*const {}", inner.format(index)),
-            Ty::Ptr {
-                mutable: true,
-                inner,
-            } => format!("*mut {}", inner.format(index)),
+            Ty::Ref { mutable, inner } => format!(
+                "&{}{}",
+                if *mutable { "mut " } else { "" },
+                inner.format(index)
+            ),
+            Ty::Ptr { mutable, inner } => format!(
+                "*{} {}",
+                if *mutable { "mut" } else { "const" },
+                inner.format(index)
+            ),
             Ty::Slice(inner) => format!("[{}]", inner.format(index)),
             Ty::Array(inner) => format!("[{}; _]", inner.format(index)),
             Ty::Tuple(es) if es.is_empty() => "()".to_string(),
@@ -345,10 +360,6 @@ pub struct UnifyTable {
 }
 
 impl UnifyTable {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     fn alloc(&mut self, kind: InferVarKind) -> Ty {
         let id = self.vars.len() as u32;
         self.vars.push(InferVar::Unbound(kind));
@@ -409,31 +420,24 @@ impl UnifyTable {
         cur
     }
 
-    pub fn resolve_deep(&self, ty: &Ty) -> Ty {
-        self.resolve_deep_inner(ty, false, 0)
-    }
-
+    /// Resolve all bound variables; replace unbound int -> `i32`, float -> `f64`, general -> `Unknown`.
     pub fn resolve_with_defaults(&self, ty: &Ty) -> Ty {
-        self.resolve_deep_inner(ty, true, 0)
+        self.resolve_with_defaults_inner(ty, 0)
     }
 
-    fn resolve_deep_inner(&self, ty: &Ty, default_vars: bool, depth: u8) -> Ty {
+    fn resolve_with_defaults_inner(&self, ty: &Ty, depth: u8) -> Ty {
         if depth > 24 {
             return Ty::Unknown;
         }
         let shallow = self.resolve_shallow(ty);
         if let Ty::Infer(id) = shallow {
-            return if !default_vars {
-                Ty::Infer(id)
-            } else {
-                match self.var_kind(id) {
-                    InferVarKind::Int => Ty::Primitive(PrimTy::I32),
-                    InferVarKind::Float => Ty::Primitive(PrimTy::F64),
-                    InferVarKind::General => Ty::Unknown,
-                }
+            return match self.var_kind(id) {
+                InferVarKind::Int => Ty::Primitive(PrimTy::I32),
+                InferVarKind::Float => Ty::Primitive(PrimTy::F64),
+                InferVarKind::General => Ty::Unknown,
             };
         }
-        shallow.fold(&mut |child| self.resolve_deep_inner(child, default_vars, depth + 1))
+        shallow.fold(&mut |child| self.resolve_with_defaults_inner(child, depth + 1))
     }
 
     fn occurs(&self, id: u32, ty: &Ty, depth: u8) -> bool {
@@ -447,12 +451,24 @@ impl UnifyTable {
         }
     }
 
+    /// Lenient unification for local type inference (`Unknown` and `Never` unify with any type).
     pub fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
         self.unify_inner(a, b, false, 0)
     }
 
+    /// Strict unification for trait and inherent impl matching (requires concrete structure).
     pub fn unify_strict(&mut self, a: &Ty, b: &Ty) -> bool {
         self.unify_inner(a, b, true, 0)
+    }
+
+    pub fn unify_strict_all(&mut self, a: &[Ty], b: &[Ty]) -> bool {
+        self.unify_slice(a, b, true, 0)
+    }
+
+    fn unify_slice(&mut self, a: &[Ty], b: &[Ty], strict: bool, depth: u8) -> bool {
+        a.iter()
+            .zip(b)
+            .all(|(x, y)| self.unify_inner(x, y, strict, depth))
     }
 
     fn unify_var(&mut self, id: u32, other: Ty) -> bool {
@@ -499,10 +515,9 @@ impl UnifyTable {
             (Ty::Unknown | Ty::Never, _) | (_, Ty::Unknown | Ty::Never) => !strict,
             (Ty::Infer(id), _) => self.unify_var(*id, b),
             (_, Ty::Infer(id)) => self.unify_var(*id, a),
-            (Ty::Adt { def: d1, args: a1 }, Ty::Adt { def: d2, args: a2 }) if d1 == d2 => a1
-                .iter()
-                .zip(a2)
-                .all(|(x, y)| self.unify_inner(x, y, strict, d)),
+            (Ty::Adt { def: d1, args: a1 }, Ty::Adt { def: d2, args: a2 }) if d1 == d2 => {
+                self.unify_slice(a1, a2, strict, d)
+            }
             (Ty::Primitive(p1), Ty::Primitive(p2)) => p1 == p2,
             (
                 Ty::Ref {
@@ -517,10 +532,9 @@ impl UnifyTable {
             (Ty::Ptr { inner: i1, .. }, Ty::Ptr { inner: i2, .. })
             | (Ty::Slice(i1), Ty::Slice(i2))
             | (Ty::Array(i1), Ty::Array(i2)) => self.unify_inner(i1, i2, strict, d),
-            (Ty::Tuple(e1), Ty::Tuple(e2)) if e1.len() == e2.len() => e1
-                .iter()
-                .zip(e2)
-                .all(|(x, y)| self.unify_inner(x, y, strict, d)),
+            (Ty::Tuple(e1), Ty::Tuple(e2)) if e1.len() == e2.len() => {
+                self.unify_slice(e1, e2, strict, d)
+            }
             (
                 Ty::Fn {
                     params: p1,
@@ -533,10 +547,7 @@ impl UnifyTable {
                     is_closure: c2,
                 },
             ) if c1 == c2 && p1.len() == p2.len() => {
-                p1.iter()
-                    .zip(p2)
-                    .all(|(x, y)| self.unify_inner(x, y, strict, d))
-                    && self.unify_inner(r1, r2, strict, d)
+                self.unify_slice(p1, p2, strict, d) && self.unify_inner(r1, r2, strict, d)
             }
             (Ty::RigidParam { id: i1, .. }, Ty::RigidParam { id: i2, .. }) => i1 == i2,
             (
@@ -550,7 +561,7 @@ impl UnifyTable {
                 },
             ) if d1 == d2 => {
                 matches!((b1.first(), b2.first()), (Some(x), Some(y)) if x.trait_def == y.trait_def
-                    && x.args.iter().zip(&y.args).all(|(u, v)| self.unify_inner(u, v, strict, d)))
+                    && self.unify_slice(&x.args, &y.args, strict, d))
             }
             _ => false,
         }
