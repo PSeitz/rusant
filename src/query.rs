@@ -460,22 +460,11 @@ fn resolve_path_in_body(
     check_locals: bool,
 ) -> Option<CursorTarget> {
     let infer = infer_body_cached(index, file_id, node, body_cache)?;
-    let expr_r = full_path
-        .syntax()
-        .parent()
-        .filter(|p| p.kind() == SyntaxKind::PATH_EXPR)
-        .map(|p| p.text_range());
-    if check_locals
-        && let Some(er) = expr_r
-        && let Some(&dr) = infer.local_defs.get(&er)
-    {
+    let pr = full_path.syntax().text_range();
+    if check_locals && let Some(&dr) = infer.local_defs.get(&pr) {
         return Some(CursorTarget::local(infer, dr));
     }
-    expr_r
-        .and_then(|er| infer.resolutions.get(&er))
-        .or_else(|| infer.resolutions.get(&full_path.syntax().text_range()))
-        .cloned()
-        .map(CursorTarget::item)
+    infer.resolutions.get(&pr).cloned().map(CursorTarget::item)
 }
 
 fn resolve_self_keyword(
@@ -703,7 +692,7 @@ pub fn references(
         return dedup_locations(locs);
     }
 
-    let target = cursor_target.and_then(|ct| expand_cursor_items(index, ct, true));
+    let target = cursor_target.and_then(|ct| expand_cursor_items(index, ct));
     let is_member_target = target.as_ref().is_some_and(|set| {
         set.iter().any(|it| {
             matches!(it, ResolvedItem::Def(d)
@@ -890,7 +879,8 @@ fn token_passes_filter(tok: &SyntaxToken, filter: ReferencePreFilter) -> bool {
     if parent.kind() == SyntaxKind::TOKEN_TREE {
         return true;
     }
-    let gp_kind = parent.parent().map(|g| g.kind());
+    let gp = parent.parent();
+    let gp_kind = gp.as_ref().map(|g| g.kind());
 
     if let Some(name) = ast::Name::cast(parent.clone()) {
         return match filter {
@@ -921,9 +911,7 @@ fn token_passes_filter(tok: &SyntaxToken, filter: ReferencePreFilter) -> bool {
             if member.is_some() || gp_kind != Some(SyntaxKind::PATH_SEGMENT) {
                 return false;
             }
-            parent
-                .parent()
-                .and_then(|seg| seg.parent())
+            gp.and_then(|seg| seg.parent())
                 .and_then(ast::Path::cast)
                 .is_some_and(|fp| {
                     fp.parent_path().is_none()
@@ -942,13 +930,12 @@ fn token_passes_filter(tok: &SyntaxToken, filter: ReferencePreFilter) -> bool {
 fn expand_cursor_items(
     index: &mut WorkspaceIndex,
     target: CursorTarget,
-    skip_primitives: bool,
 ) -> Option<FxHashSet<ResolvedItem>> {
     let mut set: FxHashSet<ResolvedItem> = match target {
         CursorTarget::DefSite(dref) => [ResolvedItem::Def(dref)].into_iter().collect(),
         CursorTarget::Items(items) => items
             .into_iter()
-            .filter(|it| !skip_primitives || !matches!(it, ResolvedItem::Primitive(_)))
+            .filter(|it| !matches!(it, ResolvedItem::Primitive(_)))
             .collect(),
         CursorTarget::Local { .. } => return None,
     };
@@ -1063,7 +1050,7 @@ fn resolve_rename_target(
     match resolve_cursor(index, cur_fid, &token, &mut cache)? {
         CursorTarget::Local { .. } => Some((span, name, RenameKind::Local)),
         other => {
-            let set = expand_cursor_items(index, other, false)?;
+            let set = expand_cursor_items(index, other)?;
             let mut is_field = false;
             for it in &set {
                 let ResolvedItem::Def(dref) = *it else {
@@ -1303,19 +1290,34 @@ pub fn inlay_hints(index: &mut WorkspaceIndex, path: &Path, range: Span) -> Vec<
         .max(start_off);
     let req_range = TextRange::new(start_off.into(), end_off.into());
 
-    let bodies: Vec<SyntaxNode> = sf
-        .syntax()
-        .descendants()
-        .filter_map(|node| {
-            let body = match node.kind() {
-                SyntaxKind::FN => ast::Fn::cast(node)?.body()?.syntax().clone(),
-                SyntaxKind::CONST => ast::Const::cast(node)?.body()?.syntax().clone(),
-                SyntaxKind::STATIC => ast::Static::cast(node)?.body()?.syntax().clone(),
-                _ => return None,
-            };
-            body.text_range().intersect(req_range).map(|_| body)
-        })
-        .collect();
+    let mut bodies = Vec::new();
+    let mut walk = sf.syntax().preorder();
+    while let Some(ev) = walk.next() {
+        let WalkEvent::Enter(node) = ev else {
+            continue;
+        };
+        if node.text_range().intersect(req_range).is_none() {
+            walk.skip_subtree();
+            continue;
+        }
+        let body = match node.kind() {
+            SyntaxKind::FN => {
+                ast::Fn::cast(node).and_then(|n| n.body().map(|b| b.syntax().clone()))
+            }
+            SyntaxKind::CONST => {
+                ast::Const::cast(node).and_then(|n| n.body().map(|b| b.syntax().clone()))
+            }
+            SyntaxKind::STATIC => {
+                ast::Static::cast(node).and_then(|n| n.body().map(|b| b.syntax().clone()))
+            }
+            _ => None,
+        };
+        if let Some(b) = body
+            && b.text_range().intersect(req_range).is_some()
+        {
+            bodies.push(b);
+        }
+    }
 
     let mut hints = Vec::new();
     for body in bodies {
@@ -1328,40 +1330,30 @@ pub fn inlay_hints(index: &mut WorkspaceIndex, path: &Path, range: Span) -> Vec<
             let WalkEvent::Enter(node) = ev else {
                 continue;
             };
-            if node != body && ast::Item::can_cast(node.kind()) {
-                walk.skip_subtree();
-                continue;
-            }
-            if node.text_range().intersect(req_range).is_none() {
-                walk.skip_subtree();
-                continue;
-            }
-            if let Some(ip) = ast::IdentPat::cast(node.clone())
-                && let Some(name) = ip.name()
-                && let name_range = name.syntax().text_range()
-                && req_range.contains_range(name_range)
-                && !res.resolutions.contains_key(&name_range)
-                && ip
-                    .syntax()
-                    .ancestors()
-                    .skip(1)
-                    .find_map(|a| match a.kind() {
-                        SyntaxKind::LET_STMT => Some(ast::LetStmt::cast(a)?.ty().is_some()),
-                        SyntaxKind::PARAM => Some(ast::Param::cast(a)?.ty().is_some()),
-                        SyntaxKind::FOR_EXPR | SyntaxKind::LET_EXPR | SyntaxKind::MATCH_ARM => {
-                            Some(false)
-                        }
-                        _ => None,
-                    })
-                    != Some(true)
-                && let Some(ty) = res.types.get(&name_range)
-                && let Some(ty_str) = format_hint_type(index, ty)
+            if (node != body && ast::Item::can_cast(node.kind()))
+                || node.text_range().intersect(req_range).is_none()
             {
-                hints.push(InlayHintItem {
-                    pos: lines.pos(&src, u32::from(name_range.end())),
-                    label: format!(": {ty_str}"),
-                    padding_left: false,
-                });
+                walk.skip_subtree();
+                continue;
+            }
+            if let Some(ip) = ast::IdentPat::cast(node.clone()) {
+                let Some(name_range) = ip.name().map(|n| n.syntax().text_range()) else {
+                    continue;
+                };
+                if req_range.contains_range(name_range)
+                    && !res.resolutions.contains_key(&name_range)
+                    && !pat_has_type_annotation(&ip)
+                    && let Some(label) = res
+                        .types
+                        .get(&name_range)
+                        .and_then(|t| format_hint_type(index, t))
+                {
+                    hints.push(InlayHintItem {
+                        pos: lines.pos(&src, u32::from(name_range.end())),
+                        label: format!(": {label}"),
+                        padding_left: false,
+                    });
+                }
             } else if let Some(recv) = postfix_chain_receiver(&node)
                 && (matches!(
                     recv,
@@ -1372,20 +1364,23 @@ pub fn inlay_hints(index: &mut WorkspaceIndex, path: &Path, range: Span) -> Vec<
                         .is_some_and(|p| postfix_chain_receiver(&p).is_some())))
             {
                 let recv_range = recv.syntax().text_range();
-                if req_range.contains(recv_range.end()) {
-                    let recv_end = lines.pos(&src, u32::from(recv_range.end()));
-                    let outer_end = lines.pos(&src, u32::from(node.text_range().end()));
-                    if recv_end.line < outer_end.line
-                        && chain_lines.insert(recv_end.line)
-                        && let Some(ty) = res.types.get(&recv_range)
-                        && let Some(label) = format_hint_type(index, ty)
-                    {
-                        hints.push(InlayHintItem {
-                            pos: recv_end,
-                            label,
-                            padding_left: true,
-                        });
-                    }
+                if !req_range.contains(recv_range.end()) {
+                    continue;
+                }
+                let recv_end = lines.pos(&src, u32::from(recv_range.end()));
+                let outer_end = lines.pos(&src, u32::from(node.text_range().end()));
+                if recv_end.line < outer_end.line
+                    && chain_lines.insert(recv_end.line)
+                    && let Some(label) = res
+                        .types
+                        .get(&recv_range)
+                        .and_then(|t| format_hint_type(index, t))
+                {
+                    hints.push(InlayHintItem {
+                        pos: recv_end,
+                        label,
+                        padding_left: true,
+                    });
                 }
             }
         }
@@ -1393,6 +1388,19 @@ pub fn inlay_hints(index: &mut WorkspaceIndex, path: &Path, range: Span) -> Vec<
 
     hints.sort_by_key(|a| (a.pos.line, a.pos.col));
     hints
+}
+
+fn pat_has_type_annotation(ip: &ast::IdentPat) -> bool {
+    ip.syntax()
+        .ancestors()
+        .skip(1)
+        .find_map(|a| match a.kind() {
+            SyntaxKind::LET_STMT => Some(ast::LetStmt::cast(a)?.ty().is_some()),
+            SyntaxKind::PARAM => Some(ast::Param::cast(a)?.ty().is_some()),
+            SyntaxKind::FOR_EXPR | SyntaxKind::LET_EXPR | SyntaxKind::MATCH_ARM => Some(false),
+            _ => None,
+        })
+        == Some(true)
 }
 
 fn postfix_chain_receiver(node: &SyntaxNode) -> Option<ast::Expr> {

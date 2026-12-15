@@ -499,13 +499,14 @@ impl<'a> Collector<'a> {
                 let name = SmolStr::new(strip_raw_ident(n.text()));
                 if let Some(list) = m.item_list() {
                     self.push_item_def(DefKind::Module, m);
+                    let prev = self.cur_mod_idx;
                     self.mod_path.push(name);
                     self.sync_mod_idx();
                     for sub in list.items() {
                         self.collect_item(&sub);
                     }
                     self.mod_path.pop();
-                    self.sync_mod_idx();
+                    self.cur_mod_idx = prev;
                 } else {
                     self.out.mod_decls.push(ModDecl {
                         mod_idx: self.cur_mod_idx,

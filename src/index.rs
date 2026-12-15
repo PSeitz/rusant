@@ -590,11 +590,8 @@ impl WorkspaceIndex {
     }
 
     pub fn close_file(&mut self, path: &Path) {
-        let canon = canonicalize_or_keep(path);
-        self.open_buffers.remove(&canon);
-        if let Ok(t) = fs::read_to_string(&canon) {
-            self.reindex_file(&canon, &t);
-        }
+        self.open_buffers.remove(&canonicalize_or_keep(path));
+        self.reload_from_disk(path);
     }
 
     pub fn reload_from_disk(&mut self, path: &Path) {
@@ -702,9 +699,11 @@ impl WorkspaceIndex {
             }
         }
 
-        if let Some(cid) = file.crate_id {
+        if let Some(cid) = file.crate_id
+            && file.mod_path.is_empty()
+        {
             for ec in &file.summary.extern_crates {
-                if file.sub_mod(ec.mod_idx).path.is_empty() {
+                if ec.mod_idx == 0 {
                     let local = ec.alias.as_ref().unwrap_or(&ec.name);
                     self.crates[cid]
                         .extern_crates

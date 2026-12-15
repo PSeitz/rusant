@@ -164,17 +164,11 @@ impl<'a> Solver<'a> {
                 );
             }
         }
-        for (subj, bs) in generic_bounds(gpl, wc) {
-            if let BoundSubject::Param(name) = subj
-                && scope.params.contains_key(&name)
+        for (subj, tb) in self.lower_generic_bounds(scope, gpl, wc) {
+            if let Ty::RigidParam { name, .. } = subj
+                && let Some(Ty::RigidParam { bounds, .. }) = scope.params.get_mut(&name)
             {
-                let lowered: Vec<TraitBound> = bs
-                    .iter()
-                    .filter_map(|b| self.lower_trait_bound(scope, b, 0))
-                    .collect();
-                if let Some(Ty::RigidParam { bounds, .. }) = scope.params.get_mut(&name) {
-                    bounds.extend(lowered);
-                }
+                bounds.push(tb);
             }
         }
     }

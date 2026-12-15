@@ -256,12 +256,16 @@ impl ExternalCrateCatalog {
             if let Some(pv) = path {
                 let resolved = crate_dir.join(pv);
                 if resolved.is_dir() {
-                    for ident in [alias_ident, package_ident] {
+                    if alias_ident != package_ident {
                         self.sources
-                            .entry(ident)
+                            .entry(alias_ident)
                             .or_default()
                             .push(CrateSource::Path(resolved.clone()));
                     }
+                    self.sources
+                        .entry(package_ident)
+                        .or_default()
+                        .push(CrateSource::Path(resolved));
                 }
             }
         }

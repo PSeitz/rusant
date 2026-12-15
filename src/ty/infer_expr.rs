@@ -319,7 +319,7 @@ impl<'a> BodyInferer<'a> {
         let Some(path) = pe.path() else {
             return Ty::Unknown;
         };
-        let pr = pe.syntax().text_range();
+        let pr = path.syntax().text_range();
         if let Some(nr) = path.as_single_name_ref()
             && let Some((ty, dr)) = self.lookup_local(strip_raw_ident(nr.text()))
         {
@@ -373,7 +373,7 @@ impl<'a> BodyInferer<'a> {
                 .is_some_and(|nr| self.lookup_local(strip_raw_ident(nr.text())).is_some())
             && let Some((d, Some(sig))) = self.resolve_value_path(&path)
         {
-            self.set_resolution(pe.syntax().text_range(), ResolvedItem::Def(d));
+            self.set_resolution(path.syntax().text_range(), ResolvedItem::Def(d));
             return self.finish_call(&sig, ce.arg_list(), expected);
         }
         let norm_callee = self.infer_expr(&callee, None);

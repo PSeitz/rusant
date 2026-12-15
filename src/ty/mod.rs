@@ -475,21 +475,15 @@ impl UnifyTable {
         let k1 = self.var_kind(id);
         if let Ty::Infer(id2) = other {
             let k2 = self.var_kind(id2);
-            return match (k1, k2) {
-                (_, InferVarKind::General) => {
-                    self.bind(id2, Ty::Infer(id));
-                    true
-                }
-                (InferVarKind::General, _) => {
-                    self.bind(id, other);
-                    true
-                }
-                _ if k1 == k2 => {
-                    self.bind(id, other);
-                    true
-                }
-                _ => false,
-            };
+            if k2 == InferVarKind::General {
+                self.bind(id2, Ty::Infer(id));
+                return true;
+            }
+            if k1 == InferVarKind::General || k1 == k2 {
+                self.bind(id, other);
+                return true;
+            }
+            return false;
         }
         let ok = match k1 {
             InferVarKind::General => true,

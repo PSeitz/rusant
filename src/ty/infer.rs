@@ -1,5 +1,5 @@
 use ra_ap_syntax::ast::{self, HasGenericArgs, HasGenericParams, HasName};
-use ra_ap_syntax::{AstNode, SyntaxKind, SyntaxNode, TextRange, TextSize};
+use ra_ap_syntax::{AstNode, SyntaxNode, TextRange, TextSize};
 use rustc_hash::FxHashMap;
 
 use crate::index::{DefRef, FileId, WorkspaceIndex};
@@ -34,22 +34,29 @@ pub fn infer_body(
     target_node: &SyntaxNode,
 ) -> Option<InferResult> {
     let mod_id = index.enclosing_mod_id(file_id, target_node);
-    let body_owner = target_node.ancestors().find(|a| {
-        matches!(
-            a.kind(),
-            SyntaxKind::FN | SyntaxKind::CONST | SyntaxKind::STATIC
-        )
-    })?;
+    let body_owner = target_node
+        .ancestors()
+        .filter_map(ast::Item::cast)
+        .find(|i| {
+            matches!(
+                i,
+                ast::Item::Fn(_) | ast::Item::Const(_) | ast::Item::Static(_)
+            )
+        })?;
     let container = target_node
         .ancestors()
-        .find(|a| matches!(a.kind(), SyntaxKind::IMPL | SyntaxKind::TRAIT));
+        .filter_map(ast::Item::cast)
+        .find(|i| matches!(i, ast::Item::Impl(_) | ast::Item::Trait(_)));
 
     let mut table = UnifyTable::default();
     let mut lowering = LowerScope::new(mod_id.clone());
     let mut next_rigid = 0u32;
     let mut s = Solver::new(index, &mut table);
 
-    if let Some(has_gp) = container.clone().and_then(ast::AnyHasGenericParams::cast) {
+    if let Some(has_gp) = container
+        .as_ref()
+        .and_then(|c| ast::AnyHasGenericParams::cast(c.syntax().clone()))
+    {
         s.add_rigid_generics(
             &mut lowering,
             has_gp.generic_param_list().as_ref(),
@@ -57,92 +64,98 @@ pub fn infer_body(
             &mut next_rigid,
         );
     }
-    if let Some(sty) = container
-        .clone()
-        .and_then(ast::Impl::cast)
-        .and_then(|i| i.self_ty())
-    {
-        lowering.self_ty = Some(s.lower_ty(&lowering, &sty));
-    } else if let Some(tr) = container.and_then(ast::Trait::cast)
-        && let Some(tdef) =
-            s.index
-                .def_at_range(file_id, tr.syntax().text_range(), Some(DefKind::Trait))
-    {
-        let trait_args: Vec<Ty> = type_params_of(tr.generic_param_list().as_ref())
-            .into_iter()
-            .filter_map(|tp| {
-                tp.name()
-                    .and_then(|n| lowering.params.get(strip_raw_ident(n.text())).cloned())
-            })
-            .collect();
-        let self_id = next_rigid;
-        next_rigid += 1;
-        lowering.trait_context = Some((tdef, trait_args.clone()));
-        lowering.self_ty = Some(Ty::RigidParam {
-            id: self_id,
-            name: "Self".into(),
-            bounds: vec![TraitBound::new(tdef, trait_args)],
-        });
+    match container {
+        Some(ast::Item::Impl(imp)) => {
+            lowering.self_ty = imp.self_ty().map(|sty| s.lower_ty(&lowering, &sty));
+        }
+        Some(ast::Item::Trait(tr)) => {
+            if let Some(tdef) =
+                s.index
+                    .def_at_range(file_id, tr.syntax().text_range(), Some(DefKind::Trait))
+            {
+                let trait_args: Vec<Ty> = type_params_of(tr.generic_param_list().as_ref())
+                    .into_iter()
+                    .filter_map(|tp| {
+                        tp.name()
+                            .and_then(|n| lowering.params.get(strip_raw_ident(n.text())).cloned())
+                    })
+                    .collect();
+                let self_id = next_rigid;
+                next_rigid += 1;
+                lowering.trait_context = Some((tdef, trait_args.clone()));
+                lowering.self_ty = Some(Ty::RigidParam {
+                    id: self_id,
+                    name: "Self".into(),
+                    bounds: vec![TraitBound::new(tdef, trait_args)],
+                });
+            }
+        }
+        _ => {}
     }
 
-    let mut inferer = if let Some(func) = ast::Fn::cast(body_owner.clone()) {
-        s.add_rigid_generics(
-            &mut lowering,
-            func.generic_param_list().as_ref(),
-            func.where_clause().as_ref(),
-            &mut next_rigid,
-        );
-        let ret_ty = func
-            .ret_type()
-            .and_then(|r| r.ty())
-            .map_or_else(Ty::unit, |t| s.lower_ty(&lowering, &t));
-        let mut inferer = BodyInferer::new(index, table, lowering, ret_ty);
-        if let Some(pl) = func.param_list() {
-            if let Some(sp) = pl.self_param() {
-                let base = inferer.lowering.self_ty.clone().unwrap_or(Ty::Unknown);
-                let sp_ty = if let Some(t) = sp.ty() {
-                    inferer.lower_ty(&t)
-                } else if sp.amp_token().is_some() {
-                    Ty::Ref {
-                        mutable: sp.mut_token().is_some(),
-                        inner: Box::new(base),
+    let mut inferer = match body_owner {
+        ast::Item::Fn(func) => {
+            s.add_rigid_generics(
+                &mut lowering,
+                func.generic_param_list().as_ref(),
+                func.where_clause().as_ref(),
+                &mut next_rigid,
+            );
+            let ret_ty = func
+                .ret_type()
+                .and_then(|r| r.ty())
+                .map_or_else(Ty::unit, |t| s.lower_ty(&lowering, &t));
+            let mut inferer = BodyInferer::new(index, table, lowering, ret_ty);
+            if let Some(pl) = func.param_list() {
+                if let Some(sp) = pl.self_param() {
+                    let base = inferer.lowering.self_ty.clone().unwrap_or(Ty::Unknown);
+                    let sp_ty = if let Some(t) = sp.ty() {
+                        inferer.lower_ty(&t)
+                    } else if sp.amp_token().is_some() {
+                        Ty::Ref {
+                            mutable: sp.mut_token().is_some(),
+                            inner: Box::new(base),
+                        }
+                    } else {
+                        base
+                    };
+                    let range = sp
+                        .name()
+                        .map_or_else(|| sp.syntax().text_range(), |n| n.syntax().text_range());
+                    inferer.bind_local("self".into(), sp_ty, range);
+                }
+                for param in pl.params() {
+                    let pty = match param.ty() {
+                        Some(t) => inferer.lower_ty(&t),
+                        None => inferer.table.new_var(),
+                    };
+                    if let Some(pat) = param.pat() {
+                        inferer.bind_pat(&pat, &pty);
                     }
-                } else {
-                    base
-                };
-                let range = sp
-                    .name()
-                    .map_or_else(|| sp.syntax().text_range(), |n| n.syntax().text_range());
-                inferer.bind_local("self".into(), sp_ty, range);
-            }
-            for param in pl.params() {
-                let pty = match param.ty() {
-                    Some(t) => inferer.lower_ty(&t),
-                    None => inferer.table.new_var(),
-                };
-                if let Some(pat) = param.pat() {
-                    inferer.bind_pat(&pat, &pty);
                 }
             }
+            if let Some(body) = func.body() {
+                let exp = inferer.return_ty.clone();
+                inferer.infer_block(&body, Some(&exp));
+            }
+            inferer
         }
-        if let Some(body) = func.body() {
-            let exp = inferer.return_ty.clone();
-            inferer.infer_block(&body, Some(&exp));
+        other => {
+            let (ty_node, body) = match other {
+                ast::Item::Const(c) => (c.ty(), c.body()),
+                ast::Item::Static(st) => (st.ty(), st.body()),
+                _ => return None,
+            };
+            let expected = match ty_node {
+                Some(t) => s.lower_ty(&lowering, &t),
+                None => s.table.new_var(),
+            };
+            let mut inferer = BodyInferer::new(index, table, lowering, expected.clone());
+            if let Some(body) = body {
+                inferer.infer_expr(&body, Some(&expected));
+            }
+            inferer
         }
-        inferer
-    } else {
-        let (ty_node, body) = ast::Const::cast(body_owner.clone())
-            .map(|c| (c.ty(), c.body()))
-            .or_else(|| ast::Static::cast(body_owner).map(|st| (st.ty(), st.body())))?;
-        let expected = match ty_node {
-            Some(t) => s.lower_ty(&lowering, &t),
-            None => s.table.new_var(),
-        };
-        let mut inferer = BodyInferer::new(index, table, lowering, expected.clone());
-        if let Some(body) = body {
-            inferer.infer_expr(&body, Some(&expected));
-        }
-        inferer
     };
     let mut s = Solver::new(inferer.index, &mut inferer.table);
     for ty in inferer.result.types.values_mut() {
