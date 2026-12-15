@@ -20,15 +20,15 @@ It's opinionated, since I have very good opinions:
 
 Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`7e8ddb7e1`, 35 crates, 703 `.rs` files) on Apple M4 Max (64 GiB RAM), comparing `rusant 0.2.0` against `rust-analyzer 0.3.2929-standalone` over stdio LSP.
 
-| Metric | `rusant` | `rust-analyzer` |
+| | `rusant` | `rust-analyzer` |
 | --- | ---: | ---: |
-| **Cold startup** — first cross-crate `definition` (no `target/`) | **0.58 s** | **12.1 s** |
-| **Cold startup** — background indexing / check done | **0.58 s** | **110.1 s** |
-| **Warm reopen** — first cross-crate `definition` (`target/` built) | **0.58 s** | **10.8 s** |
-| **Warm queries** — `definition` / `hover` / `references` / `symbol` | **4.7 / 4.5 / 13.0 / 0.54 ms** | **0.17 / 0.36 / 6.0 / 3.7 ms** |
-| **Memory** — steady-state RSS (cold / warm reopen) | **50.8 / 50.8 MiB** | **3.77 / 4.87 GiB** |
-| **Memory** — peak startup RSS (server + children) | **50.8 MiB** | **7.42 GiB** |
-| **Disk** — written to `target/` | **0 MiB** | **2.74 GiB** |
+| Cold startup | **0.58 s** | **12.1 s** (110.1 s full) |
+| Warm startup | **0.58 s** | **10.8 s** |
+| Warm `definition` / `hover` | **4.7 / 4.5 ms** | **0.17 / 0.36 ms** |
+| Warm `references` / `symbol` | **13.0 / 0.54 ms** | **6.0 / 3.7 ms** |
+| Memory (steady) | **50.8 MiB** | **3.77–4.87 GiB** |
+| Memory (peak) | **50.8 MiB** | **7.42 GiB** |
+| Disk (`target/`) | **0 MiB** | **2.74 GiB** |
 
 ## Supported LSP features
 
