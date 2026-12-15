@@ -18,15 +18,15 @@ It's opinionated, since I have very good opinions:
 
 ## `rusant` vs `rust-analyzer`
 
-Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`7e8ddb7e1`, 35 crates, 703 `.rs` files) on Apple M4 Max (64 GiB RAM), comparing `rusant 0.2.0` against `rust-analyzer 0.3.2929-standalone` over stdio LSP.
+Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`943b3177f`, 35 crates, 699 `.rs` files) on Apple M4 Max (64 GiB RAM), comparing `rusant 0.3.0` against `rust-analyzer 0.3.3154-standalone` (`2026-12-14`) over stdio LSP.
 
 | | `rusant` | `rust-analyzer` |
 | --- | ---: | ---: |
-| Cold startup | 0.58 s | 12.1 s |
-| Warm startup | 0.58 s | 10.8 s |
-| Warm `references` / `symbol` | 13.0 / 0.54 ms | 6.0 / 3.7 ms |
-| Memory | 50.8 MiB | 3.77–4.87 GiB |
-| Disk (`target/`) | 0 MiB | 2.74 GiB |
+| Cold startup | 0.69 s | 12.3 s |
+| Warm startup | 0.42 s | 9.2 s |
+| Warm `references` / `symbol` | 13.4 / 0.56 ms | 6.2 / 3.6 ms |
+| Memory | 55.6 MiB | 3.94–5.24 GiB |
+| Disk (`target/`) | 0 MiB | 2.73 GiB |
 
 ## Supported LSP features
 
@@ -106,7 +106,7 @@ language-servers = ["rusant"]
 Download `rusant-<version>.vsix` from [GitHub Releases](https://github.com/PSeitz/rusant/releases) and install it:
 
 ```sh
-code --install-extension rusant-0.2.0.vsix
+code --install-extension rusant-0.3.0.vsix
 ```
 
 Or build the `.vsix` locally from `editors/vscode`:
@@ -115,7 +115,7 @@ Or build the `.vsix` locally from `editors/vscode`:
 cd editors/vscode
 npm install
 npm run package
-code --install-extension rusant-0.2.0.vsix
+code --install-extension rusant-0.3.0.vsix
 ```
 
 Disable `rust-analyzer` in workspaces where you use `rusant` to avoid duplicate navigation results.
