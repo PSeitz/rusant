@@ -12,7 +12,7 @@ pub struct Pos {
     pub col: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Span {
     pub start: Pos,
     pub end: Pos,
@@ -199,13 +199,6 @@ pub struct ModDecl {
 }
 
 #[derive(Debug, Clone)]
-pub struct ExternCrate {
-    pub name: SmolStr,
-    pub alias: Option<SmolStr>,
-    pub mod_idx: u16,
-}
-
-#[derive(Debug, Clone)]
 pub struct AssocBound {
     pub owner_trait_idx: u32,
     pub assoc_name: SmolStr,
@@ -218,9 +211,14 @@ pub struct FileSummary {
     pub defs: Vec<Def>,
     pub impls: Vec<ImplBlock>,
     pub uses: Vec<UseImport>,
+}
+
+/// One-shot registration tables produced by `parse_file` and consumed during indexing.
+#[derive(Debug, Default)]
+pub struct FileRegistration {
     pub mod_decls: Vec<ModDecl>,
-    pub extern_crates: Vec<ExternCrate>,
     pub assoc_bounds: Vec<AssocBound>,
+    pub root_extern_crates: Vec<(SmolStr, SmolStr)>,
 }
 
 impl FileSummary {
@@ -268,22 +266,23 @@ pub fn is_valid_rust_ident(s: &str) -> bool {
     lexed.len() == 1 && lexed.kind(0) == SyntaxKind::IDENT && lexed.errors().next().is_none()
 }
 
-pub fn parse_file(src: &str) -> FileSummary {
+pub fn parse_file(src: &str) -> (FileSummary, FileRegistration) {
     let tree = parse_source_file(src);
     let mut c = Collector {
         src,
         lines: LineIndex::new(src),
         mod_path: Vec::new(),
         cur_mod_idx: 0,
-        out: FileSummary::default(),
+        summary: FileSummary::default(),
+        reg: FileRegistration::default(),
     };
     for item in tree.items() {
         c.collect_item(&item);
     }
-    c.out.defs.shrink_to_fit();
-    c.out.impls.shrink_to_fit();
-    c.out.uses.shrink_to_fit();
-    c.out
+    c.summary.defs.shrink_to_fit();
+    c.summary.impls.shrink_to_fit();
+    c.summary.uses.shrink_to_fit();
+    (c.summary, c.reg)
 }
 
 struct Collector<'a> {
@@ -291,26 +290,11 @@ struct Collector<'a> {
     lines: LineIndex,
     mod_path: Vec<SmolStr>,
     cur_mod_idx: u16,
-    out: FileSummary,
+    summary: FileSummary,
+    reg: FileRegistration,
 }
 
 impl<'a> Collector<'a> {
-    fn sync_mod_idx(&mut self) {
-        if self.mod_path.is_empty() {
-            self.cur_mod_idx = 0;
-        } else if let Some(pos) = self
-            .out
-            .inline_mods
-            .iter()
-            .position(|p| *p == self.mod_path)
-        {
-            self.cur_mod_idx = (pos + 1) as u16;
-        } else {
-            self.out.inline_mods.push(self.mod_path.clone());
-            self.cur_mod_idx = self.out.inline_mods.len() as u16;
-        }
-    }
-
     fn push_def(
         &mut self,
         name: SmolStr,
@@ -320,8 +304,8 @@ impl<'a> Collector<'a> {
         name_range: TextRange,
         owner: DefOwner,
     ) -> u32 {
-        let idx = self.out.defs.len() as u32;
-        self.out.defs.push(Def {
+        let idx = self.summary.defs.len() as u32;
+        self.summary.defs.push(Def {
             name,
             kind,
             is_pub,
@@ -334,7 +318,7 @@ impl<'a> Collector<'a> {
         idx
     }
 
-    fn push_named_def(
+    fn push_named(
         &mut self,
         kind: DefKind,
         is_pub: bool,
@@ -343,9 +327,8 @@ impl<'a> Collector<'a> {
         owner: DefOwner,
     ) -> Option<u32> {
         let n = name?;
-        let s = SmolStr::new(strip_raw_ident(n.text()));
         Some(self.push_def(
-            s,
+            SmolStr::new(strip_raw_ident(n.text())),
             kind,
             is_pub,
             node.text_range(),
@@ -354,12 +337,12 @@ impl<'a> Collector<'a> {
         ))
     }
 
-    fn push_item_def<N: AstNode + HasName + HasVisibility>(
+    fn push_item<N: AstNode + HasName + HasVisibility>(
         &mut self,
         kind: DefKind,
         node: &N,
     ) -> Option<u32> {
-        self.push_named_def(
+        self.push_named(
             kind,
             node.visibility().is_some(),
             node.name(),
@@ -368,15 +351,10 @@ impl<'a> Collector<'a> {
         )
     }
 
-    fn push_named_fields(
-        &mut self,
-        fields: ast::RecordFieldList,
-        parent: u32,
-        force_pub: Option<bool>,
-    ) {
+    fn push_fields(&mut self, fields: ast::RecordFieldList, parent: u32, force_pub: Option<bool>) {
         for f in fields.fields() {
             let is_pub = force_pub.unwrap_or_else(|| f.visibility().is_some());
-            self.push_named_def(
+            self.push_named(
                 DefKind::Field,
                 is_pub,
                 f.name(),
@@ -388,10 +366,9 @@ impl<'a> Collector<'a> {
 
     fn collect_in_body(&mut self, node: &SyntaxNode) {
         for child in node.children() {
-            if let Some(item) = ast::Item::cast(child.clone()) {
-                self.collect_item(&item);
-            } else {
-                self.collect_in_body(&child);
+            match ast::Item::cast(child.clone()) {
+                Some(item) => self.collect_item(&item),
+                None => self.collect_in_body(&child),
             }
         }
     }
@@ -399,13 +376,11 @@ impl<'a> Collector<'a> {
     fn collect_item(&mut self, item: &ast::Item) {
         match item {
             ast::Item::Struct(s) => {
-                let Some(idx) = self.push_item_def(DefKind::Struct, s) else {
+                let Some(idx) = self.push_item(DefKind::Struct, s) else {
                     return;
                 };
                 match s.field_list() {
-                    Some(ast::FieldList::RecordFieldList(fs)) => {
-                        self.push_named_fields(fs, idx, None)
-                    }
+                    Some(ast::FieldList::RecordFieldList(fs)) => self.push_fields(fs, idx, None),
                     Some(ast::FieldList::TupleFieldList(fs)) => {
                         for (fi, f) in fs.fields().enumerate() {
                             let r = f.syntax().text_range();
@@ -424,53 +399,44 @@ impl<'a> Collector<'a> {
             }
             ast::Item::Enum(e) => {
                 let is_pub = e.visibility().is_some();
-                let Some(eidx) = self.push_item_def(DefKind::Enum, e) else {
+                let Some(eidx) = self.push_item(DefKind::Enum, e) else {
                     return;
                 };
                 for v in e.variant_list().into_iter().flat_map(|vl| vl.variants()) {
-                    let Some(vidx) = self.push_named_def(
+                    if let Some(vidx) = self.push_named(
                         DefKind::Variant,
                         is_pub,
                         v.name(),
                         v.syntax(),
                         DefOwner::Def(eidx),
-                    ) else {
-                        continue;
-                    };
-                    if let Some(ast::FieldList::RecordFieldList(fs)) = v.field_list() {
-                        self.push_named_fields(fs, vidx, Some(is_pub));
+                    ) && let Some(ast::FieldList::RecordFieldList(fs)) = v.field_list()
+                    {
+                        self.push_fields(fs, vidx, Some(is_pub));
                     }
                 }
             }
             ast::Item::Union(u) => {
-                if let Some(idx) = self.push_item_def(DefKind::Union, u)
+                if let Some(idx) = self.push_item(DefKind::Union, u)
                     && let Some(fs) = u.record_field_list()
                 {
-                    self.push_named_fields(fs, idx, None);
+                    self.push_fields(fs, idx, None);
                 }
             }
             ast::Item::Trait(t) => {
-                let Some(tidx) = self.push_item_def(DefKind::Trait, t) else {
+                let Some(tidx) = self.push_item(DefKind::Trait, t) else {
                     return;
                 };
-                for a in t
-                    .assoc_item_list()
-                    .into_iter()
-                    .flat_map(|al| al.assoc_items())
-                {
-                    self.collect_assoc(&a, true, DefOwner::Def(tidx));
-                }
+                self.collect_assocs(t.assoc_item_list(), true, DefOwner::Def(tidx));
                 for (assoc_name, bounds) in trait_assoc_bound_lists(t) {
-                    for b in bounds.bounds() {
-                        if let Some(short) =
-                            b.ty().and_then(|t| ast_type_head(&t, &[]).short_name())
-                        {
-                            self.out.assoc_bounds.push(AssocBound {
-                                owner_trait_idx: tidx,
-                                assoc_name: assoc_name.clone(),
-                                bound_trait_short: short,
-                            });
-                        }
+                    for short in bounds
+                        .bounds()
+                        .filter_map(|b| ast_type_head(&b.ty()?, &[]).short_name())
+                    {
+                        self.reg.assoc_bounds.push(AssocBound {
+                            owner_trait_idx: tidx,
+                            assoc_name: assoc_name.clone(),
+                            bound_trait_short: short,
+                        });
                     }
                 }
             }
@@ -480,20 +446,17 @@ impl<'a> Collector<'a> {
                     .into_iter()
                     .filter_map(|tp| tp.name().map(|n| SmolStr::new(strip_raw_ident(n.text()))))
                     .collect();
-                let self_head = ast_type_head(&self_ty, &tps);
                 let trait_short = imp
                     .trait_()
                     .and_then(|t| ast_type_head(&t, &[]).short_name());
-                let impl_idx = self.out.impls.len() as u32;
-                for a in imp
-                    .assoc_item_list()
-                    .into_iter()
-                    .flat_map(|al| al.assoc_items())
-                {
-                    self.collect_assoc(&a, trait_short.is_some(), DefOwner::Impl(impl_idx));
-                }
-                self.out.impls.push(ImplBlock {
-                    self_head,
+                let impl_idx = self.summary.impls.len() as u32;
+                self.collect_assocs(
+                    imp.assoc_item_list(),
+                    trait_short.is_some(),
+                    DefOwner::Impl(impl_idx),
+                );
+                self.summary.impls.push(ImplBlock {
+                    self_head: ast_type_head(&self_ty, &tps),
                     trait_short,
                     mod_idx: self.cur_mod_idx,
                     range: imp.syntax().text_range(),
@@ -501,28 +464,20 @@ impl<'a> Collector<'a> {
                 });
             }
             ast::Item::Fn(f) => {
-                self.push_item_def(DefKind::Function, f);
+                self.push_item(DefKind::Function, f);
                 if let Some(b) = f.body() {
                     self.collect_in_body(b.syntax());
                 }
             }
-            ast::Item::TypeAlias(n) => {
-                self.push_item_def(DefKind::TypeAlias, n);
-            }
-            ast::Item::Const(n) => {
-                self.push_item_def(DefKind::Const, n);
-            }
-            ast::Item::Static(n) => {
-                self.push_item_def(DefKind::Static, n);
-            }
-            ast::Item::MacroDef(n) => {
-                self.push_item_def(DefKind::Macro, n);
-            }
+            ast::Item::TypeAlias(n) => _ = self.push_item(DefKind::TypeAlias, n),
+            ast::Item::Const(n) => _ = self.push_item(DefKind::Const, n),
+            ast::Item::Static(n) => _ = self.push_item(DefKind::Static, n),
+            ast::Item::MacroDef(n) => _ = self.push_item(DefKind::Macro, n),
             ast::Item::MacroRules(m) => {
                 let is_pub = m
                     .attrs()
                     .any(|a| a.simple_name().as_deref() == Some("macro_export"));
-                self.push_named_def(
+                self.push_named(
                     DefKind::Macro,
                     is_pub,
                     m.name(),
@@ -534,17 +489,24 @@ impl<'a> Collector<'a> {
                 let Some(n) = m.name() else { return };
                 let name = SmolStr::new(strip_raw_ident(n.text()));
                 if let Some(list) = m.item_list() {
-                    self.push_item_def(DefKind::Module, m);
+                    self.push_item(DefKind::Module, m);
                     let prev = self.cur_mod_idx;
                     self.mod_path.push(name);
-                    self.sync_mod_idx();
-                    for sub in list.items() {
-                        self.collect_item(&sub);
-                    }
+                    let pos = self
+                        .summary
+                        .inline_mods
+                        .iter()
+                        .position(|p| *p == self.mod_path)
+                        .unwrap_or_else(|| {
+                            self.summary.inline_mods.push(self.mod_path.clone());
+                            self.summary.inline_mods.len() - 1
+                        });
+                    self.cur_mod_idx = (pos + 1) as u16;
+                    list.items().for_each(|sub| self.collect_item(&sub));
                     self.mod_path.pop();
                     self.cur_mod_idx = prev;
                 } else {
-                    self.out.mod_decls.push(ModDecl {
+                    self.reg.mod_decls.push(ModDecl {
                         mod_idx: self.cur_mod_idx,
                         name,
                         path_attr: extract_path_attr(m),
@@ -559,20 +521,20 @@ impl<'a> Collector<'a> {
                         self.cur_mod_idx,
                         u.visibility().is_some(),
                         &mut Vec::new(),
-                        &mut self.out.uses,
+                        &mut self.summary.uses,
                     );
                 }
             }
             ast::Item::ExternCrate(ec) => {
-                if let Some(nr) = ec.name_ref() {
-                    self.out.extern_crates.push(ExternCrate {
-                        mod_idx: self.cur_mod_idx,
-                        name: SmolStr::new(strip_raw_ident(nr.text())),
-                        alias: ec
-                            .rename()
-                            .and_then(|r| r.name())
-                            .map(|n| SmolStr::new(strip_raw_ident(n.text()))),
-                    });
+                if self.cur_mod_idx == 0
+                    && let Some(nr) = ec.name_ref()
+                {
+                    let name = SmolStr::new(strip_raw_ident(nr.text()));
+                    let local = ec
+                        .rename()
+                        .and_then(|r| r.name())
+                        .map_or_else(|| name.clone(), |n| SmolStr::new(strip_raw_ident(n.text())));
+                    self.reg.root_extern_crates.push((local, name));
                 }
             }
             ast::Item::ExternBlock(eb) => {
@@ -582,12 +544,8 @@ impl<'a> Collector<'a> {
                     .flat_map(|l| l.extern_items())
                 {
                     match ext {
-                        ast::ExternItem::Fn(f) => {
-                            self.push_item_def(DefKind::Function, &f);
-                        }
-                        ast::ExternItem::Static(st) => {
-                            self.push_item_def(DefKind::Static, &st);
-                        }
+                        ast::ExternItem::Fn(f) => _ = self.push_item(DefKind::Function, &f),
+                        ast::ExternItem::Static(st) => _ = self.push_item(DefKind::Static, &st),
                         _ => {}
                     }
                 }
@@ -596,33 +554,34 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn collect_assoc(&mut self, assoc: &ast::AssocItem, in_trait: bool, owner: DefOwner) {
-        let (kind, vis, name, node, has_self) = match assoc {
-            ast::AssocItem::Fn(f) => (
-                DefKind::Method,
-                f.visibility().is_some(),
-                f.name(),
-                f.syntax(),
-                f.param_list().is_some_and(|pl| pl.self_param().is_some()),
-            ),
-            ast::AssocItem::TypeAlias(ta) => (
-                DefKind::TypeAlias,
-                ta.visibility().is_some(),
-                ta.name(),
-                ta.syntax(),
-                false,
-            ),
-            ast::AssocItem::Const(c) => (
-                DefKind::Const,
-                c.visibility().is_some(),
-                c.name(),
-                c.syntax(),
-                false,
-            ),
-            ast::AssocItem::MacroCall(_) => return,
-        };
-        if let Some(idx) = self.push_named_def(kind, vis || in_trait, name, node, owner) {
-            self.out.defs[idx as usize].has_self = has_self;
+    fn collect_assocs(
+        &mut self,
+        list: Option<ast::AssocItemList>,
+        in_trait: bool,
+        owner: DefOwner,
+    ) {
+        for assoc in list.into_iter().flat_map(|al| al.assoc_items()) {
+            let (kind, vis, name, has_self) = match &assoc {
+                ast::AssocItem::Fn(f) => (
+                    DefKind::Method,
+                    f.visibility().is_some(),
+                    f.name(),
+                    f.param_list().is_some_and(|pl| pl.self_param().is_some()),
+                ),
+                ast::AssocItem::TypeAlias(ta) => (
+                    DefKind::TypeAlias,
+                    ta.visibility().is_some(),
+                    ta.name(),
+                    false,
+                ),
+                ast::AssocItem::Const(c) => {
+                    (DefKind::Const, c.visibility().is_some(), c.name(), false)
+                }
+                ast::AssocItem::MacroCall(_) => continue,
+            };
+            if let Some(idx) = self.push_named(kind, vis || in_trait, name, assoc.syntax(), owner) {
+                self.summary.defs[idx as usize].has_self = has_self;
+            }
         }
     }
 }
@@ -671,18 +630,17 @@ fn ast_type_head(ty: &ast::Type, tps: &[SmolStr]) -> TypeHead {
 
 pub fn extract_derive_paths(attrs: ast::AstChildren<ast::Attr>) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    for attr in attrs {
-        let Some((name, tt)) = attr.as_simple_call() else {
-            continue;
-        };
-        if name != "derive" {
-            continue;
-        }
+    for tt in attrs.filter_map(|a| {
+        a.as_simple_call()
+            .filter(|(n, _)| n == "derive")
+            .map(|(_, t)| t)
+    }) {
         let mut cur = Vec::new();
-        for event in tt.syntax().preorder_with_tokens() {
-            let WalkEvent::Enter(NodeOrToken::Token(tok)) = event else {
-                continue;
-            };
+        for tok in tt
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+        {
             match tok.kind() {
                 SyntaxKind::IDENT => cur.push(strip_raw_ident(tok.text()).to_string()),
                 SyntaxKind::COMMA | SyntaxKind::R_PAREN if !cur.is_empty() => {
@@ -712,26 +670,18 @@ fn collect_use_tree(
         len
     });
     if let Some(list) = tree.use_tree_list() {
-        for sub in list.use_trees() {
-            collect_use_tree(&sub, mod_idx, is_pub, prefix, out);
-        }
+        list.use_trees()
+            .for_each(|sub| collect_use_tree(&sub, mod_idx, is_pub, prefix, out));
     } else if !prefix.is_empty() {
         let is_glob = tree.star_token().is_some();
-        let slice =
-            if !is_glob && prefix.len() > 1 && prefix.last().map(String::as_str) == Some("self") {
-                &prefix[..prefix.len() - 1]
-            } else {
-                prefix.as_slice()
-            };
+        let trim = !is_glob && prefix.len() > 1 && prefix.last().is_some_and(|s| s == "self");
+        let slice = &prefix[..prefix.len() - usize::from(trim)];
         let alias = (!is_glob)
             .then(|| {
-                tree.rename().and_then(|r| {
-                    if r.underscore_token().is_some() {
-                        Some(SmolStr::new_static("_"))
-                    } else {
-                        r.name().map(|n| SmolStr::new(strip_raw_ident(n.text())))
-                    }
-                })
+                let r = tree.rename()?;
+                r.underscore_token()
+                    .map(|_| SmolStr::new_static("_"))
+                    .or_else(|| r.name().map(|n| SmolStr::new(strip_raw_ident(n.text()))))
             })
             .flatten();
         out.push(UseImport {
@@ -752,16 +702,17 @@ pub fn path_segments(path: &ast::Path) -> Vec<String> {
 }
 
 fn extract_path_attr(m: &ast::Module) -> Option<Box<str>> {
-    m.attrs().find_map(|attr| {
-        let ast::Meta::KeyValueMeta(kv) = attr.meta()? else {
+    m.attrs().find_map(|a| {
+        let ast::Meta::KeyValueMeta(kv) = a.meta()? else {
             return None;
         };
-        (kv.path()?.syntax().text() == "path").then_some(())?;
-        let ast::Expr::Literal(lit) = kv.expr()? else {
+        let ast::Expr::Literal(lit) =
+            (kv.path()?.syntax().text() == "path").then(|| kv.expr())??
+        else {
             return None;
         };
-        let s = lit.syntax().text().to_string();
-        let trimmed = s.trim().trim_matches('"');
+        let raw = lit.syntax().text().to_string();
+        let trimmed = raw.trim().trim_matches('"');
         (!trimmed.is_empty()).then(|| trimmed.into())
     })
 }
@@ -803,18 +754,20 @@ pub fn trait_assoc_bound_lists(tr: &ast::Trait) -> Vec<(SmolStr, ast::TypeBoundL
 }
 
 pub fn extract_doc_comments(node: &SyntaxNode) -> Option<String> {
-    let mut lines = Vec::new();
-    for doc in node.children().filter_map(ast::DocComment::cast) {
-        let text = doc.text();
-        if doc.shape() == ast::CommentShape::Block {
-            lines.extend(
+    let mut lines: Vec<String> = node
+        .children()
+        .filter_map(ast::DocComment::cast)
+        .flat_map(|doc| {
+            let text = doc.text();
+            if doc.shape() == ast::CommentShape::Block {
                 text.lines()
-                    .map(|l| l.trim().trim_start_matches('*').trim_start().to_string()),
-            );
-        } else {
-            lines.push(text.strip_prefix(' ').unwrap_or(text).to_string());
-        }
-    }
+                    .map(|l| l.trim().trim_start_matches('*').trim_start().to_string())
+                    .collect::<Vec<_>>()
+            } else {
+                vec![text.strip_prefix(' ').unwrap_or(text).to_string()]
+            }
+        })
+        .collect();
     if lines.is_empty() {
         return None;
     }
@@ -826,37 +779,27 @@ pub fn extract_doc_comments(node: &SyntaxNode) -> Option<String> {
 }
 
 pub fn item_header(node: &SyntaxNode) -> String {
-    let (mut out, mut started) = (String::new(), false);
-    for event in node.preorder_with_tokens() {
-        let WalkEvent::Enter(NodeOrToken::Token(tok)) = event else {
+    let (mut out, mut walk) = (String::new(), node.preorder_with_tokens());
+    while let Some(event) = walk.next() {
+        let WalkEvent::Enter(elem) = event else {
             continue;
         };
-        let k = tok.kind();
-        if matches!(
-            k,
-            SyntaxKind::COMMENT | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::INNER_DOC_COMMENT
-        ) {
-            continue;
-        }
-        if !started {
-            if k == SyntaxKind::WHITESPACE
-                || tok
-                    .parent_ancestors()
-                    .any(|a| a.kind() == SyntaxKind::ATTR && a != *node)
-            {
+        let tok = match elem {
+            NodeOrToken::Node(n) => {
+                if out.is_empty() && n.kind() == SyntaxKind::ATTR && n != *node {
+                    walk.skip_subtree();
+                }
                 continue;
             }
-            started = true;
-        }
-        if matches!(k, SyntaxKind::L_CURLY | SyntaxKind::SEMICOLON) {
-            break;
-        }
-        if k == SyntaxKind::WHITESPACE {
-            if !out.ends_with(' ') {
-                out.push(' ');
+            NodeOrToken::Token(t) => t,
+        };
+        match tok.kind() {
+            SyntaxKind::COMMENT | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::INNER_DOC_COMMENT => {
             }
-        } else {
-            out.push_str(tok.text());
+            SyntaxKind::L_CURLY | SyntaxKind::SEMICOLON if !out.is_empty() => break,
+            SyntaxKind::WHITESPACE if !out.is_empty() && !out.ends_with(' ') => out.push(' '),
+            SyntaxKind::WHITESPACE => {}
+            _ => out.push_str(tok.text()),
         }
         if out.len() > 200 {
             out.push_str("...");
@@ -866,13 +809,25 @@ pub fn item_header(node: &SyntaxNode) -> String {
     out.trim().to_string()
 }
 
-pub fn node_is_test(node: &SyntaxNode) -> bool {
-    node.ancestors().any(|anc| {
-        anc.children().filter_map(ast::Attr::cast).any(|a| {
-            let cfg_test = matches!(a.meta(), Some(ast::Meta::CfgMeta(cm)) if cm.cfg_predicate().is_some_and(|p| cfg_pred_is_test(&p)));
-            cfg_test || is_test_attr(&a)
-        })
+pub fn has_test_attr(node: &SyntaxNode) -> bool {
+    node.children().filter_map(ast::Attr::cast).any(|a| {
+        if let Some(ast::Meta::CfgMeta(cm)) = a.meta() {
+            return cm.cfg_predicate().is_some_and(|p| cfg_pred_is_test(&p));
+        }
+        a.path()
+            .and_then(|p| p.segment()?.name_ref())
+            .is_some_and(|nr| {
+                let last = strip_raw_ident(nr.text());
+                matches!(
+                    last,
+                    "test" | "rstest" | "test_case" | "proptest" | "quickcheck"
+                ) || last.ends_with("_test")
+            })
     })
+}
+
+pub fn node_is_test(node: &SyntaxNode) -> bool {
+    node.ancestors().any(|anc| has_test_attr(&anc))
 }
 
 fn cfg_pred_is_test(pred: &ast::CfgPredicate) -> bool {
@@ -885,17 +840,6 @@ fn cfg_pred_is_test(pred: &ast::CfgPredicate) -> bool {
                 && c.cfg_predicates().any(|p| cfg_pred_is_test(&p))
         }
     }
-}
-
-fn is_test_attr(attr: &ast::Attr) -> bool {
-    let Some(nr) = attr.path().and_then(|p| p.segment()?.name_ref()) else {
-        return false;
-    };
-    let last = strip_raw_ident(nr.text());
-    matches!(
-        last,
-        "test" | "rstest" | "test_case" | "proptest" | "quickcheck"
-    ) || last.ends_with("_test")
 }
 
 pub fn strip_raw_ident(raw: &str) -> &str {

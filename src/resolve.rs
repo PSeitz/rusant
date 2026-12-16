@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use ra_ap_syntax::SmolStr;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
-use crate::index::{DefRef, FileId, ModId, WorkspaceIndex};
+use crate::index::{DefRef, ModId, WorkspaceIndex};
 use crate::parse::{DefKind, Pos, PrimTy, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,6 +19,15 @@ pub enum ResolvedItem {
     Def(DefRef),
     Module(ModId),
     Primitive(PrimTy),
+}
+
+impl ResolvedItem {
+    pub fn as_def(&self) -> Option<DefRef> {
+        match *self {
+            ResolvedItem::Def(d) => Some(d),
+            _ => None,
+        }
+    }
 }
 
 pub fn matches_namespace(kind: DefKind, ns: Namespace) -> bool {
@@ -79,16 +88,15 @@ pub fn in_scope_traits(index: &mut WorkspaceIndex, cur_mod: &ModId) -> Vec<DefRe
 
 struct Resolver<'a> {
     index: &'a mut WorkspaceIndex,
-    active_lookups: FxHashSet<(ModId, SmolStr, Namespace)>,
-    empty_lookups: FxHashSet<(ModId, SmolStr, Namespace)>,
+    /// Keys currently in-flight or known to resolve empty (removed once non-empty).
+    blocked: FxHashSet<(ModId, SmolStr, Namespace)>,
 }
 
 impl<'a> Resolver<'a> {
     fn new(index: &'a mut WorkspaceIndex) -> Self {
         Self {
             index,
-            active_lookups: FxHashSet::default(),
-            empty_lookups: FxHashSet::default(),
+            blocked: FxHashSet::default(),
         }
     }
 
@@ -166,10 +174,13 @@ impl<'a> Resolver<'a> {
             let mut next = Vec::new();
             for item in current {
                 match item {
-                    ResolvedItem::Module(mid) => {
-                        let pub_only = mid.crate_id != cur_mod.crate_id;
-                        next.extend(self.lookup_in_module(&mid, seg, seg_ns, pub_only, depth));
-                    }
+                    ResolvedItem::Module(mid) => next.extend(self.lookup_in_module(
+                        &mid,
+                        seg,
+                        seg_ns,
+                        mid.crate_id != cur_mod.crate_id,
+                        depth,
+                    )),
                     ResolvedItem::Def(dref) => {
                         next.extend(matching_children(self.index, dref, seg, seg_ns));
                     }
@@ -191,8 +202,9 @@ impl<'a> Resolver<'a> {
             .and_then(|cid| self.index.crates[cid].extern_crates.get(name))
             .cloned()
             .unwrap_or_else(|| SmolStr::new(name));
-        let cid = self.index.ensure_external_crate(&target)?;
-        Some(ModId::crate_root(Some(cid)))
+        Some(ModId::crate_root(Some(
+            self.index.ensure_external_crate(&target)?,
+        )))
     }
 
     fn lookup_in_module(
@@ -207,13 +219,12 @@ impl<'a> Resolver<'a> {
             return Vec::new();
         }
         let key = (mod_id.clone(), SmolStr::new(name), ns);
-        if self.empty_lookups.contains(&key) || !self.active_lookups.insert(key.clone()) {
+        if !self.blocked.insert(key.clone()) {
             return Vec::new();
         }
         let out = self.search_module(mod_id, name, ns, pub_only, depth);
-        self.active_lookups.remove(&key);
-        if out.is_empty() {
-            self.empty_lookups.insert(key);
+        if !out.is_empty() {
+            self.blocked.remove(&key);
         }
         out
     }
@@ -246,41 +257,40 @@ impl<'a> Resolver<'a> {
         if !out.is_empty() {
             return out;
         }
-
         if matches!(ns, Namespace::Type | Namespace::Any)
-            && let Some(crate_name) = self.index.module_extern_crate(mod_id, name)
-            && let Some(cid) = self.index.ensure_external_crate(&crate_name)
+            && mod_id.path.is_empty()
+            && let Some(cid) = mod_id.crate_id
+            && let Some(target) = self.index.crates[cid].extern_crates.get(name).cloned()
+            && let Some(ext_cid) = self.index.ensure_external_crate(&target)
         {
-            return vec![ResolvedItem::Module(ModId::crate_root(Some(cid)))];
+            return vec![ResolvedItem::Module(ModId::crate_root(Some(ext_cid)))];
         }
 
         let uses = self.index.module_uses(mod_id);
-        for &(fid, uidx) in &uses {
-            let u = &self.index.get_file(fid).summary.uses[uidx as usize];
-            if !u.is_glob
+        for u in uses.iter().filter(|u| {
+            !u.is_glob
                 && (!pub_only || u.is_pub)
                 && u.alias.as_deref() != Some("_")
                 && u.alias.as_deref().unwrap_or_else(|| u.last_seg()) == name
-            {
-                out.extend(self.resolve_use(mod_id, fid, uidx, ns, depth + 1));
-            }
+        }) {
+            let segs: Vec<&str> = u.path.split("::").collect();
+            out.extend(self.resolve_use_path(mod_id, &segs, ns, depth + 1));
         }
         if !out.is_empty() {
             dedup_resolved(&mut out);
             return out;
         }
-
-        for &(fid, uidx) in &uses {
-            let u = &self.index.get_file(fid).summary.uses[uidx as usize];
-            if !u.is_glob || (pub_only && !u.is_pub) {
-                continue;
-            }
-            for target in self.resolve_use(mod_id, fid, uidx, Namespace::Type, depth + 1) {
+        for u in uses.iter().filter(|u| u.is_glob && (!pub_only || u.is_pub)) {
+            let segs: Vec<&str> = u.path.split("::").collect();
+            for target in self.resolve_use_path(mod_id, &segs, Namespace::Type, depth + 1) {
                 match target {
-                    ResolvedItem::Module(tmod) => {
-                        let tpub = tmod.crate_id != mod_id.crate_id;
-                        out.extend(self.lookup_in_module(&tmod, name, ns, tpub, depth + 1));
-                    }
+                    ResolvedItem::Module(tmod) => out.extend(self.lookup_in_module(
+                        &tmod,
+                        name,
+                        ns,
+                        tmod.crate_id != mod_id.crate_id,
+                        depth + 1,
+                    )),
                     ResolvedItem::Def(dref) if self.index.get_def(dref).kind == DefKind::Enum => {
                         out.extend(matching_children(self.index, dref, name, ns));
                     }
@@ -290,21 +300,6 @@ impl<'a> Resolver<'a> {
         }
         dedup_resolved(&mut out);
         out
-    }
-
-    fn resolve_use(
-        &mut self,
-        mod_id: &ModId,
-        fid: FileId,
-        uidx: u32,
-        ns: Namespace,
-        depth: u8,
-    ) -> Vec<ResolvedItem> {
-        let raw = self.index.get_file(fid).summary.uses[uidx as usize]
-            .path
-            .clone();
-        let segs: Vec<&str> = raw.split("::").collect();
-        self.resolve_use_path(mod_id, &segs, ns, depth)
     }
 
     fn resolve_use_path(
@@ -337,26 +332,30 @@ impl<'a> Resolver<'a> {
             return;
         }
         if let Some(scope) = self.index.modules.get(mod_id) {
-            for &dref in scope.items.values().flatten() {
-                if self.index.get_def(dref).kind == DefKind::Trait && seen.insert(dref) {
-                    out.push(dref);
-                }
-            }
+            out.extend(
+                scope
+                    .items
+                    .values()
+                    .flatten()
+                    .copied()
+                    .filter(|&d| self.index.get_def(d).kind == DefKind::Trait && seen.insert(d)),
+            );
         }
-        for (fid, uidx) in self.index.module_uses(mod_id) {
-            let u = &self.index.get_file(fid).summary.uses[uidx as usize];
-            if pub_only && !u.is_pub {
-                continue;
-            }
-            let is_glob = u.is_glob;
-            for t in self.resolve_use(mod_id, fid, uidx, Namespace::Type, depth + 1) {
+        for u in self
+            .index
+            .module_uses(mod_id)
+            .into_iter()
+            .filter(|u| !pub_only || u.is_pub)
+        {
+            let segs: Vec<&str> = u.path.split("::").collect();
+            for t in self.resolve_use_path(mod_id, &segs, Namespace::Type, depth + 1) {
                 match t {
-                    ResolvedItem::Module(tmod) if is_glob => {
+                    ResolvedItem::Module(tmod) if u.is_glob => {
                         let tpub = tmod.crate_id != mod_id.crate_id;
                         self.collect_traits(&tmod, tpub, visited, seen, out, depth + 1);
                     }
                     ResolvedItem::Def(d)
-                        if !is_glob
+                        if !u.is_glob
                             && self.index.get_def(d).kind == DefKind::Trait
                             && seen.insert(d) =>
                     {
@@ -433,21 +432,16 @@ pub fn resolve_core_item(index: &mut WorkspaceIndex, segs: &[&str]) -> Option<De
             false,
             0,
         )
-        .into_iter()
-        .find_map(|r| match r {
-            ResolvedItem::Def(d) => Some(d),
-            _ => None,
-        })
+        .iter()
+        .find_map(ResolvedItem::as_def)
 }
 
 pub fn core_trait(index: &mut WorkspaceIndex, name: &str) -> Option<DefRef> {
     if index.core_traits.is_none() {
-        let mut map = FxHashMap::default();
-        for &(key, segs) in CORE_TRAIT_PATHS {
-            if let Some(d) = resolve_core_item(index, segs) {
-                map.insert(key, d);
-            }
-        }
+        let map = CORE_TRAIT_PATHS
+            .iter()
+            .filter_map(|&(key, segs)| Some((key, resolve_core_item(index, segs)?)))
+            .collect();
         index.core_traits = Some(map);
     }
     index.core_traits.as_ref()?.get(name).copied()
@@ -457,33 +451,36 @@ pub fn module_locations(index: &WorkspaceIndex, mod_id: &ModId) -> Vec<(PathBuf,
     let Some(scope) = index.modules.get(mod_id) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    if let Some(last) = mod_id.path.last()
-        && let Some(defs) = index
-            .modules
-            .get(&parent_mod(index, mod_id))
-            .and_then(|s| s.items.get(last.as_str()))
-    {
-        for &dref in defs {
+    let out: Vec<_> = mod_id
+        .path
+        .last()
+        .and_then(|last| {
+            index
+                .modules
+                .get(&parent_mod(index, mod_id))?
+                .items
+                .get(last)
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(|&dref| {
             let d = index.get_def(dref);
-            if d.kind == DefKind::Module {
-                out.push((index.get_file(dref.file_id).path.clone(), d.name_span));
-            }
-        }
+            (d.kind == DefKind::Module)
+                .then(|| (index.get_file(dref.file_id).path.clone(), d.name_span))
+        })
+        .collect();
+    if !out.is_empty() {
+        return out;
     }
-    if out.is_empty() {
-        let zero = Span {
-            start: Pos { line: 0, col: 0 },
-            end: Pos { line: 0, col: 0 },
-        };
-        out.extend(
-            scope
-                .files
-                .iter()
-                .map(|&fid| (index.get_file(fid).path.clone(), zero)),
-        );
-    }
-    out
+    let zero = Span {
+        start: Pos { line: 0, col: 0 },
+        end: Pos { line: 0, col: 0 },
+    };
+    scope
+        .files
+        .iter()
+        .map(|&fid| (index.get_file(fid).path.clone(), zero))
+        .collect()
 }
 
 fn dedup_resolved(items: &mut Vec<ResolvedItem>) {

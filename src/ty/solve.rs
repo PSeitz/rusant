@@ -8,23 +8,12 @@ use crate::resolve::{Namespace, ResolvedItem, core_trait, in_scope_traits, resol
 use crate::ty::lower::{FnSig, LowerScope, bound_types};
 use crate::ty::{Solver, TraitBound, Ty, core_fn_traits};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MatchedImpl {
     pub impl_ref: Option<ImplRef>,
     pub trait_args: Vec<Ty>,
     pub impl_bindings: FxHashMap<String, Ty>,
     pub assoc_bindings: Vec<(String, Ty)>,
-}
-
-impl MatchedImpl {
-    fn without_block(trait_args: Vec<Ty>, assoc_bindings: Vec<(String, Ty)>) -> Self {
-        Self {
-            impl_ref: None,
-            trait_args,
-            impl_bindings: FxHashMap::default(),
-            assoc_bindings,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +32,14 @@ impl<'a> Solver<'a> {
         res
     }
 
+    pub fn expanded_bounds(&mut self, ty: &Ty) -> Vec<TraitBound> {
+        ty.bounds()
+            .to_vec()
+            .into_iter()
+            .flat_map(|b| self.expand_bound(&b))
+            .collect()
+    }
+
     pub fn expand_bound(&mut self, root: &TraitBound) -> Vec<TraitBound> {
         let mut out = vec![root.clone()];
         let mut visited: FxHashSet<DefRef> = [root.trait_def].into_iter().collect();
@@ -56,7 +53,13 @@ impl<'a> Solver<'a> {
                 continue;
             }
             let mut scope = LowerScope::new(self.index.def_mod_id(cur_def));
-            scope.bind_generics(self.table, t_node.generic_param_list().as_ref(), &cur_args);
+            self.bind_generics(
+                &mut scope,
+                t_node.generic_param_list().as_ref(),
+                &cur_args,
+                false,
+                0,
+            );
             for st in &supers {
                 if let Some(tb) = self.lower_trait_bound(&scope, st, 0)
                     && visited.insert(tb.trait_def)
@@ -75,9 +78,7 @@ impl<'a> Solver<'a> {
                 self.index.ensure_external_crate("core");
                 self.index.ensure_external_crate("alloc");
             }
-            Ty::Primitive(_) | Ty::Ptr { .. } => {
-                self.index.ensure_external_crate("core");
-            }
+            Ty::Primitive(_) | Ty::Ptr { .. } => _ = self.index.ensure_external_crate("core"),
             _ => {}
         }
     }
@@ -98,17 +99,19 @@ impl<'a> Solver<'a> {
         }
         self.load_builtin_crates(&self_ty);
 
-        for b in self_ty.bounds().to_vec() {
-            for cand in self.expand_bound(&b) {
-                if cand.trait_def == trait_def
-                    && let Some(m) = self.try_scoped(|s| {
-                        s.table
-                            .unify_strict_all(trait_args, &cand.args)
-                            .then(|| MatchedImpl::without_block(cand.args, cand.assoc_bindings))
-                    })
-                {
-                    return Some(m);
-                }
+        for cand in self.expanded_bounds(&self_ty) {
+            if cand.trait_def == trait_def
+                && let Some(m) = self.try_scoped(|s| {
+                    s.table
+                        .unify_strict_all(trait_args, &cand.args)
+                        .then(|| MatchedImpl {
+                            trait_args: cand.args,
+                            assoc_bindings: cand.assoc_bindings,
+                            ..Default::default()
+                        })
+                })
+            {
+                return Some(m);
             }
         }
 
@@ -119,11 +122,10 @@ impl<'a> Solver<'a> {
                 trait_args
                     .first()
                     .is_none_or(|w| s.table.unify_strict(w, &tuple))
-                    .then(|| {
-                        MatchedImpl::without_block(
-                            vec![tuple],
-                            vec![("Output".into(), (**ret).clone())],
-                        )
+                    .then(|| MatchedImpl {
+                        trait_args: vec![tuple],
+                        assoc_bindings: vec![("Output".into(), (**ret).clone())],
+                        ..Default::default()
                     })
             })
         {
@@ -133,7 +135,10 @@ impl<'a> Solver<'a> {
         if let Ty::Adt { def, .. } = &self_ty
             && self.matches_derive(*def, trait_def)
         {
-            return Some(MatchedImpl::without_block(trait_args.to_vec(), Vec::new()));
+            return Some(MatchedImpl {
+                trait_args: trait_args.to_vec(),
+                ..Default::default()
+            });
         }
 
         let trait_name = self.index.get_def(trait_def).name.clone();
@@ -203,18 +208,20 @@ impl<'a> Solver<'a> {
         trait_args: &[Ty],
         depth: u8,
     ) -> Option<MatchedImpl> {
-        let imp_node = self.index.impl_node(iref)?;
-        let (imp_trait, imp_self) = (imp_node.trait_()?, imp_node.self_ty()?);
-        let (gpl, wc) = (imp_node.generic_param_list(), imp_node.where_clause());
         self.try_scoped(|s| {
-            let scope = s.impl_scope(iref, &imp_node, true);
+            let (imp, scope) = s.impl_scope(iref, None, true)?;
             let bound = s
-                .lower_trait_bound(&scope, &imp_trait, 0)
+                .lower_trait_bound(&scope, &imp.trait_()?, 0)
                 .filter(|b| b.trait_def == trait_def)?;
-            let lowered_self = s.lower_ty(&scope, &imp_self);
+            let lowered_self = s.lower_ty(&scope, &imp.self_ty()?);
             (s.table.unify_strict(&lowered_self, self_ty)
                 && s.table.unify_strict_all(trait_args, &bound.args)
-                && s.check_impl_bounds(&scope, gpl.as_ref(), wc.as_ref(), depth + 1))
+                && s.check_impl_bounds(
+                    &scope,
+                    imp.generic_param_list().as_ref(),
+                    imp.where_clause().as_ref(),
+                    depth + 1,
+                ))
             .then_some(MatchedImpl {
                 impl_ref: Some(iref),
                 trait_args: bound.args,
@@ -280,68 +287,66 @@ impl<'a> Solver<'a> {
                 continue;
             };
             let mut bound_ty_ast: Option<Option<ast::Type>> = None;
-            let mut tr_gpl = None;
-            let owner_mod = self.index.def_mod_id(owner_trait);
 
             for iref in impls {
                 let Some(assoc_ast) = impl_assoc_ty_ast(self.index, iref, &assoc_name) else {
                     continue;
                 };
-                if let Some(ref wn) = want_name
-                    && !assoc_ast.syntax().text().to_string().contains(wn.as_str())
+                if want_name
+                    .as_ref()
+                    .is_some_and(|wn| !assoc_ast.syntax().text().to_string().contains(wn.as_str()))
                 {
                     continue;
                 }
-                let bound_ast = bound_ty_ast.get_or_insert_with(|| {
-                    let tr_node = self.index.def_node::<ast::Trait>(owner_trait)?;
-                    tr_gpl = tr_node.generic_param_list();
-                    let snap = self.table.snapshot();
-                    let mut probe = LowerScope::new(owner_mod.clone());
-                    probe.bind_generics(self.table, tr_gpl.as_ref(), &[]);
-                    let found = trait_assoc_bound_lists(&tr_node)
-                        .into_iter()
-                        .filter(|(name, _)| name == &assoc_name)
-                        .flat_map(|(_, bl)| bound_types(Some(bl)))
-                        .find(|t| {
-                            self.lower_trait_bound(&probe, t, 0)
-                                .is_some_and(|b| b.trait_def == trait_def)
-                        });
-                    self.table.rollback(snap);
-                    found
-                });
-                let Some(bound_ty_ast) = bound_ast.clone() else {
+                let Some(bound_ast) = bound_ty_ast
+                    .get_or_insert_with(|| {
+                        let tr_node = self.index.def_node::<ast::Trait>(owner_trait)?;
+                        let snap = self.table.snapshot();
+                        let (probe, _) = self.def_scope(owner_trait, &[], false, 0);
+                        let found = trait_assoc_bound_lists(&tr_node)
+                            .into_iter()
+                            .filter(|(name, _)| name == &assoc_name)
+                            .flat_map(|(_, bl)| bound_types(Some(bl)))
+                            .find(|t| {
+                                self.lower_trait_bound(&probe, t, 0)
+                                    .is_some_and(|b| b.trait_def == trait_def)
+                            });
+                        self.table.rollback(snap);
+                        found
+                    })
+                    .clone()
+                else {
                     break;
                 };
                 if let Some(m) = self.try_scoped(|s| {
-                    let imp_node = s.index.impl_node(iref)?;
-                    let (imp_trait, imp_self) = (imp_node.trait_()?, imp_node.self_ty()?);
-                    let imp_scope = s.impl_scope(iref, &imp_node, false);
+                    let (imp, imp_scope) = s.impl_scope(iref, None, false)?;
                     let imp_tb = s
-                        .lower_trait_bound(&imp_scope, &imp_trait, 0)
+                        .lower_trait_bound(&imp_scope, &imp.trait_()?, 0)
                         .filter(|b| b.trait_def == owner_trait)?;
                     let la = s.lower_ty(&imp_scope, &assoc_ast);
                     if !s.table.unify_strict(&la, self_ty) {
                         return None;
                     }
-                    let mut tr_scope = LowerScope::new(owner_mod.clone());
-                    tr_scope.self_ty = Some(s.lower_ty(&imp_scope, &imp_self));
-                    tr_scope.trait_context = Some((owner_trait, imp_tb.args.clone()));
-                    tr_scope.bind_generics(s.table, tr_gpl.as_ref(), &imp_tb.args);
-                    let resolved = s.lower_trait_bound(&tr_scope, &bound_ty_ast, 0)?;
+                    let (mut tr_scope, _) = s.def_scope(owner_trait, &imp_tb.args, false, 0);
+                    tr_scope.self_ty = Some(s.lower_ty(&imp_scope, &imp.self_ty()?));
+                    tr_scope.trait_context = Some((owner_trait, imp_tb.args));
+                    let resolved = s.lower_trait_bound(&tr_scope, &bound_ast, 0)?;
                     let resolved_args: Vec<Ty> = resolved
                         .args
                         .iter()
                         .map(|a| s.normalize(a, depth + 1))
                         .collect();
-                    if !s.table.unify_strict_all(trait_args, &resolved_args) {
-                        return None;
-                    }
-                    let resolved_assocs = resolved
-                        .assoc_bindings
-                        .iter()
-                        .map(|(k, v)| (k.clone(), s.normalize(v, depth + 1)))
-                        .collect();
-                    Some(MatchedImpl::without_block(resolved_args, resolved_assocs))
+                    s.table
+                        .unify_strict_all(trait_args, &resolved_args)
+                        .then(|| MatchedImpl {
+                            trait_args: resolved_args,
+                            assoc_bindings: resolved
+                                .assoc_bindings
+                                .iter()
+                                .map(|(k, v)| (k.clone(), s.normalize(v, depth + 1)))
+                                .collect(),
+                            ..Default::default()
+                        })
                 }) {
                     return Some(m);
                 }
@@ -374,9 +379,12 @@ impl<'a> Solver<'a> {
                     return self.normalize(v, depth + 1);
                 }
                 if let Some(iref) = matched.impl_ref
-                    && let Some(rhs) =
-                        self.lower_impl_assoc(iref, &norm_self, &matched.impl_bindings, &assoc)
+                    && let Some(rhs_ast) = impl_assoc_ty_ast(self.index, iref, &assoc)
+                    && let Some((_, mut scope)) =
+                        self.impl_scope(iref, Some(&matched.impl_bindings), true)
                 {
+                    scope.self_ty = Some(norm_self);
+                    let rhs = self.lower_ty(&scope, &rhs_ast);
                     return self.normalize(&rhs, depth + 1);
                 }
             }
@@ -388,25 +396,6 @@ impl<'a> Solver<'a> {
             };
         }
         resolved.fold(&mut |child| self.normalize(child, depth))
-    }
-
-    fn lower_impl_assoc(
-        &mut self,
-        iref: ImplRef,
-        self_ty: &Ty,
-        bindings: &FxHashMap<String, Ty>,
-        assoc: &str,
-    ) -> Option<Ty> {
-        let rhs_ast = impl_assoc_ty_ast(self.index, iref, assoc)?;
-        let imp_node = self.index.impl_node(iref)?;
-        let mut scope = LowerScope::new(self.index.impl_mod_id(iref));
-        scope.self_ty = Some(self_ty.clone());
-        scope.params = bindings.clone();
-        scope.add_param_bounds(
-            imp_node.generic_param_list().as_ref(),
-            imp_node.where_clause().as_ref(),
-        );
-        Some(self.lower_ty(&scope, &rhs_ast))
     }
 
     pub fn project_core_trait(
@@ -484,11 +473,25 @@ impl<'a> Solver<'a> {
 
         for step in &steps {
             self.load_builtin_crates(step);
-            if let Some(r) = self
-                .find_inherent_method(step, name, turbofish, require_self)
-                .or_else(|| self.find_bound_method(step, name, turbofish, require_self))
-            {
+            if let Some(r) = self.find_inherent_method(step, name, turbofish, require_self) {
                 return Some(r);
+            }
+            for tb in self.expanded_bounds(step) {
+                if let Some(mdef) = find_assoc_fn(
+                    self.index,
+                    self.index.children_of(tb.trait_def),
+                    name,
+                    require_self,
+                ) {
+                    return Some(self.build_assoc_fn(
+                        mdef,
+                        step,
+                        None,
+                        Some((tb.trait_def, tb.args)),
+                        turbofish,
+                        require_self,
+                    ));
+                }
             }
         }
 
@@ -516,7 +519,7 @@ impl<'a> Solver<'a> {
             return None;
         }
         for step in &steps {
-            let recvs: Vec<Ty> = if require_self {
+            let recvs = if require_self {
                 vec![
                     step.clone(),
                     Ty::Ref {
@@ -547,12 +550,10 @@ impl<'a> Solver<'a> {
                             )
                         })
                         .unwrap_or(trait_method);
-                    let impl_bindings =
-                        (resolved_def != trait_method).then_some(&matched.impl_bindings);
                     return Some(self.build_assoc_fn(
                         resolved_def,
                         recv,
-                        impl_bindings,
+                        (resolved_def != trait_method).then_some(&matched.impl_bindings),
                         Some((trait_def, matched.trait_args)),
                         turbofish,
                         require_self,
@@ -588,10 +589,8 @@ impl<'a> Solver<'a> {
                 continue;
             };
             if let Some(res) = self.try_scoped(|s| {
-                let imp_node = s.index.impl_node(iref)?;
-                let imp_self_ast = imp_node.self_ty()?;
-                let scope = s.impl_scope(iref, &imp_node, false);
-                let lowered_self = s.lower_ty(&scope, &imp_self_ast);
+                let (imp, scope) = s.impl_scope(iref, None, false)?;
+                let lowered_self = s.lower_ty(&scope, &imp.self_ty()?);
                 s.table.unify_strict(&lowered_self, step).then(|| {
                     s.build_assoc_fn(
                         mdef,
@@ -604,35 +603,6 @@ impl<'a> Solver<'a> {
                 })
             }) {
                 return Some(res);
-            }
-        }
-        None
-    }
-
-    fn find_bound_method(
-        &mut self,
-        step: &Ty,
-        name: &str,
-        turbofish: &[Ty],
-        require_self: bool,
-    ) -> Option<ResolvedAssocFn> {
-        for b in step.bounds().to_vec() {
-            for tb in self.expand_bound(&b) {
-                if let Some(mdef) = find_assoc_fn(
-                    self.index,
-                    self.index.children_of(tb.trait_def),
-                    name,
-                    require_self,
-                ) {
-                    return Some(self.build_assoc_fn(
-                        mdef,
-                        step,
-                        None,
-                        Some((tb.trait_def, tb.args)),
-                        turbofish,
-                        require_self,
-                    ));
-                }
             }
         }
         None

@@ -1,59 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
-use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
-use lsp_types::notification::{
-    DidChangeConfiguration, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
-    DidOpenTextDocument, DidSaveTextDocument, Notification as LspNotification,
-};
-use lsp_types::request::{
-    DocumentSymbolRequest, GotoDeclaration, GotoDefinition, GotoImplementation, GotoTypeDefinition,
-    HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename,
-    Request as LspRequest, WorkspaceSymbolRequest,
-};
-use lsp_types::{
-    DeclarationCapability, DocumentSymbol, DocumentSymbolResponse, GotoDefinitionResponse, Hover,
-    HoverContents, HoverProviderCapability, ImplementationProviderCapability, InitializeParams,
-    InlayHint, InlayHintKind, InlayHintLabel, Location as LspLocation, MarkupContent, MarkupKind,
-    OneOf, Position, PrepareRenameResponse, Range, RenameOptions, SaveOptions, ServerCapabilities,
-    SymbolInformation, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit,
-    TypeDefinitionProviderCapability, Uri, WorkspaceEdit, WorkspaceSymbolResponse,
-};
-use serde::de::DeserializeOwned;
+use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
+use serde_json::{Map, Value, json};
 
 use crate::index::{DefRef, FileId, WorkspaceIndex, canonicalize_or_keep, resolve_workspace_root};
 use crate::parse::{DefKind, DefOwner, LineIndex, Pos, Span};
 use crate::query;
-
-pub fn server_capabilities() -> ServerCapabilities {
-    ServerCapabilities {
-        text_document_sync: Some(TextDocumentSyncCapability::Options(
-            TextDocumentSyncOptions {
-                open_close: Some(true),
-                change: Some(TextDocumentSyncKind::FULL),
-                save: Some(TextDocumentSyncSaveOptions::SaveOptions(SaveOptions {
-                    include_text: Some(false),
-                })),
-                ..Default::default()
-            },
-        )),
-        definition_provider: Some(OneOf::Left(true)),
-        declaration_provider: Some(DeclarationCapability::Simple(true)),
-        implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
-        type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
-        references_provider: Some(OneOf::Left(true)),
-        document_symbol_provider: Some(OneOf::Left(true)),
-        workspace_symbol_provider: Some(OneOf::Left(true)),
-        hover_provider: Some(HoverProviderCapability::Simple(true)),
-        inlay_hint_provider: Some(OneOf::Left(true)),
-        rename_provider: Some(OneOf::Right(RenameOptions {
-            prepare_provider: Some(true),
-            work_done_progress_options: Default::default(),
-        })),
-        ..Default::default()
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ServerConfig {
@@ -68,14 +20,14 @@ impl Default for ServerConfig {
     }
 }
 
-fn apply_settings(config: &mut ServerConfig, val: &serde_json::Value) {
+fn apply_settings(config: &mut ServerConfig, val: &Value) {
     if let Some(b) = [
         "/rusant/references/excludeTests",
         "/references/excludeTests",
         "/excludeTests",
     ]
     .into_iter()
-    .find_map(|p| val.pointer(p).and_then(|v| v.as_bool()))
+    .find_map(|p| val.pointer(p).and_then(Value::as_bool))
     {
         config.exclude_tests = b;
     }
@@ -83,18 +35,33 @@ fn apply_settings(config: &mut ServerConfig, val: &serde_json::Value) {
 
 pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let (connection, io_threads) = Connection::stdio();
-    let init_params: InitializeParams = serde_json::from_value(
-        connection.initialize(serde_json::to_value(server_capabilities())?)?,
-    )?;
-    if let Some(opts) = &init_params.initialization_options {
+    let init = connection.initialize(json!({
+        "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": false } },
+        "definitionProvider": true,
+        "declarationProvider": true,
+        "implementationProvider": true,
+        "typeDefinitionProvider": true,
+        "referencesProvider": true,
+        "documentSymbolProvider": true,
+        "workspaceSymbolProvider": true,
+        "hoverProvider": true,
+        "inlayHintProvider": true,
+        "renameProvider": { "prepareProvider": true },
+    }))?;
+    if let Some(opts) = init.get("initializationOptions") {
         apply_settings(&mut config, opts);
     }
     let mut workspaces = WorkspaceSet::default();
-    if let Some(root) = extract_workspace_root(&init_params).or_else(|| {
-        std::env::current_dir()
-            .ok()
-            .and_then(|d| find_project_root(&d))
-    }) {
+    let root = ["/workspaceFolders/0/uri", "/rootUri"]
+        .into_iter()
+        .find_map(|p| init.pointer(p)?.as_str().and_then(uri_to_path))
+        .or_else(|| init.get("rootPath")?.as_str().map(PathBuf::from))
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|d| find_project_root(&d))
+        });
+    if let Some(root) = root {
         workspaces.add_root(&root);
     }
 
@@ -119,74 +86,56 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-fn on_notif<P: DeserializeOwned>(raw: serde_json::Value, f: impl FnOnce(P)) {
-    if let Ok(p) = serde_json::from_value(raw) {
-        f(p);
-    }
-}
-
 fn handle_notification(
     workspaces: &mut WorkspaceSet,
     config: &mut ServerConfig,
     not: Notification,
 ) {
+    let p = not.params;
     match not.method.as_str() {
-        DidChangeConfiguration::METHOD => {
-            on_notif::<lsp_types::DidChangeConfigurationParams>(not.params, |p| {
-                apply_settings(config, &p.settings);
-            });
+        "workspace/didChangeConfiguration" => {
+            if let Some(s) = p.get("settings") {
+                apply_settings(config, s);
+            }
         }
-        DidChangeWatchedFiles::METHOD => {
-            on_notif::<lsp_types::DidChangeWatchedFilesParams>(not.params, |p| {
-                for ev in p.changes {
-                    if let Some(path) = uri_to_path(&ev.uri)
-                        && path.extension().and_then(|e| e.to_str()) == Some("rs")
-                        && let Some(idx) = workspaces.existing_for_doc(&path)
-                    {
-                        idx.reload_from_disk(&path);
-                    }
+        "workspace/didChangeWatchedFiles" => {
+            for path in p
+                .get("changes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|ev| uri_to_path(ev.get("uri")?.as_str()?))
+                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"))
+            {
+                if let Some(idx) = workspaces.existing_for_doc(&path) {
+                    idx.reload_from_disk(&path);
                 }
-            });
+            }
         }
-        DidCloseTextDocument::METHOD => {
-            if let Some(path) = request_doc_path(&not.params)
+        "textDocument/didClose" => {
+            if let Some(path) = request_doc_path(&p)
                 && let Some(idx) = workspaces.existing_for_doc(&path)
             {
                 idx.close_file(&path);
             }
         }
-        DidOpenTextDocument::METHOD => {
-            on_notif::<lsp_types::DidOpenTextDocumentParams>(not.params, |p| {
-                if let Some(path) = uri_to_path(&p.text_document.uri) {
-                    workspaces
-                        .for_doc(Some(&path))
-                        .set_file_text(&path, p.text_document.text);
-                }
-            });
-        }
-        DidChangeTextDocument::METHOD => {
-            on_notif::<lsp_types::DidChangeTextDocumentParams>(not.params, |p| {
-                if let Some(path) = uri_to_path(&p.text_document.uri)
-                    && let Some(ch) = p.content_changes.into_iter().last()
-                {
-                    workspaces
-                        .for_doc(Some(&path))
-                        .set_file_text(&path, ch.text);
-                }
-            });
-        }
-        DidSaveTextDocument::METHOD => {
-            on_notif::<lsp_types::DidSaveTextDocumentParams>(not.params, |p| {
-                if let Some(path) = uri_to_path(&p.text_document.uri) {
-                    let idx = workspaces.for_doc(Some(&path));
-                    match p.text {
-                        Some(text) => {
-                            idx.set_file_text(&path, text);
-                        }
-                        None => idx.reload_from_disk(&path),
-                    }
-                }
-            });
+        m @ ("textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave") => {
+            let Some(path) = request_doc_path(&p) else {
+                return;
+            };
+            let text = match m {
+                "textDocument/didOpen" => p.pointer("/textDocument/text").and_then(Value::as_str),
+                "textDocument/didChange" => p
+                    .get("contentChanges")
+                    .and_then(|v| v.as_array()?.last()?.get("text")?.as_str()),
+                _ => p.get("text").and_then(Value::as_str),
+            };
+            let idx = workspaces.for_doc(Some(&path));
+            match text {
+                Some(t) => _ = idx.set_file_text(&path, t.into()),
+                None if m == "textDocument/didSave" => idx.reload_from_disk(&path),
+                None => {}
+            }
         }
         _ => {}
     }
@@ -201,11 +150,13 @@ struct WorkspaceSet {
 impl WorkspaceSet {
     fn add_root(&mut self, root: &Path) -> usize {
         let resolved = resolve_workspace_root(&canonicalize_or_keep(root));
-        if let Some(idx) = self.workspaces.iter().position(|w| w.root == resolved) {
-            return idx;
-        }
-        self.workspaces.push(WorkspaceIndex::scan(&resolved));
-        self.workspaces.len() - 1
+        self.workspaces
+            .iter()
+            .position(|w| w.root == resolved)
+            .unwrap_or_else(|| {
+                self.workspaces.push(WorkspaceIndex::scan(&resolved));
+                self.workspaces.len() - 1
+            })
     }
 
     fn find_existing(&self, canon: &Path) -> Option<usize> {
@@ -231,8 +182,14 @@ impl WorkspaceSet {
         let idx = match doc_path {
             Some(path) => {
                 let canon = canonicalize_or_keep(path);
+                let (active, len) = (self.active, self.workspaces.len());
                 self.find_existing(&canon)
-                    .or_else(|| self.connect_to_existing(&canon))
+                    .or_else(|| {
+                        active
+                            .into_iter()
+                            .chain((0..len).filter(|&i| Some(i) != active))
+                            .find(|&i| self.workspaces[i].connect_external_file(&canon))
+                    })
                     .unwrap_or_else(|| {
                         let raw = find_project_root(&canon)
                             .or_else(|| canon.parent().map(Path::to_path_buf))
@@ -251,19 +208,6 @@ impl WorkspaceSet {
         self.active = Some(idx);
         &mut self.workspaces[idx]
     }
-
-    fn connect_to_existing(&mut self, canon: &Path) -> Option<usize> {
-        let (active, len) = (self.active, self.workspaces.len());
-        active
-            .into_iter()
-            .chain((0..len).filter(|&i| Some(i) != active))
-            .find(|&i| self.workspaces[i].connect_external_file(canon))
-    }
-}
-
-fn request_doc_path(params: &serde_json::Value) -> Option<PathBuf> {
-    let uri = Uri::from_str(params.pointer("/textDocument/uri")?.as_str()?).ok()?;
-    uri_to_path(&uri)
 }
 
 fn find_project_root(path: &Path) -> Option<PathBuf> {
@@ -276,173 +220,135 @@ fn find_project_root(path: &Path) -> Option<PathBuf> {
     })
 }
 
-#[allow(deprecated)]
-fn extract_workspace_root(params: &InitializeParams) -> Option<PathBuf> {
-    params
-        .workspace_folders
-        .as_ref()
-        .and_then(|fs| fs.first())
-        .and_then(|f| uri_to_path(&f.uri))
-        .or_else(|| params.root_uri.as_ref().and_then(uri_to_path))
-        .or_else(|| params.root_path.as_ref().map(PathBuf::from))
-}
-
-fn with_params<P: DeserializeOwned, T: serde::Serialize>(
-    id: RequestId,
-    raw: serde_json::Value,
-    f: impl FnOnce(P) -> Result<T, String>,
-) -> Response {
-    let Ok(p) = serde_json::from_value::<P>(raw) else {
-        return Response::new_err(id, ErrorCode::InvalidParams as i32, "invalid params".into());
-    };
-    match f(p) {
-        Ok(val) => match serde_json::to_value(val) {
-            Ok(v) => Response::new_ok(id, v),
-            Err(e) => Response::new_err(id, ErrorCode::InternalError as i32, e.to_string()),
-        },
-        Err(msg) => Response::new_err(id, ErrorCode::InvalidParams as i32, msg),
-    }
-}
-
 fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Request) -> Response {
-    let id = req.id.clone();
-    match req.method.as_str() {
-        GotoDefinition::METHOD | GotoDeclaration::METHOD => {
-            handle_goto(id, req.params, |p, pos| query::definition(index, p, pos))
-        }
-        GotoImplementation::METHOD => handle_goto(id, req.params, |p, pos| {
-            query::implementation(index, p, pos)
-        }),
-        GotoTypeDefinition::METHOD => handle_goto(id, req.params, |p, pos| {
-            query::type_definition(index, p, pos)
-        }),
-        References::METHOD => with_params::<lsp_types::ReferenceParams, _>(id, req.params, |p| {
-            let opts = query::ReferenceOptions {
-                include_declaration: p.context.include_declaration,
-                exclude_tests: config.exclude_tests,
-            };
-            Ok(doc_pos(&p.text_document_position)
-                .map(|(path, pos)| query::references(index, &path, pos, opts))
+    let (id, p) = (req.id, req.params);
+    let res: Result<Value, (ErrorCode, String)> = match req.method.as_str() {
+        m @ ("textDocument/definition"
+        | "textDocument/declaration"
+        | "textDocument/implementation"
+        | "textDocument/typeDefinition") => {
+            let mut locs = doc_pos(&p)
+                .map(|(path, pos)| match m {
+                    "textDocument/implementation" => query::implementation(index, &path, pos),
+                    "textDocument/typeDefinition" => query::type_definition(index, &path, pos),
+                    _ => query::definition(index, &path, pos),
+                })
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(to_lsp_location)
-                .collect::<Vec<_>>())
-        }),
-        DocumentSymbolRequest::METHOD => {
-            with_params::<lsp_types::DocumentSymbolParams, _>(id, req.params, |p| {
-                let syms = uri_to_path(&p.text_document.uri)
-                    .and_then(|path| index.file_id(&path))
-                    .map(|fid| build_document_symbols(index, fid))
-                    .unwrap_or_default();
-                Ok(Some(DocumentSymbolResponse::Nested(syms)))
+                .filter_map(loc_json)
+                .collect::<Vec<_>>();
+            Ok(match locs.len() {
+                0 => Value::Null,
+                1 => locs.pop().unwrap(),
+                _ => Value::Array(locs),
             })
         }
-        WorkspaceSymbolRequest::METHOD => {
-            with_params::<lsp_types::WorkspaceSymbolParams, _>(id, req.params, |p| {
-                let items: Vec<SymbolInformation> = query::workspace_symbols(index, &p.query)
-                    .into_iter()
-                    .filter_map(|item| {
-                        #[allow(deprecated)]
-                        Some(SymbolInformation {
-                            name: item.name,
-                            kind: to_symbol_kind(item.kind),
-                            tags: None,
-                            deprecated: None,
-                            location: to_lsp_location(item.location)?,
-                            container_name: item.container,
-                        })
-                    })
-                    .collect();
-                Ok(Some(WorkspaceSymbolResponse::Flat(items)))
-            })
-        }
-        HoverRequest::METHOD => with_params::<lsp_types::HoverParams, _>(id, req.params, |p| {
-            Ok(doc_pos(&p.text_document_position_params)
-                .and_then(|(path, pos)| query::hover(index, &path, pos))
-                .map(|c| Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: c.markdown,
-                    }),
-                    range: c.span.map(to_lsp_range),
-                }))
-        }),
-        InlayHintRequest::METHOD => {
-            with_params::<lsp_types::InlayHintParams, _>(id, req.params, |p| {
-                let range = Span {
-                    start: from_lsp_pos(p.range.start),
-                    end: from_lsp_pos(p.range.end),
-                };
-                let hints: Vec<InlayHint> = uri_to_path(&p.text_document.uri)
-                    .map(|path| query::inlay_hints(index, &path, range))
+        "textDocument/references" => {
+            let opts = query::ReferenceOptions {
+                include_declaration: p
+                    .pointer("/context/includeDeclaration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                exclude_tests: config.exclude_tests,
+            };
+            Ok(Value::Array(
+                doc_pos(&p)
+                    .map(|(path, pos)| query::references(index, &path, pos, opts))
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|h| InlayHint {
-                        position: to_lsp_pos(h.pos),
-                        label: InlayHintLabel::String(h.label),
-                        kind: Some(InlayHintKind::TYPE),
-                        text_edits: None,
-                        tooltip: None,
-                        padding_left: h.padding_left.then_some(true),
-                        padding_right: None,
-                        data: None,
+                    .filter_map(loc_json)
+                    .collect(),
+            ))
+        }
+        "textDocument/documentSymbol" => Ok(Value::Array(
+            request_doc_path(&p)
+                .and_then(|path| index.file_id(&path))
+                .map(|fid| build_document_symbols(index, fid))
+                .unwrap_or_default(),
+        )),
+        "workspace/symbol" => {
+            let q = p.get("query").and_then(Value::as_str).unwrap_or("");
+            Ok(Value::Array(
+                query::workspace_symbols(index, q)
+                    .into_iter()
+                    .filter_map(|i| {
+                        let base = json!({
+                            "name": i.name,
+                            "kind": symbol_kind(i.kind),
+                            "location": loc_json(i.location)?,
+                        });
+                        Some(with_opt(base, "containerName", i.container.map(Into::into)))
                     })
-                    .collect();
-                Ok(hints)
-            })
+                    .collect(),
+            ))
         }
-        PrepareRenameRequest::METHOD => {
-            with_params::<lsp_types::TextDocumentPositionParams, _>(id, req.params, |p| {
-                Ok(doc_pos(&p)
-                    .and_then(|(path, pos)| query::prepare_rename(index, &path, pos))
-                    .map(
-                        |(span, placeholder)| PrepareRenameResponse::RangeWithPlaceholder {
-                            range: to_lsp_range(span),
-                            placeholder,
-                        },
-                    ))
-            })
-        }
-        Rename::METHOD => with_params::<lsp_types::RenameParams, _>(id, req.params, |p| {
-            let (path, pos) =
-                doc_pos(&p.text_document_position).ok_or_else(|| "invalid params".to_string())?;
-            #[allow(clippy::mutable_key_type)]
-            let changes = query::rename(index, &path, pos, &p.new_name)?
+        "textDocument/hover" => Ok(doc_pos(&p)
+            .and_then(|(path, pos)| query::hover(index, &path, pos))
+            .map_or(Value::Null, |c| {
+                with_opt(
+                    json!({ "contents": { "kind": "markdown", "value": c.markdown } }),
+                    "range",
+                    c.span.map(range_json),
+                )
+            })),
+        "textDocument/inlayHint" => Ok(Value::Array(
+            request_doc_path(&p)
+                .zip(p.get("range").and_then(parse_range))
+                .map(|(path, range)| query::inlay_hints(index, &path, range))
+                .unwrap_or_default()
                 .into_iter()
-                .filter_map(|(fpath, edits)| {
+                .map(|h| {
+                    with_opt(
+                        json!({ "position": pos_json(h.pos), "label": h.label, "kind": 1 }),
+                        "paddingLeft",
+                        h.padding_left.then_some(true.into()),
+                    )
+                })
+                .collect(),
+        )),
+        "textDocument/prepareRename" => Ok(doc_pos(&p)
+            .and_then(|(path, pos)| query::prepare_rename(index, &path, pos))
+            .map_or(Value::Null, |(span, placeholder)| {
+                json!({ "range": range_json(span), "placeholder": placeholder })
+            })),
+        "textDocument/rename" => (|| {
+            let bad = || (ErrorCode::InvalidParams, "invalid params".to_string());
+            let (path, pos) = doc_pos(&p).ok_or_else(bad)?;
+            let new_name = p.get("newName").and_then(Value::as_str).ok_or_else(bad)?;
+            let edits = query::rename(index, &path, pos, new_name)
+                .map_err(|e| (ErrorCode::InvalidParams, e))?;
+            let changes: Map<String, Value> = edits
+                .into_iter()
+                .filter_map(|(fpath, file_edits)| {
                     Some((
                         path_to_uri(&fpath)?,
-                        edits
-                            .into_iter()
-                            .map(|e| TextEdit {
-                                range: to_lsp_range(e.span),
-                                new_text: e.new_text,
-                            })
-                            .collect(),
+                        Value::Array(
+                            file_edits
+                                .into_iter()
+                                .map(|e| json!({ "range": range_json(e.span), "newText": e.new_text }))
+                                .collect(),
+                        ),
                     ))
                 })
                 .collect();
-            Ok(WorkspaceEdit {
-                changes: Some(changes),
-                ..Default::default()
-            })
-        }),
-        _ => Response::new_err(
-            id,
-            ErrorCode::MethodNotFound as i32,
-            format!("method not supported: {}", req.method),
-        ),
+            Ok(json!({ "changes": Value::Object(changes) }))
+        })(),
+        m => Err((ErrorCode::MethodNotFound, format!("method not supported: {m}"))),
+    };
+    match res {
+        Ok(v) => Response::new_ok(id, v),
+        Err((code, msg)) => Response::new_err(id, code as i32, msg),
     }
 }
 
-fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<DocumentSymbol> {
+fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<Value> {
     let file = index.get_file(fid);
     let src = index.file_text(&file.path);
-    let line_index = src.as_deref().map(LineIndex::new);
+    let li = src.as_deref().map(LineIndex::new);
     let defs = &file.summary.defs;
-    let mut def_children: Vec<Vec<DocumentSymbol>> = vec![Vec::new(); defs.len()];
-    let mut impl_children: rustc_hash::FxHashMap<String, Vec<DocumentSymbol>> = Default::default();
-    let mut top_level = Vec::new();
+    let mut def_children: Vec<Vec<Value>> = (0..defs.len()).map(|_| Vec::new()).collect();
+    let mut impl_children: rustc_hash::FxHashMap<String, Vec<(Pos, Value)>> = Default::default();
+    let mut top: Vec<(Pos, Value)> = Vec::new();
 
     // Walk in reverse so every child (`def_idx > parent_idx`) attaches before its parent is finalized.
     for (def_idx, def) in defs.iter().enumerate().rev() {
@@ -450,126 +356,114 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<DocumentSy
             file_id: fid,
             def_idx: def_idx as u32,
         };
-        let full_span = match (&src, &line_index) {
-            (Some(s), Some(li)) => li.span(s, def.range),
-            _ => def.name_span,
-        };
+        let full = src
+            .as_deref()
+            .zip(li.as_ref())
+            .map_or(def.name_span, |(s, l)| l.span(s, def.range));
         let mut children = std::mem::take(&mut def_children[def_idx]);
         children.reverse();
-        #[allow(deprecated)]
-        let sym = DocumentSymbol {
-            name: def.name.to_string(),
-            detail: index.def_trait_name(dref).map(|t| format!("impl {t}")),
-            kind: to_symbol_kind(def.kind),
-            tags: None,
-            deprecated: None,
-            range: to_lsp_range(full_span),
-            selection_range: to_lsp_range(def.name_span),
-            children: (!children.is_empty()).then_some(children),
-        };
+        let sym = with_opt(
+            with_opt(
+                json!({
+                    "name": def.name.as_str(),
+                    "kind": symbol_kind(def.kind),
+                    "range": range_json(full),
+                    "selectionRange": range_json(def.name_span),
+                }),
+                "detail",
+                index
+                    .def_trait_name(dref)
+                    .map(|t| format!("impl {t}").into()),
+            ),
+            "children",
+            (!children.is_empty()).then_some(Value::Array(children)),
+        );
         match def.owner {
-            DefOwner::Module => top_level.push(sym),
+            DefOwner::Module => top.push((def.name_span.start, sym)),
             DefOwner::Def(pidx) => def_children[pidx as usize].push(sym),
-            DefOwner::Impl(_) => {
-                if let Some(c) = index.def_container(dref) {
-                    impl_children.entry(c).or_default().push(sym);
-                } else {
-                    top_level.push(sym);
-                }
-            }
+            DefOwner::Impl(_) => match index.def_container(dref) {
+                Some(c) => impl_children
+                    .entry(c)
+                    .or_default()
+                    .push((def.name_span.start, sym)),
+                None => top.push((def.name_span.start, sym)),
+            },
         }
     }
-    for sym in &mut top_level {
-        if let Some(mut methods) = impl_children.remove(&sym.name) {
-            methods.reverse();
-            sym.children.get_or_insert_with(Vec::new).extend(methods);
+    for (_, sym) in &mut top {
+        if let Some(methods) = sym["name"].as_str().and_then(|n| impl_children.remove(n)) {
+            sym.as_object_mut()
+                .unwrap()
+                .entry("children")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .unwrap()
+                .extend(methods.into_iter().rev().map(|(_, v)| v));
         }
     }
-    for (container, mut orphans) in impl_children {
-        orphans.reverse();
-        for sym in &mut orphans {
-            sym.name = format!("{container}::{}", sym.name);
+    for (c, orphans) in impl_children {
+        for (pos, mut sym) in orphans.into_iter().rev() {
+            sym["name"] = format!("{c}::{}", sym["name"].as_str().unwrap_or("")).into();
+            top.push((pos, sym));
         }
-        top_level.extend(orphans);
     }
-    top_level.sort_by_key(|s| {
-        (
-            s.selection_range.start.line,
-            s.selection_range.start.character,
-        )
-    });
-    top_level
+    top.sort_by_key(|(pos, _)| *pos);
+    top.into_iter().map(|(_, v)| v).collect()
 }
 
-fn to_symbol_kind(kind: DefKind) -> SymbolKind {
+fn with_opt(mut obj: Value, key: &str, val: Option<Value>) -> Value {
+    if let Some(v) = val {
+        obj[key] = v;
+    }
+    obj
+}
+
+fn symbol_kind(kind: DefKind) -> u32 {
     match kind {
-        DefKind::Struct | DefKind::Union => SymbolKind::STRUCT,
-        DefKind::Enum => SymbolKind::ENUM,
-        DefKind::Variant => SymbolKind::ENUM_MEMBER,
-        DefKind::Trait => SymbolKind::INTERFACE,
-        DefKind::TypeAlias => SymbolKind::TYPE_PARAMETER,
-        DefKind::Function | DefKind::Macro => SymbolKind::FUNCTION,
-        DefKind::Method => SymbolKind::METHOD,
-        DefKind::Const => SymbolKind::CONSTANT,
-        DefKind::Static => SymbolKind::VARIABLE,
-        DefKind::Module => SymbolKind::MODULE,
-        DefKind::Field => SymbolKind::FIELD,
+        DefKind::Module => 2,
+        DefKind::Method => 6,
+        DefKind::Field => 8,
+        DefKind::Enum => 10,
+        DefKind::Trait => 11,
+        DefKind::Function | DefKind::Macro => 12,
+        DefKind::Static => 13,
+        DefKind::Const => 14,
+        DefKind::Variant => 22,
+        DefKind::Struct | DefKind::Union => 23,
+        DefKind::TypeAlias => 26,
     }
 }
 
-fn doc_pos(p: &lsp_types::TextDocumentPositionParams) -> Option<(PathBuf, Pos)> {
-    Some((uri_to_path(&p.text_document.uri)?, from_lsp_pos(p.position)))
+fn request_doc_path(p: &Value) -> Option<PathBuf> {
+    uri_to_path(p.pointer("/textDocument/uri")?.as_str()?)
 }
-
-fn handle_goto(
-    id: RequestId,
-    raw: serde_json::Value,
-    query_fn: impl FnOnce(&Path, Pos) -> Vec<query::Location>,
-) -> Response {
-    with_params::<lsp_types::GotoDefinitionParams, _>(id, raw, |p| {
-        let locs: Vec<LspLocation> = doc_pos(&p.text_document_position_params)
-            .map(|(path, pos)| query_fn(&path, pos))
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(to_lsp_location)
-            .collect();
-        Ok(match locs.len() {
-            0 => None,
-            1 => Some(GotoDefinitionResponse::Scalar(
-                locs.into_iter().next().unwrap(),
-            )),
-            _ => Some(GotoDefinitionResponse::Array(locs)),
-        })
+fn parse_pos(v: &Value) -> Option<Pos> {
+    Some(Pos {
+        line: v.get("line")?.as_u64()? as u32,
+        col: v.get("character")?.as_u64()? as u32,
     })
 }
-
-fn to_lsp_location(loc: query::Location) -> Option<LspLocation> {
-    Some(LspLocation {
-        uri: path_to_uri(&loc.path)?,
-        range: to_lsp_range(loc.span),
+fn parse_range(v: &Value) -> Option<Span> {
+    Some(Span {
+        start: parse_pos(v.get("start")?)?,
+        end: parse_pos(v.get("end")?)?,
     })
 }
-fn from_lsp_pos(p: Position) -> Pos {
-    Pos {
-        line: p.line,
-        col: p.character,
-    }
+fn doc_pos(p: &Value) -> Option<(PathBuf, Pos)> {
+    Some((request_doc_path(p)?, parse_pos(p.get("position")?)?))
 }
-fn to_lsp_pos(p: Pos) -> Position {
-    Position {
-        line: p.line,
-        character: p.col,
-    }
+fn pos_json(p: Pos) -> Value {
+    json!({ "line": p.line, "character": p.col })
 }
-fn to_lsp_range(s: Span) -> Range {
-    Range {
-        start: to_lsp_pos(s.start),
-        end: to_lsp_pos(s.end),
-    }
+fn range_json(s: Span) -> Value {
+    json!({ "start": pos_json(s.start), "end": pos_json(s.end) })
 }
-pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
-    url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
+fn loc_json(loc: query::Location) -> Option<Value> {
+    Some(json!({ "uri": path_to_uri(&loc.path)?, "range": range_json(loc.span) }))
 }
-pub fn path_to_uri(path: &Path) -> Option<Uri> {
-    Uri::from_str(url::Url::from_file_path(path).ok()?.as_str()).ok()
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    url::Url::parse(uri).ok()?.to_file_path().ok()
+}
+fn path_to_uri(path: &Path) -> Option<String> {
+    url::Url::from_file_path(path).ok().map(String::from)
 }

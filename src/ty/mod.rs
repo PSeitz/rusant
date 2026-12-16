@@ -1,5 +1,4 @@
 pub mod infer;
-mod infer_expr;
 pub mod lower;
 pub mod solve;
 
@@ -10,19 +9,18 @@ use crate::parse::{PrimTy, TypeHead};
 use crate::resolve::core_trait;
 
 pub use infer::{InferResult, infer_body};
-pub use lower::FnSig;
 
 pub struct Solver<'a> {
     pub index: &'a mut WorkspaceIndex,
-    pub table: &'a mut UnifyTable,
+    pub table: UnifyTable,
     pub(crate) active_assoc_traits: FxHashSet<DefRef>,
 }
 
 impl<'a> Solver<'a> {
-    pub fn new(index: &'a mut WorkspaceIndex, table: &'a mut UnifyTable) -> Self {
+    pub fn new(index: &'a mut WorkspaceIndex) -> Self {
         Self {
             index,
-            table,
+            table: UnifyTable::default(),
             active_assoc_traits: FxHashSet::default(),
         }
     }
@@ -62,10 +60,6 @@ impl TraitBound {
                 .map(|(k, v)| (k.clone(), f(v)))
                 .collect(),
         }
-    }
-
-    pub fn any_ty(&self, f: &mut impl FnMut(&Ty) -> bool) -> bool {
-        self.args.iter().any(&mut *f) || self.assoc_bindings.iter().any(|(_, v)| f(v))
     }
 }
 
@@ -229,9 +223,9 @@ impl Ty {
                 f(inner)
             }
             Ty::Fn { params, ret, .. } => params.iter().any(&mut *f) || f(ret),
-            Ty::Opaque { bounds, .. } | Ty::RigidParam { bounds, .. } => {
-                bounds.iter().any(|b| b.any_ty(f))
-            }
+            Ty::Opaque { bounds, .. } | Ty::RigidParam { bounds, .. } => bounds
+                .iter()
+                .any(|b| b.args.iter().any(&mut *f) || b.assoc_bindings.iter().any(|(_, v)| f(v))),
             Ty::Projection {
                 self_ty,
                 trait_args,
@@ -241,6 +235,13 @@ impl Ty {
         }
     }
 
+    fn format_list(tys: &[Ty], index: &WorkspaceIndex) -> String {
+        tys.iter()
+            .map(|t| t.format(index))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub fn format(&self, index: &WorkspaceIndex) -> String {
         match self {
             Ty::Adt { def, args } => {
@@ -248,45 +249,67 @@ impl Ty {
                 if args.is_empty() {
                     name.to_string()
                 } else {
-                    format!("{name}<{}>", join_tys(args, index))
+                    format!("{name}<{}>", Self::format_list(args, index))
                 }
             }
             Ty::Primitive(p) => p.as_str().to_string(),
-            Ty::Ref { mutable, inner } => format!(
-                "&{}{}",
-                if *mutable { "mut " } else { "" },
-                inner.format(index)
-            ),
-            Ty::Ptr { mutable, inner } => format!(
-                "*{} {}",
-                if *mutable { "mut" } else { "const" },
-                inner.format(index)
-            ),
-            Ty::Slice(inner) => format!("[{}]", inner.format(index)),
-            Ty::Array(inner) => format!("[{}; _]", inner.format(index)),
-            Ty::Tuple(es) if es.is_empty() => "()".to_string(),
+            Ty::Ref { mutable, inner } => {
+                format!(
+                    "&{}{}",
+                    if *mutable { "mut " } else { "" },
+                    inner.format(index)
+                )
+            }
+            Ty::Ptr { mutable, inner } => {
+                format!(
+                    "*{} {}",
+                    if *mutable { "mut" } else { "const" },
+                    inner.format(index)
+                )
+            }
+            Ty::Slice(i) => format!("[{}]", i.format(index)),
+            Ty::Array(i) => format!("[{}; _]", i.format(index)),
             Ty::Tuple(es) if es.len() == 1 => format!("({},)", es[0].format(index)),
-            Ty::Tuple(es) => format!("({})", join_tys(es, index)),
+            Ty::Tuple(es) => format!("({})", Self::format_list(es, index)),
             Ty::Fn {
                 params,
                 ret,
                 is_closure,
             } => {
-                let (p, r) = (join_tys(params, index), ret.format(index));
-                if *is_closure {
-                    format!("impl Fn({p}) -> {r}")
-                } else if r == "()" {
-                    format!("fn({p})")
-                } else {
-                    format!("fn({p}) -> {r}")
+                let (p, r) = (Self::format_list(params, index), ret.format(index));
+                match (*is_closure, r.as_str()) {
+                    (true, _) => format!("impl Fn({p}) -> {r}"),
+                    (false, "()") => format!("fn({p})"),
+                    (false, _) => format!("fn({p}) -> {r}"),
                 }
             }
             Ty::RigidParam { name, .. } => name.clone(),
             Ty::Opaque { is_dyn, bounds } => {
+                let bs: Vec<_> = bounds
+                    .iter()
+                    .map(|b| {
+                        let name = index.get_def(b.trait_def).name.as_str();
+                        let items: Vec<_> = b
+                            .args
+                            .iter()
+                            .map(|a| a.format(index))
+                            .chain(
+                                b.assoc_bindings
+                                    .iter()
+                                    .map(|(k, v)| format!("{k} = {}", v.format(index))),
+                            )
+                            .collect();
+                        if items.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{name}<{}>", items.join(", "))
+                        }
+                    })
+                    .collect();
                 format!(
                     "{} {}",
                     if *is_dyn { "dyn" } else { "impl" },
-                    format_bounds(bounds, index)
+                    bs.join(" + ")
                 )
             }
             Ty::Projection {
@@ -294,45 +317,15 @@ impl Ty {
                 trait_def,
                 assoc,
                 ..
-            } => {
-                format!(
-                    "<{} as {}>::{assoc}",
-                    self_ty.format(index),
-                    index.get_def(*trait_def).name
-                )
-            }
+            } => format!(
+                "<{} as {}>::{assoc}",
+                self_ty.format(index),
+                index.get_def(*trait_def).name
+            ),
             Ty::Infer(_) | Ty::Unknown => "{unknown}".to_string(),
             Ty::Never => "!".to_string(),
         }
     }
-}
-
-fn join_tys(tys: &[Ty], index: &WorkspaceIndex) -> String {
-    tys.iter()
-        .map(|t| t.format(index))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn format_bounds(bounds: &[TraitBound], index: &WorkspaceIndex) -> String {
-    bounds
-        .iter()
-        .map(|b| {
-            let name = index.get_def(b.trait_def).name.as_str();
-            let mut items: Vec<String> = b.args.iter().map(|a| a.format(index)).collect();
-            items.extend(
-                b.assoc_bindings
-                    .iter()
-                    .map(|(k, v)| format!("{k} = {}", v.format(index))),
-            );
-            if items.is_empty() {
-                name.to_string()
-            } else {
-                format!("{name}<{}>", items.join(", "))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,10 +546,9 @@ impl UnifyTable {
                     is_dyn: d2,
                     bounds: b2,
                 },
-            ) if d1 == d2 => {
-                matches!((b1.first(), b2.first()), (Some(x), Some(y)) if x.trait_def == y.trait_def
-                    && self.unify_slice(&x.args, &y.args, strict, d))
-            }
+            ) if d1 == d2 => b1.first().zip(b2.first()).is_some_and(|(x, y)| {
+                x.trait_def == y.trait_def && self.unify_slice(&x.args, &y.args, strict, d)
+            }),
             _ => false,
         }
     }
