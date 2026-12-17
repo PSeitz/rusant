@@ -1,6 +1,6 @@
 [package]
 name = "rusant"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Lightweight syntax-based Rust LSP for fast code navigation"
 license = "MIT"

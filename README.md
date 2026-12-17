@@ -18,7 +18,7 @@ It's opinionated, since I have very good opinions:
 
 ## `rusant` vs `rust-analyzer`
 
-Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`943b3177f`, 35 crates, 699 `.rs` files) on Apple M4 Max (64 GiB RAM), comparing `rusant 0.3.0` against `rust-analyzer 0.3.3154-standalone` (`2026-12-14`) over stdio LSP.
+Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`943b3177f`, 35 crates, 699 `.rs` files) on Apple M4 Max (64 GiB RAM), comparing `rusant 0.4.0` against `rust-analyzer 0.3.3154-standalone` (`2026-12-14`) over stdio LSP.
 
 | | `rusant` | `rust-analyzer` |
 | --- | ---: | ---: |

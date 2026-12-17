@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "rusant"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ignore",
  "lsp-server",
