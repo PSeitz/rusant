@@ -13,19 +13,19 @@ It focuses on navigation queries and leaves diagnostics, completions, refactorin
 
 It's opinionated, since I have very good opinions:
 * It ignores test code by default. Tests just add noise, when you read the code.
-* It ignores macros, since you shouldn't use them.
+* It ignores macro expansion, since you shouldn't use them.
 * It enables code navigation for all code, not just the code that happens to compile on your machine.
 
 ## `rusant` vs `rust-analyzer`
 
-Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`943b3177f`, 35 crates, 699 `.rs` files) on Apple M4 Max (64 GiB RAM), comparing `rusant 0.4.0` against `rust-analyzer 0.3.3154-standalone` (`2026-12-14`) over stdio LSP.
+Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) on Apple M4 Max (64 GiB RAM), comparing `rusant 0.4.0` against `rust-analyzer` (`2026-12-14`, default settings).
 
 | | `rusant` | `rust-analyzer` |
 | --- | ---: | ---: |
-| Cold startup | 0.69 s | 12.3 s |
-| Warm startup | 0.42 s | 9.2 s |
-| Warm `references` / `symbol` | 13.4 / 0.56 ms | 6.2 / 3.6 ms |
-| Memory | 55.6 MiB | 3.94–5.24 GiB |
+| Cold startup | 0.66 s | 12.3 s |
+| Warm startup | 0.34 s | 9.2 s |
+| Warm `references` / `symbol` | 8.1 / 0.48 ms | 6.2 / 3.6 ms |
+| Memory | 55.4 MiB | 3.94–5.24 GiB |
 | Disk (`target/`) | 0 MiB | 2.73 GiB |
 
 ## Supported LSP features
@@ -42,10 +42,10 @@ Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) `main` (`943b31
 
 ## How it works
 
-- **Parallel syntax-only scan**: parses workspace `.rs` files with `ra_ap_syntax` into a compact item and module index, keeping startup in ~100–250 ms and RSS in tens of MiB.
-- **On-demand type resolution**: parses function bodies and resolves AST types on demand using a 64-file LRU AST cache, with local Hindley-Milner unification, autoderef, generic substitution, associated-type resolution, and trait/derive matching.
-- **Lazy external dependencies and stdlib**: resolves crate dependencies from `Cargo.toml` and `Cargo.lock`, loading crates from `~/.cargo/registry/src`, `~/.cargo/git/checkouts`, path dependencies, and the `rustup` `rust-src` sysroot only when referenced.
-- **Syntax-level only**: skips `cargo check`, proc-macro expansion, and build scripts, so navigation covers code present in source files.
+- **Syntax scan on startup**: parses workspace `.rs` files in parallel with `ra_ap_syntax` into a compact item and module index, then drops the ASTs.
+- **On-demand type inference**: re-parses files on query (64-file LRU cache) to infer local types, autoderef, generics, traits, and associated types inside function bodies.
+- **Lazy dependencies**: reads `Cargo.toml` and `Cargo.lock`, loading crates from `~/.cargo` and `rust-src` only when a query reaches them.
+- **No build step**: skips `cargo check`, `build.rs`, and proc-macro expansion.
 
 ## Quickstart
 
