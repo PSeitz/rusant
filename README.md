@@ -103,20 +103,13 @@ language-servers = ["rusant"]
 
 ### VS Code
 
-Download `rusant-<version>.vsix` from [GitHub Releases](https://github.com/PSeitz/rusant/releases) and install it:
+Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=PSeitz.rusant):
 
 ```sh
-code --install-extension rusant-0.3.0.vsix
+code --install-extension PSeitz.rusant
 ```
 
-Or build the `.vsix` locally from `editors/vscode`:
-
-```sh
-cd editors/vscode
-npm install
-npm run package
-code --install-extension rusant-0.3.0.vsix
-```
+Prebuilt `.vsix` packages are also attached to [GitHub Releases](https://github.com/PSeitz/rusant/releases).
 
 Disable `rust-analyzer` in workspaces where you use `rusant` to avoid duplicate navigation results.
 
