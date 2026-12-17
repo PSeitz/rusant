@@ -226,39 +226,39 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
         m @ ("textDocument/definition"
         | "textDocument/declaration"
         | "textDocument/implementation"
-        | "textDocument/typeDefinition") => {
-            let mut locs = doc_pos(&p)
+        | "textDocument/typeDefinition"
+        | "textDocument/references") => {
+            let mut locs: Vec<_> = doc_pos(&p)
                 .map(|(path, pos)| match m {
                     "textDocument/implementation" => query::implementation(index, &path, pos),
                     "textDocument/typeDefinition" => query::type_definition(index, &path, pos),
+                    "textDocument/references" => query::references(
+                        index,
+                        &path,
+                        pos,
+                        query::ReferenceOptions {
+                            include_declaration: p
+                                .pointer("/context/includeDeclaration")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            exclude_tests: config.exclude_tests,
+                        },
+                    ),
                     _ => query::definition(index, &path, pos),
                 })
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(loc_json)
-                .collect::<Vec<_>>();
-            Ok(match locs.len() {
-                0 => Value::Null,
-                1 => locs.pop().unwrap(),
-                _ => Value::Array(locs),
+                .collect();
+            Ok(if m == "textDocument/references" {
+                Value::Array(locs)
+            } else {
+                match locs.len() {
+                    0 => Value::Null,
+                    1 => locs.pop().unwrap(),
+                    _ => Value::Array(locs),
+                }
             })
-        }
-        "textDocument/references" => {
-            let opts = query::ReferenceOptions {
-                include_declaration: p
-                    .pointer("/context/includeDeclaration")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                exclude_tests: config.exclude_tests,
-            };
-            Ok(Value::Array(
-                doc_pos(&p)
-                    .map(|(path, pos)| query::references(index, &path, pos, opts))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(loc_json)
-                    .collect(),
-            ))
         }
         "textDocument/documentSymbol" => Ok(Value::Array(
             request_doc_path(&p)
@@ -293,7 +293,12 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
             })),
         "textDocument/inlayHint" => Ok(Value::Array(
             request_doc_path(&p)
-                .zip(p.get("range").and_then(parse_range))
+                .zip(p.get("range").and_then(|r| {
+                    Some(Span {
+                        start: parse_pos(r.get("start")?)?,
+                        end: parse_pos(r.get("end")?)?,
+                    })
+                }))
                 .map(|(path, range)| query::inlay_hints(index, &path, range))
                 .unwrap_or_default()
                 .into_iter()
@@ -346,7 +351,7 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<Value> {
     let src = index.file_text(&file.path);
     let li = src.as_deref().map(LineIndex::new);
     let defs = &file.summary.defs;
-    let mut def_children: Vec<Vec<Value>> = (0..defs.len()).map(|_| Vec::new()).collect();
+    let mut def_children = vec![Vec::new(); defs.len()];
     let mut impl_children: rustc_hash::FxHashMap<String, Vec<(Pos, Value)>> = Default::default();
     let mut top: Vec<(Pos, Value)> = Vec::new();
 
@@ -362,22 +367,18 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<Value> {
             .map_or(def.name_span, |(s, l)| l.span(s, def.range));
         let mut children = std::mem::take(&mut def_children[def_idx]);
         children.reverse();
-        let sym = with_opt(
-            with_opt(
-                json!({
-                    "name": def.name.as_str(),
-                    "kind": symbol_kind(def.kind),
-                    "range": range_json(full),
-                    "selectionRange": range_json(def.name_span),
-                }),
-                "detail",
-                index
-                    .def_trait_name(dref)
-                    .map(|t| format!("impl {t}").into()),
-            ),
-            "children",
-            (!children.is_empty()).then_some(Value::Array(children)),
-        );
+        let mut sym = json!({
+            "name": def.name.as_str(),
+            "kind": symbol_kind(def.kind),
+            "range": range_json(full),
+            "selectionRange": range_json(def.name_span),
+        });
+        if let Some(t) = index.def_trait_name(dref) {
+            sym["detail"] = format!("impl {t}").into();
+        }
+        if !children.is_empty() {
+            sym["children"] = Value::Array(children);
+        }
         match def.owner {
             DefOwner::Module => top.push((def.name_span.start, sym)),
             DefOwner::Def(pidx) => def_children[pidx as usize].push(sym),
@@ -392,13 +393,14 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<Value> {
     }
     for (_, sym) in &mut top {
         if let Some(methods) = sym["name"].as_str().and_then(|n| impl_children.remove(n)) {
-            sym.as_object_mut()
+            let children = sym
+                .as_object_mut()
                 .unwrap()
                 .entry("children")
-                .or_insert_with(|| Value::Array(Vec::new()))
+                .or_insert_with(|| json!([]))
                 .as_array_mut()
-                .unwrap()
-                .extend(methods.into_iter().rev().map(|(_, v)| v));
+                .unwrap();
+            children.extend(methods.into_iter().rev().map(|(_, v)| v));
         }
     }
     for (c, orphans) in impl_children {
@@ -441,12 +443,6 @@ fn parse_pos(v: &Value) -> Option<Pos> {
     Some(Pos {
         line: v.get("line")?.as_u64()? as u32,
         col: v.get("character")?.as_u64()? as u32,
-    })
-}
-fn parse_range(v: &Value) -> Option<Span> {
-    Some(Span {
-        start: parse_pos(v.get("start")?)?,
-        end: parse_pos(v.get("end")?)?,
     })
 }
 fn doc_pos(p: &Value) -> Option<(PathBuf, Pos)> {

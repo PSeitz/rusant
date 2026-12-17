@@ -48,15 +48,14 @@ impl ExternalCrateCatalog {
     }
 
     pub fn crate_for_path(&mut self, canon_file: &Path) -> Option<String> {
-        if let Some(sysroot) = self.sysroot_library_dir() {
-            let canon_sysroot = canonicalize_or_keep(&sysroot);
-            if let Ok(rel) = canon_file.strip_prefix(&canon_sysroot) {
-                return match rel.components().next()?.as_os_str().to_str()? {
-                    first @ ("std" | "core" | "alloc") => Some(first.to_string()),
-                    "stdarch" => Some("core".to_string()),
-                    _ => None,
-                };
-            }
+        if let Some(sysroot) = self.sysroot_library_dir()
+            && let Ok(rel) = canon_file.strip_prefix(&sysroot)
+        {
+            return match rel.components().next()?.as_os_str().to_str()? {
+                first @ ("std" | "core" | "alloc") => Some(first.to_string()),
+                "stdarch" => Some("core".to_string()),
+                _ => None,
+            };
         }
         let manifest = canon_file
             .ancestors()
@@ -86,12 +85,9 @@ impl ExternalCrateCatalog {
             .rev()
             .find_map(|src| match src {
                 CrateSource::Path(p) => p.is_dir().then(|| p.clone()),
-                CrateSource::Registry(ver) => {
-                    let target = format!("{}-{ver}", pkg?);
-                    registry_roots(cargo_home?)
-                        .map(|d| d.join(&target))
-                        .find(|p| p.is_dir())
-                }
+                CrateSource::Registry(dir_name) => registry_roots(cargo_home?)
+                    .map(|d| d.join(dir_name))
+                    .find(|p| p.is_dir()),
                 CrateSource::Git(repo, rev) => find_git_checkout_dir(cargo_home?, pkg?, repo, rev),
             })
         {
@@ -110,7 +106,7 @@ impl ExternalCrateCatalog {
                     .filter(|o| o.status.success())?;
                 let lib = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
                     .join("lib/rustlib/src/rust/library");
-                lib.is_dir().then_some(lib)
+                lib.is_dir().then(|| canonicalize_or_keep(&lib))
             })
             .clone()
     }
@@ -122,15 +118,14 @@ impl ExternalCrateCatalog {
             .into_iter()
             .flatten()
         {
-            let (Some(name), Some(version), Some(src)) = (
-                pkg.get("name").and_then(toml::Value::as_str),
-                pkg.get("version").and_then(toml::Value::as_str),
-                pkg.get("source").and_then(toml::Value::as_str),
-            ) else {
+            let field = |k| pkg.get(k)?.as_str();
+            let (Some(name), Some(version), Some(src)) =
+                (field("name"), field("version"), field("source"))
+            else {
                 continue;
             };
-            let entry = if src.starts_with("registry+") {
-                Some(CrateSource::Registry(version.to_string()))
+            let Some(cs) = (if src.starts_with("registry+") {
+                Some(CrateSource::Registry(format!("{name}-{version}")))
             } else if let Some((url, rev)) =
                 src.strip_prefix("git+").and_then(|r| r.rsplit_once('#'))
             {
@@ -148,14 +143,14 @@ impl ExternalCrateCatalog {
                     .then(|| CrateSource::Git(repo.to_string(), rev_prefix))
             } else {
                 None
+            }) else {
+                continue;
             };
-            if let Some(cs) = entry {
-                let ident = SmolStr::new(name.replace('-', "_"));
-                self.crate_to_package
-                    .entry(ident.clone())
-                    .or_insert_with(|| name.to_string());
-                self.sources.entry(ident).or_default().push(cs);
-            }
+            let ident = SmolStr::new(name.replace('-', "_"));
+            self.crate_to_package
+                .entry(ident.clone())
+                .or_insert_with(|| name.to_string());
+            self.sources.entry(ident).or_default().push(cs);
         }
     }
 
@@ -180,43 +175,37 @@ impl ExternalCrateCatalog {
                 .flat_map(|t| t.values().filter_map(toml::Value::as_table)),
         );
         for c in containers {
-            for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                for (key, spec) in c
-                    .get(sec)
-                    .and_then(toml::Value::as_table)
-                    .into_iter()
-                    .flatten()
+            for (key, spec) in ["dependencies", "dev-dependencies", "build-dependencies"]
+                .into_iter()
+                .filter_map(|s| c.get(s)?.as_table())
+                .flatten()
+            {
+                let alias_ident = SmolStr::new(key.replace('-', "_"));
+                let pkg_name = spec
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(key);
+                let pkg_ident = SmolStr::new(pkg_name.replace('-', "_"));
+                if pkg_ident != alias_ident {
+                    aliases.insert(alias_ident.clone(), pkg_ident.clone());
+                }
+                self.crate_to_package
+                    .entry(pkg_ident.clone())
+                    .or_insert_with(|| pkg_name.to_string());
+                if let Some(resolved) = spec
+                    .get("path")
+                    .and_then(toml::Value::as_str)
+                    .map(|pv| crate_dir.join(pv))
+                    .filter(|p| p.is_dir())
                 {
-                    let alias_ident = SmolStr::new(key.replace('-', "_"));
-                    let pkg_name = spec
-                        .get("package")
-                        .and_then(toml::Value::as_str)
-                        .unwrap_or(key);
-                    let pkg_ident = SmolStr::new(pkg_name.replace('-', "_"));
-                    if pkg_ident != alias_ident {
-                        aliases.insert(alias_ident.clone(), pkg_ident.clone());
-                    }
-                    self.crate_to_package
-                        .entry(pkg_ident.clone())
-                        .or_insert_with(|| pkg_name.to_string());
-                    if let Some(resolved) = spec
-                        .get("path")
-                        .and_then(toml::Value::as_str)
-                        .map(|pv| crate_dir.join(pv))
-                        .filter(|p| p.is_dir())
-                    {
-                        for id in [pkg_ident, alias_ident] {
-                            self.sources
-                                .entry(id)
-                                .or_default()
-                                .push(CrateSource::Path(resolved.clone()));
-                        }
-                    }
+                    self.sources
+                        .entry(pkg_ident)
+                        .or_default()
+                        .push(CrateSource::Path(resolved));
                 }
             }
         }
-        let pkg_name = table_package_name(&tbl);
-        (pkg_name, aliases)
+        (table_package_name(&tbl), aliases)
     }
 }
 
@@ -238,17 +227,14 @@ fn find_newest_registry_dir(cargo_home: &Path, pkg_name: &str) -> Option<PathBuf
     registry_roots(cargo_home)
         .flat_map(|reg| dir_paths(&reg))
         .filter_map(|path| {
-            let ver: Vec<u32> = {
-                let rest = path
-                    .is_dir()
-                    .then(|| path.file_name()?.to_str()?.strip_prefix(&prefix))??;
-                if !rest.as_bytes().first()?.is_ascii_digit() {
-                    return None;
-                }
+            let rest = path
+                .is_dir()
+                .then(|| path.file_name()?.to_str()?.strip_prefix(&prefix))??;
+            let ver: Vec<u32> = rest.as_bytes().first()?.is_ascii_digit().then(|| {
                 rest.split(|c: char| !c.is_ascii_digit())
                     .filter_map(|p| p.parse().ok())
                     .collect()
-            };
+            })?;
             Some((ver, path))
         })
         .max_by(|a, b| a.0.cmp(&b.0))

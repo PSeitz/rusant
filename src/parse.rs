@@ -6,13 +6,13 @@ use ra_ap_syntax::{
     WalkEvent,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Pos {
     pub line: u32,
     pub col: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Span {
     pub start: Pos,
     pub end: Pos,
@@ -33,8 +33,8 @@ impl LineIndex {
         let offset = (offset as usize).min(src.len());
         let line = self
             .line_starts
-            .binary_search(&(offset as u32))
-            .unwrap_or_else(|next| next - 1);
+            .partition_point(|&s| (s as usize) <= offset)
+            - 1;
         let slice = &src[self.line_starts[line] as usize..offset];
         let col = if slice.is_ascii() {
             slice.len()
@@ -198,11 +198,12 @@ pub struct ModDecl {
     pub is_cfg_test: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct AssocBound {
-    pub owner_trait_idx: u32,
-    pub assoc_name: SmolStr,
-    pub bound_trait_short: SmolStr,
+/// One-shot registration tables produced by `parse_file` and consumed during indexing.
+#[derive(Debug, Default)]
+pub struct FileRegistration {
+    pub mod_decls: Vec<ModDecl>,
+    pub assoc_bounds: Vec<(u32, SmolStr, SmolStr)>,
+    pub root_extern_crates: Vec<(SmolStr, SmolStr)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -211,14 +212,6 @@ pub struct FileSummary {
     pub defs: Vec<Def>,
     pub impls: Vec<ImplBlock>,
     pub uses: Vec<UseImport>,
-}
-
-/// One-shot registration tables produced by `parse_file` and consumed during indexing.
-#[derive(Debug, Default)]
-pub struct FileRegistration {
-    pub mod_decls: Vec<ModDecl>,
-    pub assoc_bounds: Vec<AssocBound>,
-    pub root_extern_crates: Vec<(SmolStr, SmolStr)>,
 }
 
 impl FileSummary {
@@ -353,10 +346,9 @@ impl<'a> Collector<'a> {
 
     fn push_fields(&mut self, fields: ast::RecordFieldList, parent: u32, force_pub: Option<bool>) {
         for f in fields.fields() {
-            let is_pub = force_pub.unwrap_or_else(|| f.visibility().is_some());
             self.push_named(
                 DefKind::Field,
-                is_pub,
+                force_pub.unwrap_or_else(|| f.visibility().is_some()),
                 f.name(),
                 f.syntax(),
                 DefOwner::Def(parent),
@@ -432,17 +424,15 @@ impl<'a> Collector<'a> {
                         .bounds()
                         .filter_map(|b| ast_type_head(&b.ty()?, &[]).short_name())
                     {
-                        self.reg.assoc_bounds.push(AssocBound {
-                            owner_trait_idx: tidx,
-                            assoc_name: assoc_name.clone(),
-                            bound_trait_short: short,
-                        });
+                        self.reg
+                            .assoc_bounds
+                            .push((tidx, assoc_name.clone(), short));
                     }
                 }
             }
             ast::Item::Impl(imp) => {
                 let Some(self_ty) = imp.self_ty() else { return };
-                let tps: Vec<SmolStr> = type_params_of(imp.generic_param_list().as_ref())
+                let tps: Vec<SmolStr> = type_params_of(imp)
                     .into_iter()
                     .filter_map(|tp| tp.name().map(|n| SmolStr::new(strip_raw_ident(n.text()))))
                     .collect();
@@ -474,12 +464,10 @@ impl<'a> Collector<'a> {
             ast::Item::Static(n) => _ = self.push_item(DefKind::Static, n),
             ast::Item::MacroDef(n) => _ = self.push_item(DefKind::Macro, n),
             ast::Item::MacroRules(m) => {
-                let is_pub = m
-                    .attrs()
-                    .any(|a| a.simple_name().as_deref() == Some("macro_export"));
                 self.push_named(
                     DefKind::Macro,
-                    is_pub,
+                    m.attrs()
+                        .any(|a| a.simple_name().as_deref() == Some("macro_export")),
                     m.name(),
                     m.syntax(),
                     DefOwner::Module,
@@ -525,10 +513,8 @@ impl<'a> Collector<'a> {
                     );
                 }
             }
-            ast::Item::ExternCrate(ec) => {
-                if self.cur_mod_idx == 0
-                    && let Some(nr) = ec.name_ref()
-                {
+            ast::Item::ExternCrate(ec) if self.cur_mod_idx == 0 => {
+                if let Some(nr) = ec.name_ref() {
                     let name = SmolStr::new(strip_raw_ident(nr.text()));
                     let local = ec
                         .rename()
@@ -595,10 +581,10 @@ fn ast_type_head(ty: &ast::Type, tps: &[SmolStr]) -> TypeHead {
             .ty()
             .map_or(TypeHead::Blanket, |t| ast_type_head(&t, tps)),
         ast::Type::PathType(pt) => {
-            let Some(p) = pt.path() else {
-                return TypeHead::Blanket;
-            };
-            let Some(nr) = p.segment().and_then(|s| s.name_ref()) else {
+            let Some((p, nr)) = pt
+                .path()
+                .and_then(|p| Some((p.clone(), p.segment()?.name_ref()?)))
+            else {
                 return TypeHead::Blanket;
             };
             let last = strip_raw_ident(nr.text());
@@ -621,7 +607,7 @@ fn ast_type_head(ty: &ast::Type, tps: &[SmolStr]) -> TypeHead {
             .type_bound_list()
             .and_then(|l| {
                 l.bounds()
-                    .find_map(|b| b.ty().and_then(|t| ast_type_head(&t, &[]).short_name()))
+                    .find_map(|b| ast_type_head(&b.ty()?, &[]).short_name())
             })
             .map_or(TypeHead::Blanket, TypeHead::DynTrait),
         _ => TypeHead::Blanket,
@@ -703,22 +689,23 @@ pub fn path_segments(path: &ast::Path) -> Vec<String> {
 
 fn extract_path_attr(m: &ast::Module) -> Option<Box<str>> {
     m.attrs().find_map(|a| {
-        let ast::Meta::KeyValueMeta(kv) = a.meta()? else {
-            return None;
-        };
-        let ast::Expr::Literal(lit) =
-            (kv.path()?.syntax().text() == "path").then(|| kv.expr())??
-        else {
-            return None;
-        };
-        let raw = lit.syntax().text().to_string();
-        let trimmed = raw.trim().trim_matches('"');
-        (!trimmed.is_empty()).then(|| trimmed.into())
+        if let Some(ast::Meta::KeyValueMeta(kv)) = a.meta()
+            && kv.path().is_some_and(|p| p.syntax().text() == "path")
+            && let Some(ast::Expr::Literal(lit)) = kv.expr()
+            && let ast::LiteralKind::String(s) = lit.kind()
+            && let Ok(val) = s.value()
+            && !val.is_empty()
+        {
+            Some(val.into_owned().into_boxed_str())
+        } else {
+            None
+        }
     })
 }
 
-pub fn type_params_of(gpl: Option<&ast::GenericParamList>) -> Vec<ast::TypeParam> {
-    gpl.into_iter()
+pub fn type_params_of(node: &impl HasGenericParams) -> Vec<ast::TypeParam> {
+    node.generic_param_list()
+        .into_iter()
         .flat_map(|g| g.generic_params())
         .filter_map(|p| match p {
             ast::GenericParam::TypeParam(tp) => Some(tp),
@@ -768,30 +755,22 @@ pub fn extract_doc_comments(node: &SyntaxNode) -> Option<String> {
             }
         })
         .collect();
-    if lines.is_empty() {
-        return None;
-    }
     if lines.len() > 25 {
         lines.truncate(25);
         lines.push("...".into());
     }
-    Some(lines.join("\n"))
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 pub fn item_header(node: &SyntaxNode) -> String {
     let (mut out, mut walk) = (String::new(), node.preorder_with_tokens());
-    while let Some(event) = walk.next() {
-        let WalkEvent::Enter(elem) = event else {
-            continue;
-        };
-        let tok = match elem {
-            NodeOrToken::Node(n) => {
-                if out.is_empty() && n.kind() == SyntaxKind::ATTR && n != *node {
-                    walk.skip_subtree();
-                }
-                continue;
+    while let Some(ev) = walk.next() {
+        let WalkEvent::Enter(elem) = ev else { continue };
+        let NodeOrToken::Token(tok) = elem else {
+            if out.is_empty() && elem.kind() == SyntaxKind::ATTR && elem.as_node() != Some(node) {
+                walk.skip_subtree();
             }
-            NodeOrToken::Token(t) => t,
+            continue;
         };
         match tok.kind() {
             SyntaxKind::COMMENT | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::INNER_DOC_COMMENT => {
