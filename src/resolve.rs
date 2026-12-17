@@ -2,7 +2,7 @@ use ra_ap_syntax::SmolStr;
 use rustc_hash::FxHashSet;
 
 use crate::index::{DefRef, ModId, WorkspaceIndex};
-use crate::parse::{DefKind, PrimTy};
+use crate::parse::{DefKind, PrimitiveType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Namespace {
@@ -16,7 +16,7 @@ pub enum Namespace {
 pub enum ResolvedItem {
     Def(DefRef),
     Module(ModId),
-    Primitive(PrimTy),
+    Primitive(PrimitiveType),
 }
 
 impl ResolvedItem {
@@ -77,7 +77,7 @@ pub fn in_scope_traits(index: &mut WorkspaceIndex, cur_mod: &ModId) -> Vec<DefRe
     let (mut traits, mut visited) = (Vec::new(), FxHashSet::default());
     let mut r = Resolver::new(index);
     r.collect_traits(cur_mod, false, &mut visited, &mut traits, 0);
-    if let Some(pmod) = prelude_mod(r.index, cur_mod, "rust_2024") {
+    if let Some(pmod) = prelude_module(r.index, cur_mod, "rust_2024") {
         r.collect_traits(&pmod, true, &mut visited, &mut traits, 0);
     }
     traits
@@ -85,15 +85,15 @@ pub fn in_scope_traits(index: &mut WorkspaceIndex, cur_mod: &ModId) -> Vec<DefRe
 
 struct Resolver<'a> {
     index: &'a mut WorkspaceIndex,
-    /// Keys currently in-flight or known to resolve empty (removed once non-empty).
-    blocked: FxHashSet<(ModId, SmolStr, Namespace)>,
+    /// Lookup keys currently on the recursion stack or known to return no results. Removed once a lookup succeeds.
+    skip_lookups: FxHashSet<(ModId, SmolStr, Namespace)>,
 }
 
 impl<'a> Resolver<'a> {
     fn new(index: &'a mut WorkspaceIndex) -> Self {
         Self {
             index,
-            blocked: FxHashSet::default(),
+            skip_lookups: FxHashSet::default(),
         }
     }
 
@@ -110,7 +110,7 @@ impl<'a> Resolver<'a> {
         }
         if segments.len() == 1
             && ns == Namespace::Type
-            && let Some(p) = PrimTy::from_name(segments[0])
+            && let Some(p) = PrimitiveType::from_name(segments[0])
         {
             return vec![ResolvedItem::Primitive(p)];
         }
@@ -146,7 +146,7 @@ impl<'a> Resolver<'a> {
                     found = ["rust_2024", "v1"]
                         .into_iter()
                         .find_map(|ed| {
-                            let pmod = prelude_mod(self.index, cur_mod, ed)?;
+                            let pmod = prelude_module(self.index, cur_mod, ed)?;
                             let hits =
                                 self.lookup_in_module(&pmod, first, first_ns, true, depth + 1);
                             (!hits.is_empty()).then_some(hits)
@@ -155,7 +155,7 @@ impl<'a> Resolver<'a> {
                 }
                 if found.is_empty()
                     && matches!(first_ns, Namespace::Type | Namespace::Any)
-                    && let Some(p) = PrimTy::from_name(first)
+                    && let Some(p) = PrimitiveType::from_name(first)
                 {
                     found.push(ResolvedItem::Primitive(p));
                 }
@@ -185,7 +185,7 @@ impl<'a> Resolver<'a> {
                     ResolvedItem::Primitive(_) => {}
                 }
             }
-            dedup_resolved(&mut next);
+            dedup_items(&mut next);
             current = next;
             if current.is_empty() {
                 break;
@@ -217,12 +217,12 @@ impl<'a> Resolver<'a> {
             return Vec::new();
         }
         let key = (mod_id.clone(), SmolStr::new(name), ns);
-        if !self.blocked.insert(key.clone()) {
+        if !self.skip_lookups.insert(key.clone()) {
             return Vec::new();
         }
         let out = self.search_module(mod_id, name, ns, pub_only, depth);
         if !out.is_empty() {
-            self.blocked.remove(&key);
+            self.skip_lookups.remove(&key);
         }
         out
     }
@@ -235,7 +235,7 @@ impl<'a> Resolver<'a> {
         pub_only: bool,
         depth: u8,
     ) -> Vec<ResolvedItem> {
-        self.index.load_unloaded_mod(mod_id);
+        self.index.load_deferred_mod(mod_id);
         let mut out = Vec::new();
         if let Some(scope) = self.index.modules.get(mod_id) {
             for &dref in scope.items.get(name).into_iter().flatten() {
@@ -270,12 +270,12 @@ impl<'a> Resolver<'a> {
             !u.is_glob
                 && (!pub_only || u.is_pub)
                 && u.alias.as_deref() != Some("_")
-                && u.alias.as_deref().unwrap_or_else(|| u.last_seg()) == name
+                && u.alias.as_deref().unwrap_or_else(|| u.last_segment()) == name
         }) {
             out.extend(self.resolve_use(mod_id, &u.path, ns, depth + 1));
         }
         if !out.is_empty() {
-            dedup_resolved(&mut out);
+            dedup_items(&mut out);
             return out;
         }
         for u in uses.iter().filter(|u| u.is_glob && (!pub_only || u.is_pub)) {
@@ -295,7 +295,7 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        dedup_resolved(&mut out);
+        dedup_items(&mut out);
         out
     }
 
@@ -386,7 +386,7 @@ fn matching_children<'a>(
         .map(ResolvedItem::Def)
 }
 
-fn prelude_mod(
+fn prelude_module(
     index: &mut WorkspaceIndex,
     cur_mod: &ModId,
     edition: &'static str,
@@ -438,7 +438,7 @@ pub fn core_trait(index: &mut WorkspaceIndex, name: &str) -> Option<DefRef> {
     index.core_traits.as_ref()?.get(name).copied()
 }
 
-fn dedup_resolved(items: &mut Vec<ResolvedItem>) {
+fn dedup_items(items: &mut Vec<ResolvedItem>) {
     let mut seen = FxHashSet::default();
     items.retain(|i| seen.insert(i.clone()));
 }

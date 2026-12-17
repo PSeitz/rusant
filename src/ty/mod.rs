@@ -6,12 +6,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::index::{DefRef, ImplRef, ModId, WorkspaceIndex};
 use crate::parse::{
-    DefKind, DefOwner, PrimTy, TypeHead, extract_derive_paths, path_segments, strip_raw_ident,
-    trait_assoc_bound_lists, type_params_of,
+    DefKind, DefOwner, ImplTarget, PrimitiveType, extract_derive_paths, path_segments,
+    strip_raw_ident, trait_assoc_type_bounds, type_params_of,
 };
 use crate::resolve::{Namespace, ResolvedItem, core_trait, in_scope_traits, resolve_path};
 
-pub use infer::{InferResult, infer_body};
+pub use infer::{BodyTypes, infer_body};
 
 pub fn core_fn_traits(index: &mut WorkspaceIndex) -> [Option<DefRef>; 3] {
     ["FnOnce", "FnMut", "Fn"].map(|n| core_trait(index, n))
@@ -20,12 +20,12 @@ pub fn core_fn_traits(index: &mut WorkspaceIndex) -> [Option<DefRef>; 3] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitBound {
     pub trait_def: DefRef,
-    pub args: Vec<Ty>,
-    pub assoc_bindings: Vec<(String, Ty)>,
+    pub args: Vec<Type>,
+    pub assoc_bindings: Vec<(String, Type)>,
 }
 
 impl TraitBound {
-    pub fn new(trait_def: DefRef, args: Vec<Ty>) -> Self {
+    pub fn new(trait_def: DefRef, args: Vec<Type>) -> Self {
         Self {
             trait_def,
             args,
@@ -33,7 +33,7 @@ impl TraitBound {
         }
     }
 
-    pub fn for_each_ty_mut(&mut self, f: &mut impl FnMut(&mut Ty)) {
+    pub fn visit_types_mut(&mut self, f: &mut impl FnMut(&mut Type)) {
         self.args.iter_mut().for_each(&mut *f);
         self.assoc_bindings.iter_mut().for_each(|(_, v)| f(v));
     }
@@ -59,75 +59,75 @@ impl TraitBound {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum Ty {
-    Adt {
+pub enum Type {
+    Named {
         def: DefRef,
-        args: Vec<Ty>,
+        args: Vec<Type>,
     },
-    Primitive(PrimTy),
+    Primitive(PrimitiveType),
     Ref {
         mutable: bool,
-        inner: Box<Ty>,
+        inner: Box<Type>,
     },
     Ptr {
         mutable: bool,
-        inner: Box<Ty>,
+        inner: Box<Type>,
     },
-    Slice(Box<Ty>),
-    Array(Box<Ty>),
-    Tuple(Vec<Ty>),
+    Slice(Box<Type>),
+    Array(Box<Type>),
+    Tuple(Vec<Type>),
     Fn {
-        params: Vec<Ty>,
-        ret: Box<Ty>,
+        params: Vec<Type>,
+        ret: Box<Type>,
         is_closure: bool,
     },
-    RigidParam {
+    GenericParam {
         id: u32,
         name: String,
         bounds: Vec<TraitBound>,
     },
-    Opaque {
+    TraitBounds {
         is_dyn: bool,
         bounds: Vec<TraitBound>,
     },
-    Projection {
-        self_ty: Box<Ty>,
+    Associated {
+        self_ty: Box<Type>,
         trait_def: DefRef,
-        trait_args: Vec<Ty>,
+        trait_args: Vec<Type>,
         assoc: String,
     },
-    Infer(u32),
+    InferVar(u32),
     Never,
     #[default]
     Unknown,
 }
 
-impl Ty {
+impl Type {
     pub fn unit() -> Self {
-        Ty::Tuple(Vec::new())
+        Type::Tuple(Vec::new())
     }
-    pub fn ref_of(self, mutable: bool) -> Self {
-        Ty::Ref {
+    pub fn wrap_ref(self, mutable: bool) -> Self {
+        Type::Ref {
             mutable,
             inner: Box::new(self),
         }
     }
-    pub fn maybe_ref(self, mutable: Option<bool>) -> Self {
+    pub fn wrap_opt_ref(self, mutable: Option<bool>) -> Self {
         match mutable {
-            Some(m) => self.ref_of(m),
+            Some(m) => self.wrap_ref(m),
             None => self,
         }
     }
     pub fn is_unknown(&self) -> bool {
-        matches!(self, Ty::Unknown)
+        matches!(self, Type::Unknown)
     }
     pub fn is_unresolved(&self) -> bool {
-        matches!(self, Ty::Unknown | Ty::Infer(_) | Ty::Never)
+        matches!(self, Type::Unknown | Type::InferVar(_) | Type::Never)
     }
 
-    pub fn strip_refs(&self) -> &Ty {
+    pub fn strip_refs(&self) -> &Type {
         let mut cur = self;
-        while let Ty::Ref { inner, .. } = cur {
+        while let Type::Ref { inner, .. } = cur {
             cur = inner;
         }
         cur
@@ -135,58 +135,60 @@ impl Ty {
 
     pub fn bounds(&self) -> &[TraitBound] {
         match self {
-            Ty::RigidParam { bounds, .. } | Ty::Opaque { bounds, .. } => bounds,
+            Type::GenericParam { bounds, .. } | Type::TraitBounds { bounds, .. } => bounds,
             _ => &[],
         }
     }
 
-    /// Coarse `TypeHead` matching `WorkspaceIndex::impls_by_head` (strips `&` / `&mut`).
-    pub fn head(&self, index: &WorkspaceIndex) -> Option<TypeHead> {
+    /// Outermost `ImplTarget` key matching `WorkspaceIndex::impls_by_target`, stripping `&` and `&mut`.
+    pub fn impl_target(&self, index: &WorkspaceIndex) -> Option<ImplTarget> {
         match self {
-            Ty::Ref { inner, .. } => inner.head(index),
-            Ty::Adt { def, .. } => Some(TypeHead::Named(index.get_def(*def).name.clone())),
-            Ty::Primitive(p) => Some(TypeHead::Primitive(*p)),
-            Ty::Slice(_) => Some(TypeHead::Slice),
-            Ty::Array(_) => Some(TypeHead::Array),
-            Ty::Tuple(elems) => Some(TypeHead::Tuple(elems.len())),
-            Ty::Ptr { .. } => Some(TypeHead::Ptr),
-            Ty::Fn {
+            Type::Ref { inner, .. } => inner.impl_target(index),
+            Type::Named { def, .. } => Some(ImplTarget::Named(index.get_def(*def).name.clone())),
+            Type::Primitive(p) => Some(ImplTarget::Primitive(*p)),
+            Type::Slice(_) => Some(ImplTarget::Slice),
+            Type::Array(_) => Some(ImplTarget::Array),
+            Type::Tuple(elems) => Some(ImplTarget::Tuple(elems.len())),
+            Type::Ptr { .. } => Some(ImplTarget::Ptr),
+            Type::Fn {
                 is_closure: false, ..
-            } => Some(TypeHead::FnPtr),
-            Ty::Opaque { bounds, .. } => bounds
+            } => Some(ImplTarget::FnPtr),
+            Type::TraitBounds { bounds, .. } => bounds
                 .first()
-                .map(|b| TypeHead::DynTrait(index.get_def(b.trait_def).name.clone())),
+                .map(|b| ImplTarget::DynTrait(index.get_def(b.trait_def).name.clone())),
             _ => None,
         }
     }
 
-    /// Primary `DefRef` for `textDocument/typeDefinition` (stripping refs/ptrs/slices/arrays).
-    pub fn primary_def(&self) -> Option<DefRef> {
+    /// Definition backing this type for `textDocument/typeDefinition`, unwrapping references, pointers, slices, and arrays.
+    pub fn definition(&self) -> Option<DefRef> {
         match self {
-            Ty::Adt { def, .. } => Some(*def),
-            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Slice(inner) | Ty::Array(inner) => {
-                inner.primary_def()
-            }
-            Ty::Opaque { bounds, .. } => bounds.first().map(|b| b.trait_def),
+            Type::Named { def, .. } => Some(*def),
+            Type::Ref { inner, .. }
+            | Type::Ptr { inner, .. }
+            | Type::Slice(inner)
+            | Type::Array(inner) => inner.definition(),
+            Type::TraitBounds { bounds, .. } => bounds.first().map(|b| b.trait_def),
             _ => None,
         }
     }
 
-    /// Visit immediate child `Ty`s mutably in place.
-    pub fn for_each_child_mut(&mut self, f: &mut impl FnMut(&mut Ty)) {
+    /// Mutate each nested `Type` directly contained in `self`.
+    pub fn visit_nested_types_mut(&mut self, f: &mut impl FnMut(&mut Type)) {
         match self {
-            Ty::Adt { args, .. } | Ty::Tuple(args) => args.iter_mut().for_each(f),
-            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Slice(inner) | Ty::Array(inner) => {
-                f(inner)
-            }
-            Ty::Fn { params, ret, .. } => {
+            Type::Named { args, .. } | Type::Tuple(args) => args.iter_mut().for_each(f),
+            Type::Ref { inner, .. }
+            | Type::Ptr { inner, .. }
+            | Type::Slice(inner)
+            | Type::Array(inner) => f(inner),
+            Type::Fn { params, ret, .. } => {
                 params.iter_mut().for_each(&mut *f);
                 f(ret);
             }
-            Ty::Opaque { bounds, .. } | Ty::RigidParam { bounds, .. } => {
-                bounds.iter_mut().for_each(|b| b.for_each_ty_mut(f));
+            Type::TraitBounds { bounds, .. } | Type::GenericParam { bounds, .. } => {
+                bounds.iter_mut().for_each(|b| b.visit_types_mut(f));
             }
-            Ty::Projection {
+            Type::Associated {
                 self_ty,
                 trait_args,
                 ..
@@ -198,7 +200,7 @@ impl Ty {
         }
     }
 
-    fn format_list(tys: &[Ty], index: &WorkspaceIndex) -> String {
+    fn format_list(tys: &[Type], index: &WorkspaceIndex) -> String {
         tys.iter()
             .map(|t| t.format(index))
             .collect::<Vec<_>>()
@@ -207,7 +209,7 @@ impl Ty {
 
     pub fn format(&self, index: &WorkspaceIndex) -> String {
         match self {
-            Ty::Adt { def, args } => {
+            Type::Named { def, args } => {
                 let name = index.get_def(*def).name.as_str();
                 if args.is_empty() {
                     name.to_string()
@@ -215,22 +217,22 @@ impl Ty {
                     format!("{name}<{}>", Self::format_list(args, index))
                 }
             }
-            Ty::Primitive(p) => p.as_str().to_string(),
-            Ty::Ref { mutable, inner } => format!(
+            Type::Primitive(p) => p.as_str().to_string(),
+            Type::Ref { mutable, inner } => format!(
                 "&{}{}",
                 if *mutable { "mut " } else { "" },
                 inner.format(index)
             ),
-            Ty::Ptr { mutable, inner } => format!(
+            Type::Ptr { mutable, inner } => format!(
                 "*{} {}",
                 if *mutable { "mut" } else { "const" },
                 inner.format(index)
             ),
-            Ty::Slice(i) => format!("[{}]", i.format(index)),
-            Ty::Array(i) => format!("[{}; _]", i.format(index)),
-            Ty::Tuple(es) if es.len() == 1 => format!("({},)", es[0].format(index)),
-            Ty::Tuple(es) => format!("({})", Self::format_list(es, index)),
-            Ty::Fn {
+            Type::Slice(i) => format!("[{}]", i.format(index)),
+            Type::Array(i) => format!("[{}; _]", i.format(index)),
+            Type::Tuple(es) if es.len() == 1 => format!("({},)", es[0].format(index)),
+            Type::Tuple(es) => format!("({})", Self::format_list(es, index)),
+            Type::Fn {
                 params,
                 ret,
                 is_closure,
@@ -242,13 +244,13 @@ impl Ty {
                     (false, _) => format!("fn({p}) -> {r}"),
                 }
             }
-            Ty::RigidParam { name, .. } => name.clone(),
-            Ty::Opaque { is_dyn, bounds } => {
+            Type::GenericParam { name, .. } => name.clone(),
+            Type::TraitBounds { is_dyn, bounds } => {
                 let kw = if *is_dyn { "dyn" } else { "impl" };
                 let bs: Vec<_> = bounds.iter().map(|b| b.format(index)).collect();
                 format!("{kw} {}", bs.join(" + "))
             }
-            Ty::Projection {
+            Type::Associated {
                 self_ty,
                 trait_def,
                 assoc,
@@ -258,104 +260,109 @@ impl Ty {
                 self_ty.format(index),
                 index.get_def(*trait_def).name
             ),
-            Ty::Infer(_) | Ty::Unknown => "{unknown}".to_string(),
-            Ty::Never => "!".to_string(),
+            Type::InferVar(_) | Type::Unknown => "{unknown}".to_string(),
+            Type::Never => "!".to_string(),
         }
     }
 }
 
 #[derive(Debug, Clone)]
-enum InferVar {
-    General,
+enum VarBinding {
+    Unbound,
     Int,
     Float,
-    Bound(Ty),
+    Bound(Type),
 }
 
 #[derive(Default)]
 pub struct UnifyTable {
-    vars: Vec<InferVar>,
-    undo: Vec<(usize, InferVar)>,
+    vars: Vec<VarBinding>,
+    undo: Vec<(usize, VarBinding)>,
 }
 
 impl UnifyTable {
-    fn alloc(&mut self, var: InferVar) -> Ty {
+    fn alloc(&mut self, var: VarBinding) -> Type {
         let id = self.vars.len() as u32;
         self.vars.push(var);
-        Ty::Infer(id)
+        Type::InferVar(id)
     }
 
-    pub fn new_var(&mut self) -> Ty {
-        self.alloc(InferVar::General)
+    pub fn new_var(&mut self) -> Type {
+        self.alloc(VarBinding::Unbound)
     }
-    pub fn new_int_var(&mut self) -> Ty {
-        self.alloc(InferVar::Int)
+    pub fn new_int_var(&mut self) -> Type {
+        self.alloc(VarBinding::Int)
     }
-    pub fn new_float_var(&mut self) -> Ty {
-        self.alloc(InferVar::Float)
+    pub fn new_float_var(&mut self) -> Type {
+        self.alloc(VarBinding::Float)
     }
 
-    fn bind(&mut self, id: u32, ty: Ty) {
+    fn bind(&mut self, id: u32, ty: Type) {
         let idx = id as usize;
-        let prev = std::mem::replace(&mut self.vars[idx], InferVar::Bound(ty));
+        let prev = std::mem::replace(&mut self.vars[idx], VarBinding::Bound(ty));
         self.undo.push((idx, prev));
     }
 
-    pub fn is_int_var(&self, ty: &Ty) -> bool {
-        matches!(self.resolve_shallow(ty), Ty::Infer(id) if matches!(self.vars.get(id as usize), Some(InferVar::Int)))
+    pub fn is_int_var(&self, ty: &Type) -> bool {
+        matches!(self.follow_bindings(ty), Type::InferVar(id) if matches!(self.vars.get(id as usize), Some(VarBinding::Int)))
     }
 
-    pub fn resolve_shallow(&self, ty: &Ty) -> Ty {
+    pub fn follow_bindings(&self, ty: &Type) -> Type {
         let mut cur = ty.clone();
         for _ in 0..32 {
-            let Ty::Infer(id) = cur else { return cur };
+            let Type::InferVar(id) = cur else { return cur };
             match self.vars.get(id as usize) {
-                Some(InferVar::Bound(next)) => cur = next.clone(),
+                Some(VarBinding::Bound(next)) => cur = next.clone(),
                 _ => return cur,
             }
         }
         cur
     }
 
-    /// Resolve all bound variables in place; replace unbound int -> `i32`, float -> `f64`, general -> `Unknown`.
-    pub fn resolve_with_defaults_in_place(&self, ty: &mut Ty, depth: u8) {
+    /// Replace bound inference variables in place. Unbound integer variables default to `i32`, float variables to `f64`, and unconstrained variables to `Unknown`.
+    pub fn replace_vars_with_defaults(&self, ty: &mut Type, depth: u8) {
         if depth > 24 {
-            *ty = Ty::Unknown;
+            *ty = Type::Unknown;
             return;
         }
-        if matches!(ty, Ty::Infer(_)) {
-            *ty = self.resolve_shallow(ty);
+        if matches!(ty, Type::InferVar(_)) {
+            *ty = self.follow_bindings(ty);
         }
-        if let Ty::Infer(id) = *ty {
+        if let Type::InferVar(id) = *ty {
             *ty = match self.vars.get(id as usize) {
-                Some(InferVar::Int) => Ty::Primitive(PrimTy::I32),
-                Some(InferVar::Float) => Ty::Primitive(PrimTy::F64),
-                _ => Ty::Unknown,
+                Some(VarBinding::Int) => Type::Primitive(PrimitiveType::I32),
+                Some(VarBinding::Float) => Type::Primitive(PrimitiveType::F64),
+                _ => Type::Unknown,
             };
             return;
         }
-        ty.for_each_child_mut(&mut |c| self.resolve_with_defaults_in_place(c, depth + 1));
+        ty.visit_nested_types_mut(&mut |c| self.replace_vars_with_defaults(c, depth + 1));
     }
 
-    fn occurs(&self, id: u32, ty: &Ty, depth: u8) -> bool {
+    fn occurs(&self, id: u32, ty: &Type, depth: u8) -> bool {
         if depth > 24 {
             return true;
         }
         let d = depth + 1;
-        match self.resolve_shallow(ty) {
-            Ty::Infer(other) => other == id,
-            Ty::Adt { args, .. } | Ty::Tuple(args) => args.iter().any(|c| self.occurs(id, c, d)),
-            Ty::Ref { inner, .. } | Ty::Ptr { inner, .. } | Ty::Slice(inner) | Ty::Array(inner) => {
-                self.occurs(id, &inner, d)
+        match self.follow_bindings(ty) {
+            Type::InferVar(other) => other == id,
+            Type::Named { args, .. } | Type::Tuple(args) => {
+                args.iter().any(|c| self.occurs(id, c, d))
             }
-            Ty::Fn { params, ret, .. } => {
+            Type::Ref { inner, .. }
+            | Type::Ptr { inner, .. }
+            | Type::Slice(inner)
+            | Type::Array(inner) => self.occurs(id, &inner, d),
+            Type::Fn { params, ret, .. } => {
                 params.iter().any(|c| self.occurs(id, c, d)) || self.occurs(id, &ret, d)
             }
-            Ty::Opaque { bounds, .. } | Ty::RigidParam { bounds, .. } => bounds.iter().any(|b| {
-                b.args.iter().any(|c| self.occurs(id, c, d))
-                    || b.assoc_bindings.iter().any(|(_, v)| self.occurs(id, v, d))
-            }),
-            Ty::Projection {
+            Type::TraitBounds { bounds, .. } | Type::GenericParam { bounds, .. } => {
+                bounds.iter().any(|b| {
+                    b.args.iter().any(|c| self.occurs(id, c, d))
+                        || b.assoc_bindings.iter().any(|(_, v)| self.occurs(id, v, d))
+                })
+            }
+            Type::Associated {
                 self_ty,
                 trait_args,
                 ..
@@ -364,41 +371,41 @@ impl UnifyTable {
         }
     }
 
-    /// Lenient unification for local type inference (`Unknown` and `Never` unify with any type).
-    pub fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
+    /// Unify two types for local type inference. `Unknown` and `Never` unify with any type.
+    pub fn unify(&mut self, a: &Type, b: &Type) -> bool {
         self.unify_inner(a, b, false, 0)
     }
 
-    /// Strict unification for trait and inherent impl matching (requires concrete structure).
-    fn unify_strict(&mut self, a: &Ty, b: &Ty) -> bool {
+    /// Match two types for impl selection, requiring concrete structure and matching reference mutability.
+    fn match_concrete(&mut self, a: &Type, b: &Type) -> bool {
         self.unify_inner(a, b, true, 0)
     }
 
-    fn unify_strict_all(&mut self, a: &[Ty], b: &[Ty]) -> bool {
+    fn match_concrete_slice(&mut self, a: &[Type], b: &[Type]) -> bool {
         self.unify_slice(a, b, true, 0)
     }
 
-    fn unify_slice(&mut self, a: &[Ty], b: &[Ty], strict: bool, depth: u8) -> bool {
+    fn unify_slice(&mut self, a: &[Type], b: &[Type], strict: bool, depth: u8) -> bool {
         a.iter()
             .zip(b)
             .all(|(x, y)| self.unify_inner(x, y, strict, depth))
     }
 
-    fn unify_var(&mut self, id: u32, other: Ty) -> bool {
+    fn unify_var(&mut self, id: u32, other: Type) -> bool {
         let v1 = self.vars.get(id as usize);
-        if let Ty::Infer(id2) = other {
+        if let Type::InferVar(id2) = other {
             match (v1, self.vars.get(id2 as usize)) {
-                (_, Some(InferVar::General)) => self.bind(id2, Ty::Infer(id)),
-                (Some(InferVar::General), _)
-                | (Some(InferVar::Int), Some(InferVar::Int))
-                | (Some(InferVar::Float), Some(InferVar::Float)) => self.bind(id, other),
+                (_, Some(VarBinding::Unbound)) => self.bind(id2, Type::InferVar(id)),
+                (Some(VarBinding::Unbound), _)
+                | (Some(VarBinding::Int), Some(VarBinding::Int))
+                | (Some(VarBinding::Float), Some(VarBinding::Float)) => self.bind(id, other),
                 _ => return false,
             }
             return true;
         }
         let ok = match v1 {
-            Some(InferVar::Int) => matches!(other, Ty::Primitive(p) if p.is_integer()),
-            Some(InferVar::Float) => matches!(other, Ty::Primitive(p) if p.is_float()),
+            Some(VarBinding::Int) => matches!(other, Type::Primitive(p) if p.is_integer()),
+            Some(VarBinding::Float) => matches!(other, Type::Primitive(p) if p.is_float()),
             _ => true,
         };
         if ok && !self.occurs(id, &other, 0) {
@@ -407,45 +414,45 @@ impl UnifyTable {
         ok
     }
 
-    fn unify_inner(&mut self, a: &Ty, b: &Ty, strict: bool, depth: u8) -> bool {
+    fn unify_inner(&mut self, a: &Type, b: &Type, strict: bool, depth: u8) -> bool {
         if depth > 24 {
             return false;
         }
-        let (a, b) = (self.resolve_shallow(a), self.resolve_shallow(b));
+        let (a, b) = (self.follow_bindings(a), self.follow_bindings(b));
         if a == b {
             return true;
         }
         let d = depth + 1;
         match (&a, &b) {
-            (Ty::Unknown | Ty::Never, _) | (_, Ty::Unknown | Ty::Never) => !strict,
-            (Ty::Infer(id), _) => self.unify_var(*id, b),
-            (_, Ty::Infer(id)) => self.unify_var(*id, a),
-            (Ty::Adt { def: d1, args: a1 }, Ty::Adt { def: d2, args: a2 }) if d1 == d2 => {
+            (Type::Unknown | Type::Never, _) | (_, Type::Unknown | Type::Never) => !strict,
+            (Type::InferVar(id), _) => self.unify_var(*id, b),
+            (_, Type::InferVar(id)) => self.unify_var(*id, a),
+            (Type::Named { def: d1, args: a1 }, Type::Named { def: d2, args: a2 }) if d1 == d2 => {
                 self.unify_slice(a1, a2, strict, d)
             }
             (
-                Ty::Ref {
+                Type::Ref {
                     mutable: m1,
                     inner: i1,
                 },
-                Ty::Ref {
+                Type::Ref {
                     mutable: m2,
                     inner: i2,
                 },
             ) => (!strict || m1 == m2) && self.unify_inner(i1, i2, strict, d),
-            (Ty::Ptr { inner: i1, .. }, Ty::Ptr { inner: i2, .. })
-            | (Ty::Slice(i1), Ty::Slice(i2))
-            | (Ty::Array(i1), Ty::Array(i2)) => self.unify_inner(i1, i2, strict, d),
-            (Ty::Tuple(e1), Ty::Tuple(e2)) if e1.len() == e2.len() => {
+            (Type::Ptr { inner: i1, .. }, Type::Ptr { inner: i2, .. })
+            | (Type::Slice(i1), Type::Slice(i2))
+            | (Type::Array(i1), Type::Array(i2)) => self.unify_inner(i1, i2, strict, d),
+            (Type::Tuple(e1), Type::Tuple(e2)) if e1.len() == e2.len() => {
                 self.unify_slice(e1, e2, strict, d)
             }
             (
-                Ty::Fn {
+                Type::Fn {
                     params: p1,
                     ret: r1,
                     is_closure: c1,
                 },
-                Ty::Fn {
+                Type::Fn {
                     params: p2,
                     ret: r2,
                     is_closure: c2,
@@ -453,13 +460,13 @@ impl UnifyTable {
             ) if c1 == c2 && p1.len() == p2.len() => {
                 self.unify_slice(p1, p2, strict, d) && self.unify_inner(r1, r2, strict, d)
             }
-            (Ty::RigidParam { id: i1, .. }, Ty::RigidParam { id: i2, .. }) => i1 == i2,
+            (Type::GenericParam { id: i1, .. }, Type::GenericParam { id: i2, .. }) => i1 == i2,
             (
-                Ty::Opaque {
+                Type::TraitBounds {
                     is_dyn: d1,
                     bounds: b1,
                 },
-                Ty::Opaque {
+                Type::TraitBounds {
                     is_dyn: d2,
                     bounds: b2,
                 },
@@ -472,30 +479,30 @@ impl UnifyTable {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct FnSig {
-    pub params: Vec<Ty>,
-    pub ret: Ty,
-    pub param_bounds: Vec<(Ty, TraitBound)>,
+pub struct FnSignature {
+    pub params: Vec<Type>,
+    pub ret: Type,
+    pub param_bounds: Vec<(Type, TraitBound)>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct MatchedImpl {
     pub impl_ref: Option<ImplRef>,
-    pub trait_args: Vec<Ty>,
-    pub impl_bindings: FxHashMap<String, Ty>,
-    pub assoc_bindings: Vec<(String, Ty)>,
+    pub trait_args: Vec<Type>,
+    pub impl_bindings: FxHashMap<String, Type>,
+    pub assoc_bindings: Vec<(String, Type)>,
 }
 
 #[derive(Debug, Clone)]
-pub struct LowerScope {
+pub struct TypeScope {
     pub mod_id: ModId,
-    pub self_ty: Option<Ty>,
-    pub trait_context: Option<(DefRef, Vec<Ty>)>,
-    pub params: FxHashMap<String, Ty>,
+    pub self_ty: Option<Type>,
+    pub trait_context: Option<(DefRef, Vec<Type>)>,
+    pub params: FxHashMap<String, Type>,
     impl_node: Option<ast::Impl>,
 }
 
-impl LowerScope {
+impl TypeScope {
     pub fn new(mod_id: ModId) -> Self {
         Self {
             mod_id,
@@ -510,8 +517,8 @@ impl LowerScope {
 pub struct Solver<'a> {
     pub index: &'a mut WorkspaceIndex,
     pub table: UnifyTable,
-    active_assoc_traits: FxHashSet<DefRef>,
-    cached_traits: Option<(ModId, Vec<DefRef>)>,
+    in_progress_assoc_traits: FxHashSet<DefRef>,
+    in_scope_traits_cache: Option<(ModId, Vec<DefRef>)>,
 }
 
 impl<'a> Solver<'a> {
@@ -519,12 +526,12 @@ impl<'a> Solver<'a> {
         Self {
             index,
             table: UnifyTable::default(),
-            active_assoc_traits: FxHashSet::default(),
-            cached_traits: None,
+            in_progress_assoc_traits: FxHashSet::default(),
+            in_scope_traits_cache: None,
         }
     }
 
-    fn try_scoped<R>(&mut self, f: impl FnOnce(&mut Self) -> Option<R>) -> Option<R> {
+    fn with_rollback<R>(&mut self, f: impl FnOnce(&mut Self) -> Option<R>) -> Option<R> {
         let (undo_len, vars_len) = (self.table.undo.len(), self.table.vars.len());
         let res = f(self);
         if res.is_none() {
@@ -541,12 +548,12 @@ impl<'a> Solver<'a> {
 
     fn bind_generics(
         &mut self,
-        scope: &mut LowerScope,
+        scope: &mut TypeScope,
         node: &impl HasGenericParams,
-        args: &[Ty],
+        args: &[Type],
         use_defaults: bool,
         depth: u8,
-    ) -> Vec<Ty> {
+    ) -> Vec<Type> {
         type_params_of(node)
             .into_iter()
             .enumerate()
@@ -558,7 +565,7 @@ impl<'a> Solver<'a> {
                         use_defaults
                             .then(|| tp.default_type())
                             .flatten()
-                            .map(|dt| self.lower_ty_inner(scope, &dt, depth))
+                            .map(|dt| self.ast_type_inner(scope, &dt, depth))
                     })
                     .unwrap_or_else(|| self.table.new_var());
                 if let Some(n) = tp.name() {
@@ -574,11 +581,11 @@ impl<'a> Solver<'a> {
     pub fn def_scope(
         &mut self,
         dref: DefRef,
-        args: &[Ty],
+        args: &[Type],
         use_defaults: bool,
         depth: u8,
-    ) -> (LowerScope, Vec<Ty>) {
-        let mut scope = LowerScope::new(self.index.def_mod_id(dref));
+    ) -> (TypeScope, Vec<Type>) {
+        let mut scope = TypeScope::new(self.index.def_mod_id(dref));
         let bound = self
             .index
             .def_node::<ast::AnyHasGenericParams>(dref)
@@ -590,10 +597,10 @@ impl<'a> Solver<'a> {
     fn impl_scope(
         &mut self,
         iref: ImplRef,
-        bindings: Option<&FxHashMap<String, Ty>>,
-    ) -> Option<(ast::Impl, LowerScope)> {
+        bindings: Option<&FxHashMap<String, Type>>,
+    ) -> Option<(ast::Impl, TypeScope)> {
         let imp = self.index.impl_node(iref)?;
-        let mut scope = LowerScope::new(self.index.impl_mod_id(iref));
+        let mut scope = TypeScope::new(self.index.impl_mod_id(iref));
         match bindings {
             Some(b) => scope.params = b.clone(),
             None => _ = self.bind_generics(&mut scope, &imp, &[], false, 0),
@@ -606,20 +613,20 @@ impl<'a> Solver<'a> {
         &mut self,
         iref: ImplRef,
         trait_def: DefRef,
-    ) -> Option<(ast::Impl, LowerScope, TraitBound)> {
+    ) -> Option<(ast::Impl, TypeScope, TraitBound)> {
         let (imp, scope) = self.impl_scope(iref, None)?;
         let bound = self
-            .lower_trait_bound(&scope, &imp.trait_()?, 0)
+            .ast_trait_bound(&scope, &imp.trait_()?, 0)
             .filter(|b| b.trait_def == trait_def)?;
         Some((imp, scope, bound))
     }
 
-    pub fn add_rigid_generics(
+    pub fn add_generic_params(
         &mut self,
-        scope: &mut LowerScope,
+        scope: &mut TypeScope,
         node: &impl HasGenericParams,
         next_rigid: &mut u32,
-    ) -> Vec<Ty> {
+    ) -> Vec<Type> {
         let mut names = Vec::new();
         for tp in type_params_of(node) {
             if let Some(n) = tp.name() {
@@ -628,7 +635,7 @@ impl<'a> Solver<'a> {
                 *next_rigid += 1;
                 scope.params.insert(
                     name.clone(),
-                    Ty::RigidParam {
+                    Type::GenericParam {
                         id,
                         name: name.clone(),
                         bounds: Vec::new(),
@@ -637,9 +644,9 @@ impl<'a> Solver<'a> {
                 names.push(name);
             }
         }
-        for (subj, tb) in self.lower_generic_bounds(scope, node) {
-            if let Ty::RigidParam { name, .. } = subj
-                && let Some(Ty::RigidParam { bounds, .. }) = scope.params.get_mut(&name)
+        for (subj, tb) in self.ast_generic_bounds(scope, node) {
+            if let Type::GenericParam { name, .. } = subj
+                && let Some(Type::GenericParam { bounds, .. }) = scope.params.get_mut(&name)
             {
                 bounds.push(tb);
             }
@@ -650,15 +657,15 @@ impl<'a> Solver<'a> {
             .collect()
     }
 
-    fn lower_generic_bounds(
+    fn ast_generic_bounds(
         &mut self,
-        scope: &LowerScope,
+        scope: &TypeScope,
         node: &impl HasGenericParams,
-    ) -> Vec<(Ty, TraitBound)> {
+    ) -> Vec<(Type, TraitBound)> {
         let mut out = Vec::new();
-        let mut push = |this: &mut Self, subj: Ty, list: Option<ast::TypeBoundList>| {
+        let mut push = |this: &mut Self, subj: Type, list: Option<ast::TypeBoundList>| {
             for b in bound_types(list) {
-                if let Some(tb) = this.lower_trait_bound(scope, &b, 0) {
+                if let Some(tb) = this.ast_trait_bound(scope, &b, 0) {
                     out.push((subj.clone(), tb));
                 }
             }
@@ -672,54 +679,54 @@ impl<'a> Solver<'a> {
         }
         for pred in node.where_clause().into_iter().flat_map(|w| w.predicates()) {
             if let Some(ty) = pred.ty() {
-                let subj = self.lower_ty(scope, &ty);
+                let subj = self.ast_type(scope, &ty);
                 push(self, subj, pred.type_bound_list());
             }
         }
         out
     }
 
-    // ---- Type & signature lowering ----
+    // ---- AST type & signature resolution ----
 
-    pub fn lower_ty(&mut self, scope: &LowerScope, ty: &ast::Type) -> Ty {
-        self.lower_ty_inner(scope, ty, 0)
+    pub fn ast_type(&mut self, scope: &TypeScope, ty: &ast::Type) -> Type {
+        self.ast_type_inner(scope, ty, 0)
     }
 
-    pub fn lower_path(&mut self, scope: &LowerScope, path: &ast::Path) -> Ty {
-        self.lower_path_inner(scope, path, 0)
+    pub fn ast_path(&mut self, scope: &TypeScope, path: &ast::Path) -> Type {
+        self.ast_path_inner(scope, path, 0)
     }
 
-    pub fn lower_trait_bound(
+    pub fn ast_trait_bound(
         &mut self,
-        scope: &LowerScope,
+        scope: &TypeScope,
         ty: &ast::Type,
         depth: u8,
     ) -> Option<TraitBound> {
-        match self.lower_ty_inner(scope, ty, depth) {
-            Ty::Opaque { bounds, .. } => bounds.into_iter().next(),
+        match self.ast_type_inner(scope, ty, depth) {
+            Type::TraitBounds { bounds, .. } => bounds.into_iter().next(),
             _ => None,
         }
     }
 
-    pub fn lower_generic_args(
+    pub fn ast_generic_args(
         &mut self,
-        scope: &LowerScope,
+        scope: &TypeScope,
         gal: Option<ast::GenericArgList>,
         depth: u8,
-    ) -> (Vec<Ty>, Vec<(String, Ty)>) {
+    ) -> (Vec<Type>, Vec<(String, Type)>) {
         let (mut args, mut assoc) = (Vec::new(), Vec::new());
         for arg in gal.into_iter().flat_map(|g| g.generic_args()) {
             match arg {
                 ast::GenericArg::TypeArg(ta) => {
                     if let Some(t) = ta.ty() {
-                        args.push(self.lower_ty_inner(scope, &t, depth));
+                        args.push(self.ast_type_inner(scope, &t, depth));
                     }
                 }
                 ast::GenericArg::AssocTypeArg(a) => {
                     if let (Some(n), Some(t)) = (a.name_ref(), a.ty()) {
                         assoc.push((
                             strip_raw_ident(n.text()).to_string(),
-                            self.lower_ty_inner(scope, &t, depth),
+                            self.ast_type_inner(scope, &t, depth),
                         ));
                     }
                 }
@@ -729,53 +736,58 @@ impl<'a> Solver<'a> {
         (args, assoc)
     }
 
-    fn lower_opt_ty(&mut self, scope: &LowerScope, ty: Option<ast::Type>, depth: u8) -> Ty {
-        ty.map_or(Ty::Unknown, |t| self.lower_ty_inner(scope, &t, depth))
+    fn ast_opt_type(&mut self, scope: &TypeScope, ty: Option<ast::Type>, depth: u8) -> Type {
+        ty.map_or(Type::Unknown, |t| self.ast_type_inner(scope, &t, depth))
     }
 
-    pub fn lower_ret_ty(&mut self, scope: &LowerScope, ret: Option<ast::RetType>, depth: u8) -> Ty {
+    pub fn ast_return_type(
+        &mut self,
+        scope: &TypeScope,
+        ret: Option<ast::RetType>,
+        depth: u8,
+    ) -> Type {
         ret.and_then(|r| r.ty())
-            .map_or_else(Ty::unit, |t| self.lower_ty_inner(scope, &t, depth))
+            .map_or_else(Type::unit, |t| self.ast_type_inner(scope, &t, depth))
     }
 
-    fn lower_def_ty(&mut self, scope: &LowerScope, dref: DefRef) -> Ty {
+    fn ast_def_type(&mut self, scope: &TypeScope, dref: DefRef) -> Type {
         self.index
-            .def_ty_ast(dref)
-            .map_or(Ty::Unknown, |t| self.lower_ty(scope, &t))
+            .def_type_ast(dref)
+            .map_or(Type::Unknown, |t| self.ast_type(scope, &t))
     }
 
-    fn lower_ty_inner(&mut self, scope: &LowerScope, ty: &ast::Type, depth: u8) -> Ty {
+    fn ast_type_inner(&mut self, scope: &TypeScope, ty: &ast::Type, depth: u8) -> Type {
         if depth > 16 {
-            return Ty::Unknown;
+            return Type::Unknown;
         }
         let d = depth + 1;
         match ty {
-            ast::Type::NeverType(_) => Ty::Never,
+            ast::Type::NeverType(_) => Type::Never,
             ast::Type::InferType(_) => self.table.new_var(),
-            ast::Type::ParenType(pt) => self.lower_opt_ty(scope, pt.ty(), d),
-            ast::Type::ForType(ft) => self.lower_opt_ty(scope, ft.ty(), d),
+            ast::Type::ParenType(pt) => self.ast_opt_type(scope, pt.ty(), d),
+            ast::Type::ForType(ft) => self.ast_opt_type(scope, ft.ty(), d),
             ast::Type::RefType(rt) => self
-                .lower_opt_ty(scope, rt.ty(), d)
-                .ref_of(rt.mut_token().is_some()),
-            ast::Type::PtrType(pt) => Ty::Ptr {
+                .ast_opt_type(scope, rt.ty(), d)
+                .wrap_ref(rt.mut_token().is_some()),
+            ast::Type::PtrType(pt) => Type::Ptr {
                 mutable: pt.mut_token().is_some(),
-                inner: Box::new(self.lower_opt_ty(scope, pt.ty(), d)),
+                inner: Box::new(self.ast_opt_type(scope, pt.ty(), d)),
             },
-            ast::Type::SliceType(st) => Ty::Slice(Box::new(self.lower_opt_ty(scope, st.ty(), d))),
-            ast::Type::ArrayType(at) => Ty::Array(Box::new(self.lower_opt_ty(scope, at.ty(), d))),
-            ast::Type::TupleType(tt) => Ty::Tuple(
+            ast::Type::SliceType(st) => Type::Slice(Box::new(self.ast_opt_type(scope, st.ty(), d))),
+            ast::Type::ArrayType(at) => Type::Array(Box::new(self.ast_opt_type(scope, at.ty(), d))),
+            ast::Type::TupleType(tt) => Type::Tuple(
                 tt.fields()
-                    .map(|f| self.lower_ty_inner(scope, &f, d))
+                    .map(|f| self.ast_type_inner(scope, &f, d))
                     .collect(),
             ),
-            ast::Type::FnPtrType(ft) => Ty::Fn {
+            ast::Type::FnPtrType(ft) => Type::Fn {
                 params: ft
                     .param_list()
                     .into_iter()
                     .flat_map(|pl| pl.params())
-                    .filter_map(|p| Some(self.lower_ty_inner(scope, &p.ty()?, d)))
+                    .filter_map(|p| Some(self.ast_type_inner(scope, &p.ty()?, d)))
                     .collect(),
-                ret: Box::new(self.lower_ret_ty(scope, ft.ret_type(), d)),
+                ret: Box::new(self.ast_return_type(scope, ft.ret_type(), d)),
                 is_closure: false,
             },
             ast::Type::DynTraitType(_) | ast::Type::ImplTraitType(_) => {
@@ -786,29 +798,29 @@ impl<'a> Solver<'a> {
                 };
                 let bounds: Vec<_> = bound_types(list)
                     .into_iter()
-                    .filter_map(|t| self.lower_trait_bound(scope, &t, d))
+                    .filter_map(|t| self.ast_trait_bound(scope, &t, d))
                     .collect();
                 if bounds.is_empty() {
-                    Ty::Unknown
+                    Type::Unknown
                 } else {
-                    Ty::Opaque { is_dyn, bounds }
+                    Type::TraitBounds { is_dyn, bounds }
                 }
             }
             ast::Type::PathType(pt) => pt
                 .path()
-                .map_or(Ty::Unknown, |p| self.lower_path_inner(scope, &p, depth)),
-            _ => Ty::Unknown,
+                .map_or(Type::Unknown, |p| self.ast_path_inner(scope, &p, depth)),
+            _ => Type::Unknown,
         }
     }
 
-    fn lower_path_inner(&mut self, scope: &LowerScope, path: &ast::Path, depth: u8) -> Ty {
+    fn ast_path_inner(&mut self, scope: &TypeScope, path: &ast::Path, depth: u8) -> Type {
         if let Some((self_ast, trait_ast, assoc)) = split_qualified_path(path) {
-            let lself = self.lower_ty_inner(scope, &self_ast, depth + 1);
+            let lself = self.ast_type_inner(scope, &self_ast, depth + 1);
             return match trait_ast {
-                None => self.lower_assoc_on_ty(scope, &lself, &assoc, false),
+                None => self.assoc_type_on(scope, &lself, &assoc, false),
                 Some(tr) => {
-                    self.lower_trait_bound(scope, &tr, depth + 1)
-                        .map_or(Ty::Unknown, |tb| Ty::Projection {
+                    self.ast_trait_bound(scope, &tr, depth + 1)
+                        .map_or(Type::Unknown, |tb| Type::Associated {
                             self_ty: Box::new(lself),
                             trait_def: tb.trait_def,
                             trait_args: tb.args,
@@ -820,55 +832,55 @@ impl<'a> Solver<'a> {
 
         let segs = path_segments(path);
         if segs.is_empty() {
-            return Ty::Unknown;
+            return Type::Unknown;
         }
         let base = if segs[0] == "Self" {
-            Some((scope.self_ty.clone().unwrap_or(Ty::Unknown), true))
+            Some((scope.self_ty.clone().unwrap_or(Type::Unknown), true))
         } else {
             scope.params.get(&segs[0]).cloned().map(|t| (t, false))
         };
         if let Some((ty, is_self)) = base {
             return match segs.as_slice() {
                 [_] => ty,
-                [_, assoc] => self.lower_assoc_on_ty(scope, &ty, assoc, is_self),
-                _ => Ty::Unknown,
+                [_, assoc] => self.assoc_type_on(scope, &ty, assoc, is_self),
+                _ => Type::Unknown,
             };
         }
 
         let (mut args, mut assoc_bindings) = (Vec::new(), Vec::new());
         if let Some(seg) = path.segment() {
             (args, assoc_bindings) =
-                self.lower_generic_args(scope, seg.generic_arg_list(), depth + 1);
+                self.ast_generic_args(scope, seg.generic_arg_list(), depth + 1);
             if let Some(ppl) = seg.parenthesized_arg_list() {
-                args.push(Ty::Tuple(
+                args.push(Type::Tuple(
                     ppl.type_args()
-                        .filter_map(|ta| Some(self.lower_ty_inner(scope, &ta.ty()?, depth + 1)))
+                        .filter_map(|ta| Some(self.ast_type_inner(scope, &ta.ty()?, depth + 1)))
                         .collect(),
                 ));
                 assoc_bindings.push((
                     "Output".into(),
-                    self.lower_ret_ty(scope, seg.ret_type(), depth + 1),
+                    self.ast_return_type(scope, seg.ret_type(), depth + 1),
                 ));
             }
         }
 
         for item in resolve_path(self.index, &scope.mod_id, &segs, Namespace::Type) {
             match item {
-                ResolvedItem::Primitive(p) => return Ty::Primitive(p),
+                ResolvedItem::Primitive(p) => return Type::Primitive(p),
                 ResolvedItem::Def(def_ref) => match self.index.get_def(def_ref).kind {
                     DefKind::Struct | DefKind::Enum | DefKind::Union => {
                         let (_, args) = self.def_scope(def_ref, &args, true, depth + 1);
-                        return Ty::Adt { def: def_ref, args };
+                        return Type::Named { def: def_ref, args };
                     }
                     DefKind::TypeAlias if depth <= 14 => {
-                        let Some(rhs) = self.index.def_ty_ast(def_ref) else {
-                            return Ty::Unknown;
+                        let Some(rhs) = self.index.def_type_ast(def_ref) else {
+                            return Type::Unknown;
                         };
                         let (alias_scope, _) = self.def_scope(def_ref, &args, true, depth + 1);
-                        return self.lower_ty_inner(&alias_scope, &rhs, depth + 1);
+                        return self.ast_type_inner(&alias_scope, &rhs, depth + 1);
                     }
                     DefKind::Trait => {
-                        return Ty::Opaque {
+                        return Type::TraitBounds {
                             is_dyn: true,
                             bounds: vec![TraitBound {
                                 trait_def: def_ref,
@@ -882,22 +894,22 @@ impl<'a> Solver<'a> {
                 ResolvedItem::Module(_) => {}
             }
         }
-        Ty::Unknown
+        Type::Unknown
     }
 
-    fn project_from_bounds(
+    fn assoc_type_from_bounds(
         &self,
-        self_ty: &Ty,
+        self_ty: &Type,
         bounds: Vec<TraitBound>,
         assoc: &str,
-    ) -> Option<Ty> {
+    ) -> Option<Type> {
         bounds.into_iter().find_map(|b| {
             if let Some((_, v)) = b.assoc_bindings.iter().find(|(k, _)| k == assoc) {
                 return Some(v.clone());
             }
             self.index
                 .find_child(b.trait_def, assoc, Some(DefKind::TypeAlias))
-                .map(|_| Ty::Projection {
+                .map(|_| Type::Associated {
                     self_ty: Box::new(self_ty.clone()),
                     trait_def: b.trait_def,
                     trait_args: b.args,
@@ -906,46 +918,46 @@ impl<'a> Solver<'a> {
         })
     }
 
-    fn lower_assoc_on_ty(&mut self, scope: &LowerScope, ty: &Ty, assoc: &str, is_self: bool) -> Ty {
-        let resolved = self.table.resolve_shallow(ty);
+    fn assoc_type_on(&mut self, scope: &TypeScope, ty: &Type, assoc: &str, is_self: bool) -> Type {
+        let resolved = self.table.follow_bindings(ty);
         is_self
             .then_some(scope.trait_context.as_ref())
             .flatten()
             .and_then(|(tdef, targs)| {
                 let bounds = self.expand_bound(&TraitBound::new(*tdef, targs.clone()));
-                self.project_from_bounds(&resolved, bounds, assoc)
+                self.assoc_type_from_bounds(&resolved, bounds, assoc)
             })
             .or_else(|| {
                 let bounds = self.expanded_bounds(&resolved);
-                self.project_from_bounds(&resolved, bounds, assoc)
+                self.assoc_type_from_bounds(&resolved, bounds, assoc)
             })
             .or_else(|| {
                 let imp = scope.impl_node.clone()?;
                 let mut flat = scope.clone();
                 flat.impl_node = None;
                 let impl_bounds: Vec<_> = self
-                    .lower_generic_bounds(&flat, &imp)
+                    .ast_generic_bounds(&flat, &imp)
                     .into_iter()
                     .flat_map(|(subj, tb)| {
-                        (self.table.resolve_shallow(&subj) == resolved)
+                        (self.table.follow_bindings(&subj) == resolved)
                             .then(|| self.expand_bound(&tb))
                             .into_iter()
                             .flatten()
                     })
                     .collect();
-                self.project_from_bounds(&resolved, impl_bounds, assoc)
+                self.assoc_type_from_bounds(&resolved, impl_bounds, assoc)
             })
-            .unwrap_or(Ty::Unknown)
+            .unwrap_or(Type::Unknown)
     }
 
     pub fn fn_signature(
         &mut self,
         fn_def: DefRef,
-        self_ty: Option<Ty>,
-        impl_bindings: Option<&FxHashMap<String, Ty>>,
-        trait_context: Option<(DefRef, Vec<Ty>)>,
-        explicit_args: &[Ty],
-    ) -> FnSig {
+        self_ty: Option<Type>,
+        impl_bindings: Option<&FxHashMap<String, Type>>,
+        trait_context: Option<(DefRef, Vec<Type>)>,
+        explicit_args: &[Type],
+    ) -> FnSignature {
         let (kind, owner) = {
             let d = self.index.get_def(fn_def);
             (d.kind, d.owner)
@@ -962,41 +974,41 @@ impl<'a> Solver<'a> {
                 .map(|(imp, mut sc)| {
                     sc.self_ty = self_ty
                         .clone()
-                        .or_else(|| imp.self_ty().map(|st| self.lower_ty(&sc, &st)));
+                        .or_else(|| imp.self_ty().map(|st| self.ast_type(&sc, &st)));
                     sc
                 }),
             (_, Some((tdef, targs))) => Some(self.def_scope(*tdef, targs, false, 0).0),
             _ => None,
         }
-        .unwrap_or_else(|| LowerScope::new(self.index.def_mod_id(fn_def)));
+        .unwrap_or_else(|| TypeScope::new(self.index.def_mod_id(fn_def)));
         if scope.self_ty.is_none() {
             scope.self_ty = self_ty;
         }
         scope.trait_context = trait_context;
 
         if kind == DefKind::Const {
-            return FnSig {
-                ret: self.lower_def_ty(&scope, fn_def),
-                ..FnSig::default()
+            return FnSignature {
+                ret: self.ast_def_type(&scope, fn_def),
+                ..FnSignature::default()
             };
         }
         let Some(fn_node) = self.index.def_node::<ast::Fn>(fn_def) else {
-            return FnSig::default();
+            return FnSignature::default();
         };
 
         self.bind_generics(&mut scope, &fn_node, explicit_args, false, 0);
-        let param_bounds = self.lower_generic_bounds(&scope, &fn_node);
+        let param_bounds = self.ast_generic_bounds(&scope, &fn_node);
         let params = fn_node
             .param_list()
             .into_iter()
             .flat_map(|pl| pl.params())
-            .map(|p| self.lower_opt_ty(&scope, p.ty(), 0))
+            .map(|p| self.ast_opt_type(&scope, p.ty(), 0))
             .collect();
-        let mut ret = self.lower_ret_ty(&scope, fn_node.ret_type(), 0);
+        let mut ret = self.ast_return_type(&scope, fn_node.ret_type(), 0);
         if fn_node.async_token().is_some()
             && let Some(future_def) = core_trait(self.index, "Future")
         {
-            ret = Ty::Opaque {
+            ret = Type::TraitBounds {
                 is_dyn: false,
                 bounds: vec![TraitBound {
                     trait_def: future_def,
@@ -1005,25 +1017,25 @@ impl<'a> Solver<'a> {
                 }],
             };
         }
-        FnSig {
+        FnSignature {
             params,
             ret,
             param_bounds,
         }
     }
 
-    pub fn field_type(&mut self, adt_def: DefRef, adt_args: &[Ty], field_def: DefRef) -> Ty {
+    pub fn field_type(&mut self, adt_def: DefRef, adt_args: &[Type], field_def: DefRef) -> Type {
         let (scope, _) = self.def_scope(adt_def, adt_args, false, 0);
-        self.lower_def_ty(&scope, field_def)
+        self.ast_def_type(&scope, field_def)
     }
 
-    pub fn def_type(&mut self, def_ref: DefRef) -> Ty {
-        self.lower_def_ty(&LowerScope::new(self.index.def_mod_id(def_ref)), def_ref)
+    pub fn def_type(&mut self, def_ref: DefRef) -> Type {
+        self.ast_def_type(&TypeScope::new(self.index.def_mod_id(def_ref)), def_ref)
     }
 
-    // ---- Trait, projection & method solving ----
+    // ---- Trait, associated type & method solving ----
 
-    fn expanded_bounds(&mut self, ty: &Ty) -> Vec<TraitBound> {
+    fn expanded_bounds(&mut self, ty: &Type) -> Vec<TraitBound> {
         ty.bounds()
             .to_vec()
             .into_iter()
@@ -1045,7 +1057,7 @@ impl<'a> Solver<'a> {
             }
             let (scope, _) = self.def_scope(cur_def, &cur_args, false, 0);
             for st in &supers {
-                if let Some(tb) = self.lower_trait_bound(&scope, st, 0)
+                if let Some(tb) = self.ast_trait_bound(&scope, st, 0)
                     && visited.insert(tb.trait_def)
                 {
                     queue.push((tb.trait_def, tb.args.clone()));
@@ -1056,28 +1068,28 @@ impl<'a> Solver<'a> {
         out
     }
 
-    fn load_builtin_crates(&mut self, ty: &Ty) {
+    fn load_builtin_crates(&mut self, ty: &Type) {
         match ty.strip_refs() {
-            Ty::Slice(_) | Ty::Array(_) | Ty::Primitive(PrimTy::STR) => {
+            Type::Slice(_) | Type::Array(_) | Type::Primitive(PrimitiveType::STR) => {
                 self.index.ensure_external_crate("core");
                 self.index.ensure_external_crate("alloc");
             }
-            Ty::Primitive(_) | Ty::Ptr { .. } => _ = self.index.ensure_external_crate("core"),
+            Type::Primitive(_) | Type::Ptr { .. } => _ = self.index.ensure_external_crate("core"),
             _ => {}
         }
     }
 
     pub fn find_trait_impl(
         &mut self,
-        self_ty: &Ty,
+        self_ty: &Type,
         trait_def: DefRef,
-        trait_args: &[Ty],
+        trait_args: &[Type],
         depth: u8,
     ) -> Option<MatchedImpl> {
         if depth > 8 {
             return None;
         }
-        let self_ty = self.table.resolve_shallow(self_ty);
+        let self_ty = self.table.follow_bindings(self_ty);
         if self_ty.is_unresolved() {
             return None;
         }
@@ -1085,9 +1097,9 @@ impl<'a> Solver<'a> {
 
         for cand in self.expanded_bounds(&self_ty) {
             if cand.trait_def == trait_def
-                && let Some(m) = self.try_scoped(|s| {
+                && let Some(m) = self.with_rollback(|s| {
                     s.table
-                        .unify_strict_all(trait_args, &cand.args)
+                        .match_concrete_slice(trait_args, &cand.args)
                         .then(|| MatchedImpl {
                             trait_args: cand.args,
                             assoc_bindings: cand.assoc_bindings,
@@ -1099,13 +1111,13 @@ impl<'a> Solver<'a> {
             }
         }
 
-        if let Ty::Fn { params, ret, .. } = &self_ty
+        if let Type::Fn { params, ret, .. } = &self_ty
             && core_fn_traits(self.index).contains(&Some(trait_def))
-            && let Some(m) = self.try_scoped(|s| {
-                let tuple = Ty::Tuple(params.clone());
+            && let Some(m) = self.with_rollback(|s| {
+                let tuple = Type::Tuple(params.clone());
                 trait_args
                     .first()
-                    .is_none_or(|w| s.table.unify_strict(w, &tuple))
+                    .is_none_or(|w| s.table.match_concrete(w, &tuple))
                     .then(|| MatchedImpl {
                         trait_args: vec![tuple],
                         assoc_bindings: vec![("Output".into(), (**ret).clone())],
@@ -1116,7 +1128,7 @@ impl<'a> Solver<'a> {
             return Some(m);
         }
 
-        if let Ty::Adt { def, .. } = &self_ty
+        if let Type::Named { def, .. } = &self_ty
             && self.matches_derive(*def, trait_def)
         {
             return Some(MatchedImpl {
@@ -1126,12 +1138,12 @@ impl<'a> Solver<'a> {
         }
 
         let trait_name = self.index.get_def(trait_def).name.clone();
-        let impls: Vec<_> = [self_ty.head(self.index), Some(TypeHead::Blanket)]
+        let impls: Vec<_> = [self_ty.impl_target(self.index), Some(ImplTarget::Blanket)]
             .into_iter()
             .flatten()
             .flat_map(|h| {
                 self.index
-                    .impls_by_head
+                    .impls_by_target
                     .get(&h)
                     .into_iter()
                     .flatten()
@@ -1139,7 +1151,7 @@ impl<'a> Solver<'a> {
             })
             .collect();
         for iref in impls {
-            let Some(tshort) = self.index.get_impl(iref).trait_short.as_deref() else {
+            let Some(tshort) = self.index.get_impl(iref).trait_name.as_deref() else {
                 continue;
             };
             if tshort != trait_name.as_str()
@@ -1153,11 +1165,11 @@ impl<'a> Solver<'a> {
             {
                 continue;
             }
-            if let Some(m) = self.try_scoped(|s| {
+            if let Some(m) = self.with_rollback(|s| {
                 let (imp, scope, bound) = s.match_trait_impl_header(iref, trait_def)?;
-                let lowered_self = s.lower_ty(&scope, &imp.self_ty()?);
-                (s.table.unify_strict(&lowered_self, &self_ty)
-                    && s.table.unify_strict_all(trait_args, &bound.args)
+                let lowered_self = s.ast_type(&scope, &imp.self_ty()?);
+                (s.table.match_concrete(&lowered_self, &self_ty)
+                    && s.table.match_concrete_slice(trait_args, &bound.args)
                     && s.check_impl_bounds(&scope, &imp, depth + 1))
                 .then_some(MatchedImpl {
                     impl_ref: Some(iref),
@@ -1170,9 +1182,9 @@ impl<'a> Solver<'a> {
             }
         }
 
-        if self.active_assoc_traits.insert(trait_def) {
-            let res = self.find_via_assoc_type_bounds(&self_ty, trait_def, trait_args, depth + 1);
-            self.active_assoc_traits.remove(&trait_def);
+        if self.in_progress_assoc_traits.insert(trait_def) {
+            let res = self.find_impl_via_assoc_bounds(&self_ty, trait_def, trait_args, depth + 1);
+            self.in_progress_assoc_traits.remove(&trait_def);
             return res;
         }
         None
@@ -1197,13 +1209,13 @@ impl<'a> Solver<'a> {
             })
     }
 
-    fn check_impl_bounds(&mut self, scope: &LowerScope, imp: &ast::Impl, depth: u8) -> bool {
+    fn check_impl_bounds(&mut self, scope: &TypeScope, imp: &ast::Impl, depth: u8) -> bool {
         if depth > 8 {
             return true;
         }
-        for (subject, tb) in self.lower_generic_bounds(scope, imp) {
-            let resolved = self.table.resolve_shallow(&subject);
-            if matches!(resolved, Ty::Infer(_) | Ty::Unknown)
+        for (subject, tb) in self.ast_generic_bounds(scope, imp) {
+            let resolved = self.table.follow_bindings(&subject);
+            if matches!(resolved, Type::InferVar(_) | Type::Unknown)
                 || is_builtin_marker_trait(self.index, tb.trait_def)
             {
                 continue;
@@ -1211,7 +1223,7 @@ impl<'a> Solver<'a> {
             let mut norm_args = tb.args.clone();
             norm_args
                 .iter_mut()
-                .for_each(|t| self.normalize_in_place(t, depth + 1));
+                .for_each(|t| self.resolve_type_in_place(t, depth + 1));
             let Some(matched) = self.find_trait_impl(&resolved, tb.trait_def, &norm_args, depth)
             else {
                 return false;
@@ -1225,18 +1237,18 @@ impl<'a> Solver<'a> {
         true
     }
 
-    fn find_via_assoc_type_bounds(
+    fn find_impl_via_assoc_bounds(
         &mut self,
-        self_ty: &Ty,
+        self_ty: &Type,
         trait_def: DefRef,
-        trait_args: &[Ty],
+        trait_args: &[Type],
         depth: u8,
     ) -> Option<MatchedImpl> {
         let trait_name = self.index.get_def(trait_def).name.clone();
         let bounded_assocs = self.index.assoc_bounds_by_trait.get(&trait_name)?.clone();
-        let want_name = self_ty.head(self.index).and_then(|h| match h {
-            TypeHead::Named(n) => Some(n),
-            TypeHead::Primitive(p) => Some(SmolStr::new_static(p.as_str())),
+        let want_name = self_ty.impl_target(self.index).and_then(|h| match h {
+            ImplTarget::Named(n) => Some(n),
+            ImplTarget::Primitive(p) => Some(SmolStr::new_static(p.as_str())),
             _ => None,
         });
 
@@ -1254,25 +1266,25 @@ impl<'a> Solver<'a> {
                 {
                     continue;
                 }
-                if let Some(m) = self.try_scoped(|s| {
+                if let Some(m) = self.with_rollback(|s| {
                     let (imp, imp_scope, imp_tb) = s.match_trait_impl_header(iref, owner_trait)?;
-                    let la = s.lower_ty(&imp_scope, &assoc_ast);
-                    if !s.table.unify_strict(&la, self_ty) {
+                    let la = s.ast_type(&imp_scope, &assoc_ast);
+                    if !s.table.match_concrete(&la, self_ty) {
                         return None;
                     }
                     let tr_node = s.index.def_node::<ast::Trait>(owner_trait)?;
                     let (mut tr_scope, _) = s.def_scope(owner_trait, &imp_tb.args, false, 0);
-                    tr_scope.self_ty = Some(s.lower_ty(&imp_scope, &imp.self_ty()?));
+                    tr_scope.self_ty = Some(s.ast_type(&imp_scope, &imp.self_ty()?));
                     tr_scope.trait_context = Some((owner_trait, imp_tb.args));
-                    let mut resolved = trait_assoc_bound_lists(&tr_node)
+                    let mut resolved = trait_assoc_type_bounds(&tr_node)
                         .into_iter()
                         .filter(|(n, _)| n == &assoc_name)
                         .flat_map(|(_, bl)| bound_types(Some(bl)))
-                        .filter_map(|t| s.lower_trait_bound(&tr_scope, &t, 0))
+                        .filter_map(|t| s.ast_trait_bound(&tr_scope, &t, 0))
                         .find(|b| b.trait_def == trait_def)?;
-                    resolved.for_each_ty_mut(&mut |t| s.normalize_in_place(t, depth + 1));
+                    resolved.visit_types_mut(&mut |t| s.resolve_type_in_place(t, depth + 1));
                     s.table
-                        .unify_strict_all(trait_args, &resolved.args)
+                        .match_concrete_slice(trait_args, &resolved.args)
                         .then_some(MatchedImpl {
                             trait_args: resolved.args,
                             assoc_bindings: resolved.assoc_bindings,
@@ -1286,35 +1298,35 @@ impl<'a> Solver<'a> {
         None
     }
 
-    pub fn normalize(&mut self, ty: &Ty, depth: u8) -> Ty {
+    pub fn resolve_type(&mut self, ty: &Type, depth: u8) -> Type {
         let mut out = ty.clone();
-        self.normalize_in_place(&mut out, depth);
+        self.resolve_type_in_place(&mut out, depth);
         out
     }
 
-    pub fn normalize_in_place(&mut self, ty: &mut Ty, depth: u8) {
-        if matches!(ty, Ty::Infer(_)) {
-            *ty = self.table.resolve_shallow(ty);
+    pub fn resolve_type_in_place(&mut self, ty: &mut Type, depth: u8) {
+        if matches!(ty, Type::InferVar(_)) {
+            *ty = self.table.follow_bindings(ty);
         }
         if depth > 10 {
             return;
         }
-        if let Ty::Projection {
+        if let Type::Associated {
             self_ty,
             trait_def,
             trait_args,
             assoc,
         } = ty
         {
-            self.normalize_in_place(self_ty, depth + 1);
+            self.resolve_type_in_place(self_ty, depth + 1);
             trait_args
                 .iter_mut()
-                .for_each(|t| self.normalize_in_place(t, depth + 1));
+                .for_each(|t| self.resolve_type_in_place(t, depth + 1));
             let (td, asc) = (*trait_def, assoc.clone());
             if let Some(matched) = self.find_trait_impl(self_ty, td, trait_args, depth + 1) {
                 if let Some((_, v)) = matched.assoc_bindings.iter().find(|(k, _)| k == &asc) {
                     *ty = v.clone();
-                    self.normalize_in_place(ty, depth + 1);
+                    self.resolve_type_in_place(ty, depth + 1);
                     return;
                 }
                 if let Some(iref) = matched.impl_ref
@@ -1323,28 +1335,28 @@ impl<'a> Solver<'a> {
                         self.impl_scope(iref, Some(&matched.impl_bindings))
                 {
                     scope.self_ty = Some((**self_ty).clone());
-                    *ty = self.lower_ty(&scope, &rhs_ast);
-                    self.normalize_in_place(ty, depth + 1);
+                    *ty = self.ast_type(&scope, &rhs_ast);
+                    self.resolve_type_in_place(ty, depth + 1);
                     return;
                 }
             }
             return;
         }
-        ty.for_each_child_mut(&mut |child| self.normalize_in_place(child, depth));
+        ty.visit_nested_types_mut(&mut |child| self.resolve_type_in_place(child, depth));
     }
 
-    pub fn project_core_trait(
+    pub fn core_trait_assoc_type(
         &mut self,
-        self_ty: Ty,
+        self_ty: Type,
         trait_name: &str,
-        trait_args: Vec<Ty>,
+        trait_args: Vec<Type>,
         assoc: &str,
-    ) -> Ty {
+    ) -> Type {
         let Some(trait_def) = core_trait(self.index, trait_name) else {
-            return Ty::Unknown;
+            return Type::Unknown;
         };
-        let norm = self.normalize(
-            &Ty::Projection {
+        let norm = self.resolve_type(
+            &Type::Associated {
                 self_ty: Box::new(self_ty),
                 trait_def,
                 trait_args,
@@ -1352,32 +1364,32 @@ impl<'a> Solver<'a> {
             },
             0,
         );
-        if matches!(norm, Ty::Projection { .. }) {
-            Ty::Unknown
+        if matches!(norm, Type::Associated { .. }) {
+            Type::Unknown
         } else {
             norm
         }
     }
 
-    pub fn autoderef_chain(&mut self, ty: &Ty) -> Vec<Ty> {
+    pub fn autoderef_chain(&mut self, ty: &Type) -> Vec<Type> {
         let mut chain = Vec::new();
-        let mut cur = self.normalize(ty, 0);
+        let mut cur = self.resolve_type(ty, 0);
         for _ in 0..8 {
             if cur.is_unresolved() || chain.contains(&cur) {
                 break;
             }
             chain.push(cur.clone());
-            if let Ty::Ref { inner, .. } = &cur {
-                cur = self.normalize(inner, 0);
+            if let Type::Ref { inner, .. } = &cur {
+                cur = self.resolve_type(inner, 0);
                 continue;
             }
-            let target = self.project_core_trait(cur.clone(), "Deref", Vec::new(), "Target");
+            let target = self.core_trait_assoc_type(cur.clone(), "Deref", Vec::new(), "Target");
             if !target.is_unresolved() {
                 cur = target;
                 continue;
             }
-            if let Ty::Array(elem) = cur {
-                let slice = Ty::Slice(elem);
+            if let Type::Array(elem) = cur {
+                let slice = Type::Slice(elem);
                 if !chain.contains(&slice) {
                     chain.push(slice);
                 }
@@ -1390,15 +1402,15 @@ impl<'a> Solver<'a> {
     pub fn resolve_assoc_fn(
         &mut self,
         cur_mod: &ModId,
-        receiver_ty: &Ty,
+        receiver_ty: &Type,
         name: &str,
-        turbofish: &[Ty],
+        turbofish: &[Type],
         require_self: bool,
-    ) -> Option<(DefRef, FnSig)> {
+    ) -> Option<(DefRef, FnSignature)> {
         let steps = if require_self {
             self.autoderef_chain(receiver_ty)
         } else {
-            let norm = self.normalize(receiver_ty, 0);
+            let norm = self.resolve_type(receiver_ty, 0);
             if norm.is_unresolved() {
                 return None;
             }
@@ -1417,7 +1429,7 @@ impl<'a> Solver<'a> {
                     name,
                     require_self,
                 ) {
-                    return Some(self.build_assoc_fn(
+                    return Some(self.resolved_fn_signature(
                         mdef,
                         step,
                         None,
@@ -1430,7 +1442,7 @@ impl<'a> Solver<'a> {
         }
 
         if self
-            .cached_traits
+            .in_scope_traits_cache
             .as_ref()
             .is_none_or(|(m, _)| m != cur_mod)
         {
@@ -1441,10 +1453,10 @@ impl<'a> Solver<'a> {
                 .map(|b| b.trait_def)
                 .filter(|&d| seen.insert(d))
                 .collect();
-            self.cached_traits = Some((cur_mod.clone(), traits));
+            self.in_scope_traits_cache = Some((cur_mod.clone(), traits));
         }
         let matching: Vec<(DefRef, DefRef)> = self
-            .cached_traits
+            .in_scope_traits_cache
             .as_ref()
             .unwrap()
             .1
@@ -1466,7 +1478,7 @@ impl<'a> Solver<'a> {
         };
         for step in &steps {
             for &m in mods {
-                let recv = step.clone().maybe_ref(m);
+                let recv = step.clone().wrap_opt_ref(m);
                 for &(trait_def, trait_method) in &matching {
                     let Some(matched) = self.find_trait_impl(&recv, trait_def, &[], 0) else {
                         continue;
@@ -1482,7 +1494,7 @@ impl<'a> Solver<'a> {
                             )
                         })
                         .unwrap_or(trait_method);
-                    return Some(self.build_assoc_fn(
+                    return Some(self.resolved_fn_signature(
                         resolved_def,
                         &recv,
                         (resolved_def != trait_method).then_some(&matched.impl_bindings),
@@ -1498,21 +1510,21 @@ impl<'a> Solver<'a> {
 
     fn find_inherent_method(
         &mut self,
-        step: &Ty,
+        step: &Type,
         name: &str,
-        turbofish: &[Ty],
+        turbofish: &[Type],
         require_self: bool,
-    ) -> Option<(DefRef, FnSig)> {
-        if matches!(step, Ty::Ref { .. }) {
+    ) -> Option<(DefRef, FnSignature)> {
+        if matches!(step, Type::Ref { .. }) {
             return None;
         }
         for iref in self
             .index
-            .impls_by_head
-            .get(&step.head(self.index)?)?
+            .impls_by_target
+            .get(&step.impl_target(self.index)?)?
             .clone()
         {
-            if self.index.get_impl(iref).trait_short.is_some() {
+            if self.index.get_impl(iref).trait_name.is_some() {
                 continue;
             }
             let Some(mdef) =
@@ -1520,11 +1532,11 @@ impl<'a> Solver<'a> {
             else {
                 continue;
             };
-            if let Some(res) = self.try_scoped(|s| {
+            if let Some(res) = self.with_rollback(|s| {
                 let (imp, scope) = s.impl_scope(iref, None)?;
-                let lowered_self = s.lower_ty(&scope, &imp.self_ty()?);
-                s.table.unify_strict(&lowered_self, step).then(|| {
-                    s.build_assoc_fn(
+                let lowered_self = s.ast_type(&scope, &imp.self_ty()?);
+                s.table.match_concrete(&lowered_self, step).then(|| {
+                    s.resolved_fn_signature(
                         mdef,
                         step,
                         Some(&scope.params),
@@ -1540,15 +1552,15 @@ impl<'a> Solver<'a> {
         None
     }
 
-    fn build_assoc_fn(
+    fn resolved_fn_signature(
         &mut self,
         def: DefRef,
-        recv: &Ty,
-        impl_bindings: Option<&FxHashMap<String, Ty>>,
-        trait_context: Option<(DefRef, Vec<Ty>)>,
-        turbofish: &[Ty],
+        recv: &Type,
+        impl_bindings: Option<&FxHashMap<String, Type>>,
+        trait_context: Option<(DefRef, Vec<Type>)>,
+        turbofish: &[Type],
         require_self: bool,
-    ) -> (DefRef, FnSig) {
+    ) -> (DefRef, FnSignature) {
         let mut sig = self.fn_signature(
             def,
             Some(recv.clone()),
@@ -1561,33 +1573,33 @@ impl<'a> Solver<'a> {
         }
         sig.params
             .iter_mut()
-            .for_each(|t| self.normalize_in_place(t, 0));
-        self.normalize_in_place(&mut sig.ret, 0);
+            .for_each(|t| self.resolve_type_in_place(t, 0));
+        self.resolve_type_in_place(&mut sig.ret, 0);
         for (s, b) in &mut sig.param_bounds {
-            self.normalize_in_place(s, 0);
-            b.for_each_ty_mut(&mut |t| self.normalize_in_place(t, 0));
+            self.resolve_type_in_place(s, 0);
+            b.visit_types_mut(&mut |t| self.resolve_type_in_place(t, 0));
         }
         (def, sig)
     }
 
     pub fn resolve_field_access(
         &mut self,
-        receiver_ty: &Ty,
+        receiver_ty: &Type,
         field_name: &str,
-    ) -> Option<(Option<DefRef>, Ty)> {
+    ) -> Option<(Option<DefRef>, Type)> {
         for step in self.autoderef_chain(receiver_ty) {
             match step {
-                Ty::Tuple(elems) => {
+                Type::Tuple(elems) => {
                     if let Ok(idx) = field_name.parse::<usize>()
                         && let Some(et) = elems.get(idx)
                     {
                         return Some((None, et.clone()));
                     }
                 }
-                Ty::Adt { def, args } => {
+                Type::Named { def, args } => {
                     if let Some(c) = self.index.find_child(def, field_name, Some(DefKind::Field)) {
                         let fty = self.field_type(def, &args, c);
-                        return Some((Some(c), self.normalize(&fty, 0)));
+                        return Some((Some(c), self.resolve_type(&fty, 0)));
                     }
                 }
                 _ => {}
@@ -1645,5 +1657,5 @@ fn impl_assoc_ty_ast(index: &mut WorkspaceIndex, iref: ImplRef, name: &str) -> O
         let d = index.get_def(r);
         d.kind == DefKind::TypeAlias && d.name == name
     })?;
-    index.def_ty_ast(r)
+    index.def_type_ast(r)
 }

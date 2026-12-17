@@ -85,7 +85,7 @@ impl ExternalCrateCatalog {
             .rev()
             .find_map(|src| match src {
                 CrateSource::Path(p) => p.is_dir().then(|| p.clone()),
-                CrateSource::Registry(dir_name) => registry_roots(cargo_home?)
+                CrateSource::Registry(dir_name) => registry_src_dirs(cargo_home?)
                     .map(|d| d.join(dir_name))
                     .find(|p| p.is_dir()),
                 CrateSource::Git(repo, rev) => find_git_checkout_dir(cargo_home?, pkg?, repo, rev),
@@ -205,11 +205,11 @@ impl ExternalCrateCatalog {
                 }
             }
         }
-        (table_package_name(&tbl), aliases)
+        (package_name_from_toml(&tbl), aliases)
     }
 }
 
-fn dir_paths(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+fn child_paths(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     fs::read_dir(dir)
         .ok()
         .into_iter()
@@ -218,14 +218,14 @@ fn dir_paths(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
         .map(|e| e.path())
 }
 
-fn registry_roots(cargo_home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    dir_paths(&cargo_home.join("registry/src"))
+fn registry_src_dirs(cargo_home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    child_paths(&cargo_home.join("registry/src"))
 }
 
 fn find_newest_registry_dir(cargo_home: &Path, pkg_name: &str) -> Option<PathBuf> {
     let prefix = format!("{pkg_name}-");
-    registry_roots(cargo_home)
-        .flat_map(|reg| dir_paths(&reg))
+    registry_src_dirs(cargo_home)
+        .flat_map(|reg| child_paths(&reg))
         .filter_map(|path| {
             let rest = path
                 .is_dir()
@@ -248,7 +248,7 @@ fn find_git_checkout_dir(
     rev_prefix: &str,
 ) -> Option<PathBuf> {
     let prefix = format!("{repo_hint}-");
-    let rev_dir = dir_paths(&cargo_home.join("git/checkouts"))
+    let rev_dir = child_paths(&cargo_home.join("git/checkouts"))
         .filter(|co| {
             co.file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
@@ -259,7 +259,7 @@ fn find_git_checkout_dir(
     if has_pkg(&rev_dir) {
         return Some(rev_dir);
     }
-    dir_paths(&rev_dir)
+    child_paths(&rev_dir)
         .find(|p| p.is_dir() && has_pkg(p))
         .or(Some(rev_dir))
 }
@@ -268,7 +268,7 @@ fn read_toml(toml_path: &Path) -> Option<toml::Table> {
     fs::read_to_string(toml_path).ok()?.parse().ok()
 }
 
-fn table_package_name(tbl: &toml::Table) -> Option<String> {
+fn package_name_from_toml(tbl: &toml::Table) -> Option<String> {
     tbl.get("package")?
         .get("name")?
         .as_str()
@@ -280,5 +280,5 @@ pub fn manifest_has_workspace(manifest: &Path) -> bool {
 }
 
 fn read_package_name(toml_path: &Path) -> Option<String> {
-    table_package_name(&read_toml(toml_path)?)
+    package_name_from_toml(&read_toml(toml_path)?)
 }

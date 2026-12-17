@@ -4,7 +4,7 @@ use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response
 use serde_json::{Map, Value, json};
 
 use crate::index::{DefRef, FileId, WorkspaceIndex, canonicalize_or_keep, resolve_workspace_root};
-use crate::parse::{DefKind, DefOwner, LineIndex, Pos, Span};
+use crate::parse::{DefKind, DefOwner, LineIndex, Position, Span};
 use crate::query;
 
 #[derive(Debug, Clone, Copy)]
@@ -51,7 +51,7 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     if let Some(opts) = init.get("initializationOptions") {
         apply_settings(&mut config, opts);
     }
-    let mut workspaces = WorkspaceSet::default();
+    let mut workspaces = Workspaces::default();
     let root = ["/workspaceFolders/0/uri", "/rootUri"]
         .into_iter()
         .find_map(|p| init.pointer(p)?.as_str().and_then(uri_to_path))
@@ -86,11 +86,7 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-fn handle_notification(
-    workspaces: &mut WorkspaceSet,
-    config: &mut ServerConfig,
-    not: Notification,
-) {
+fn handle_notification(workspaces: &mut Workspaces, config: &mut ServerConfig, not: Notification) {
     let p = not.params;
     match not.method.as_str() {
         "workspace/didChangeConfiguration" => {
@@ -142,12 +138,12 @@ fn handle_notification(
 }
 
 #[derive(Default)]
-struct WorkspaceSet {
+struct Workspaces {
     workspaces: Vec<WorkspaceIndex>,
     active: Option<usize>,
 }
 
-impl WorkspaceSet {
+impl Workspaces {
     fn add_root(&mut self, root: &Path) -> usize {
         let resolved = resolve_workspace_root(&canonicalize_or_keep(root));
         self.workspaces
@@ -166,11 +162,7 @@ impl WorkspaceSet {
             .filter(|(_, w)| canon.starts_with(&w.root))
             .max_by_key(|(_, w)| w.root.as_os_str().len())
             .map(|(i, _)| i)
-            .or_else(|| {
-                self.workspaces
-                    .iter()
-                    .position(|w| w.has_indexed_file(canon))
-            })
+            .or_else(|| self.workspaces.iter().position(|w| w.contains_file(canon)))
     }
 
     fn existing_for_doc(&mut self, doc_path: &Path) -> Option<&mut WorkspaceIndex> {
@@ -188,7 +180,7 @@ impl WorkspaceSet {
                         active
                             .into_iter()
                             .chain((0..len).filter(|&i| Some(i) != active))
-                            .find(|&i| self.workspaces[i].connect_external_file(&canon))
+                            .find(|&i| self.workspaces[i].try_load_external_file(&canon))
                     })
                     .unwrap_or_else(|| {
                         let raw = find_project_root(&canon)
@@ -228,7 +220,7 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
         | "textDocument/implementation"
         | "textDocument/typeDefinition"
         | "textDocument/references") => {
-            let mut locs: Vec<_> = doc_pos(&p)
+            let mut locs: Vec<_> = request_doc_position(&p)
                 .map(|(path, pos)| match m {
                     "textDocument/implementation" => query::implementation(index, &path, pos),
                     "textDocument/typeDefinition" => query::type_definition(index, &path, pos),
@@ -248,7 +240,7 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
                 })
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(loc_json)
+                .filter_map(location_json)
                 .collect();
             Ok(if m == "textDocument/references" {
                 Value::Array(locs)
@@ -275,17 +267,17 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
                         let base = json!({
                             "name": i.name,
                             "kind": symbol_kind(i.kind),
-                            "location": loc_json(i.location)?,
+                            "location": location_json(i.location)?,
                         });
-                        Some(with_opt(base, "containerName", i.container.map(Into::into)))
+                        Some(insert_if_some(base, "containerName", i.container.map(Into::into)))
                     })
                     .collect(),
             ))
         }
-        "textDocument/hover" => Ok(doc_pos(&p)
+        "textDocument/hover" => Ok(request_doc_position(&p)
             .and_then(|(path, pos)| query::hover(index, &path, pos))
             .map_or(Value::Null, |c| {
-                with_opt(
+                insert_if_some(
                     json!({ "contents": { "kind": "markdown", "value": c.markdown } }),
                     "range",
                     c.span.map(range_json),
@@ -295,30 +287,30 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
             request_doc_path(&p)
                 .zip(p.get("range").and_then(|r| {
                     Some(Span {
-                        start: parse_pos(r.get("start")?)?,
-                        end: parse_pos(r.get("end")?)?,
+                        start: parse_position(r.get("start")?)?,
+                        end: parse_position(r.get("end")?)?,
                     })
                 }))
                 .map(|(path, range)| query::inlay_hints(index, &path, range))
                 .unwrap_or_default()
                 .into_iter()
                 .map(|h| {
-                    with_opt(
-                        json!({ "position": pos_json(h.pos), "label": h.label, "kind": 1 }),
+                    insert_if_some(
+                        json!({ "position": position_json(h.pos), "label": h.label, "kind": 1 }),
                         "paddingLeft",
                         h.padding_left.then_some(true.into()),
                     )
                 })
                 .collect(),
         )),
-        "textDocument/prepareRename" => Ok(doc_pos(&p)
+        "textDocument/prepareRename" => Ok(request_doc_position(&p)
             .and_then(|(path, pos)| query::prepare_rename(index, &path, pos))
             .map_or(Value::Null, |(span, placeholder)| {
                 json!({ "range": range_json(span), "placeholder": placeholder })
             })),
         "textDocument/rename" => (|| {
             let bad = || (ErrorCode::InvalidParams, "invalid params".to_string());
-            let (path, pos) = doc_pos(&p).ok_or_else(bad)?;
+            let (path, pos) = request_doc_position(&p).ok_or_else(bad)?;
             let new_name = p.get("newName").and_then(Value::as_str).ok_or_else(bad)?;
             let edits = query::rename(index, &path, pos, new_name)
                 .map_err(|e| (ErrorCode::InvalidParams, e))?;
@@ -352,8 +344,9 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<Value> {
     let li = src.as_deref().map(LineIndex::new);
     let defs = &file.summary.defs;
     let mut def_children = vec![Vec::new(); defs.len()];
-    let mut impl_children: rustc_hash::FxHashMap<String, Vec<(Pos, Value)>> = Default::default();
-    let mut top: Vec<(Pos, Value)> = Vec::new();
+    let mut impl_children: rustc_hash::FxHashMap<String, Vec<(Position, Value)>> =
+        Default::default();
+    let mut top: Vec<(Position, Value)> = Vec::new();
 
     // Walk in reverse so every child (`def_idx > parent_idx`) attaches before its parent is finalized.
     for (def_idx, def) in defs.iter().enumerate().rev() {
@@ -413,7 +406,7 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<Value> {
     top.into_iter().map(|(_, v)| v).collect()
 }
 
-fn with_opt(mut obj: Value, key: &str, val: Option<Value>) -> Value {
+fn insert_if_some(mut obj: Value, key: &str, val: Option<Value>) -> Value {
     if let Some(v) = val {
         obj[key] = v;
     }
@@ -439,22 +432,22 @@ fn symbol_kind(kind: DefKind) -> u32 {
 fn request_doc_path(p: &Value) -> Option<PathBuf> {
     uri_to_path(p.pointer("/textDocument/uri")?.as_str()?)
 }
-fn parse_pos(v: &Value) -> Option<Pos> {
-    Some(Pos {
+fn parse_position(v: &Value) -> Option<Position> {
+    Some(Position {
         line: v.get("line")?.as_u64()? as u32,
         col: v.get("character")?.as_u64()? as u32,
     })
 }
-fn doc_pos(p: &Value) -> Option<(PathBuf, Pos)> {
-    Some((request_doc_path(p)?, parse_pos(p.get("position")?)?))
+fn request_doc_position(p: &Value) -> Option<(PathBuf, Position)> {
+    Some((request_doc_path(p)?, parse_position(p.get("position")?)?))
 }
-fn pos_json(p: Pos) -> Value {
+fn position_json(p: Position) -> Value {
     json!({ "line": p.line, "character": p.col })
 }
 fn range_json(s: Span) -> Value {
-    json!({ "start": pos_json(s.start), "end": pos_json(s.end) })
+    json!({ "start": position_json(s.start), "end": position_json(s.end) })
 }
-fn loc_json(loc: query::Location) -> Option<Value> {
+fn location_json(loc: query::Location) -> Option<Value> {
     Some(json!({ "uri": path_to_uri(&loc.path)?, "range": range_json(loc.span) }))
 }
 fn uri_to_path(uri: &str) -> Option<PathBuf> {

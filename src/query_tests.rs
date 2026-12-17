@@ -1,23 +1,23 @@
 use std::path::PathBuf;
 
 use crate::index::WorkspaceIndex;
-use crate::parse::{LineIndex, Pos, Span};
+use crate::parse::{LineIndex, Position, Span};
 use crate::query::{
     ReferenceOptions, RenameEdit, definition, hover, implementation, inlay_hints, prepare_rename,
     references, rename, type_definition,
 };
 
-fn find_pos(src: &str, needle: &str) -> Pos {
+fn find_pos(src: &str, needle: &str) -> Position {
     let idx = src.find(needle).expect("needle not found");
-    LineIndex::new(src).pos(src, idx as u32)
+    LineIndex::new(src).position(src, idx as u32)
 }
 
-fn find_pos_in(src: &str, context: &str, needle: &str) -> Pos {
+fn find_pos_in(src: &str, context: &str, needle: &str) -> Position {
     let ctx_idx = src.find(context).expect("context not found");
     let rel = src[ctx_idx..]
         .find(needle)
         .expect("needle not found in context");
-    LineIndex::new(src).pos(src, (ctx_idx + rel) as u32)
+    LineIndex::new(src).position(src, (ctx_idx + rel) as u32)
 }
 
 #[test]
@@ -1095,8 +1095,8 @@ pub fn demo(items: Vec<Item>, opt: Option<Item>) -> u64 {
         vec![(path.clone(), src.to_string())],
     );
     let full = Span {
-        start: Pos { line: 0, col: 0 },
-        end: Pos { line: 200, col: 0 },
+        start: Position { line: 0, col: 0 },
+        end: Position { line: 200, col: 0 },
     };
     let hints = inlay_hints(&mut idx, &path, full);
     let lines: Vec<&str> = src.lines().collect();
@@ -1144,11 +1144,11 @@ pub fn demo(items: Vec<Item>, opt: Option<Item>) -> u64 {
         &mut idx,
         &path,
         Span {
-            start: Pos {
+            start: Position {
                 line: narrow_line,
                 col: 0,
             },
-            end: Pos {
+            end: Position {
                 line: narrow_line + 1,
                 col: 0,
             },

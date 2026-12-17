@@ -7,15 +7,15 @@ use ra_ap_syntax::{
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Pos {
+pub struct Position {
     pub line: u32,
     pub col: u32,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Span {
-    pub start: Pos,
-    pub end: Pos,
+    pub start: Position,
+    pub end: Position,
 }
 
 pub struct LineIndex {
@@ -29,7 +29,7 @@ impl LineIndex {
         Self { line_starts }
     }
 
-    pub fn pos(&self, src: &str, offset: u32) -> Pos {
+    pub fn position(&self, src: &str, offset: u32) -> Position {
         let offset = (offset as usize).min(src.len());
         let line = self
             .line_starts
@@ -41,7 +41,7 @@ impl LineIndex {
         } else {
             slice.encode_utf16().count()
         } as u32;
-        Pos {
+        Position {
             line: line as u32,
             col,
         }
@@ -49,12 +49,12 @@ impl LineIndex {
 
     pub fn span(&self, src: &str, range: TextRange) -> Span {
         Span {
-            start: self.pos(src, u32::from(range.start())),
-            end: self.pos(src, u32::from(range.end())),
+            start: self.position(src, u32::from(range.start())),
+            end: self.position(src, u32::from(range.end())),
         }
     }
 
-    pub fn byte_offset(&self, src: &str, pos: Pos) -> Option<u32> {
+    pub fn byte_offset(&self, src: &str, pos: Position) -> Option<u32> {
         let line = pos.line as usize;
         let start = *self.line_starts.get(line)? as usize;
         let end = self
@@ -95,9 +95,9 @@ const PRIMS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PrimTy(pub &'static str);
+pub struct PrimitiveType(pub &'static str);
 
-impl PrimTy {
+impl PrimitiveType {
     pub const BOOL: Self = Self("bool");
     pub const CHAR: Self = Self("char");
     pub const STR: Self = Self("str");
@@ -121,9 +121,9 @@ impl PrimTy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TypeHead {
+pub enum ImplTarget {
     Named(SmolStr),
-    Primitive(PrimTy),
+    Primitive(PrimitiveType),
     Slice,
     Array,
     Tuple(usize),
@@ -133,15 +133,15 @@ pub enum TypeHead {
     Blanket,
 }
 
-impl TypeHead {
+impl ImplTarget {
     pub fn short_name(&self) -> Option<SmolStr> {
         Some(match self {
-            TypeHead::Named(s) => s.clone(),
-            TypeHead::Primitive(p) => SmolStr::new_static(p.as_str()),
-            TypeHead::Slice => SmolStr::new_static("slice"),
-            TypeHead::Array => SmolStr::new_static("array"),
-            TypeHead::Tuple(_) => SmolStr::new_static("tuple"),
-            TypeHead::DynTrait(s) => ra_ap_syntax::format_smolstr!("dyn {s}"),
+            ImplTarget::Named(s) => s.clone(),
+            ImplTarget::Primitive(p) => SmolStr::new_static(p.as_str()),
+            ImplTarget::Slice => SmolStr::new_static("slice"),
+            ImplTarget::Array => SmolStr::new_static("array"),
+            ImplTarget::Tuple(_) => SmolStr::new_static("tuple"),
+            ImplTarget::DynTrait(s) => ra_ap_syntax::format_smolstr!("dyn {s}"),
             _ => return None,
         })
     }
@@ -168,8 +168,8 @@ pub struct Def {
 
 #[derive(Debug, Clone)]
 pub struct ImplBlock {
-    pub self_head: TypeHead,
-    pub trait_short: Option<SmolStr>,
+    pub target: ImplTarget,
+    pub trait_name: Option<SmolStr>,
     pub mod_idx: u16,
     pub range: TextRange,
     pub header_span: Span,
@@ -185,7 +185,7 @@ pub struct UseImport {
 }
 
 impl UseImport {
-    pub fn last_seg(&self) -> &str {
+    pub fn last_segment(&self) -> &str {
         self.path.rsplit_once("::").map_or(&self.path, |(_, s)| s)
     }
 }
@@ -198,9 +198,9 @@ pub struct ModDecl {
     pub is_cfg_test: bool,
 }
 
-/// One-shot registration tables produced by `parse_file` and consumed during indexing.
+/// Cross-file links extracted by `parse_file` and wired into `WorkspaceIndex` during indexing.
 #[derive(Debug, Default)]
-pub struct FileRegistration {
+pub struct FileLinks {
     pub mod_decls: Vec<ModDecl>,
     pub assoc_bounds: Vec<(u32, SmolStr, SmolStr)>,
     pub root_extern_crates: Vec<(SmolStr, SmolStr)>,
@@ -224,8 +224,8 @@ impl FileSummary {
     }
 }
 
-/// Parse `src` synchronously at `entry`, bypassing `ra_ap_syntax::Parse`'s background drop thread.
-fn parse_entry(entry: ra_ap_parser::TopEntryPoint, src: &str) -> SyntaxNode {
+/// Parse `src` synchronously at `entry` without spawning `ra_ap_syntax`'s background drop thread.
+fn parse_syntax(entry: ra_ap_parser::TopEntryPoint, src: &str) -> SyntaxNode {
     let lexed = ra_ap_parser::LexedStr::new(Edition::CURRENT, src);
     let output = entry.parse(&lexed.to_input(Edition::CURRENT));
     let mut builder = rowan::GreenNodeBuilder::new();
@@ -241,11 +241,11 @@ fn parse_entry(entry: ra_ap_parser::TopEntryPoint, src: &str) -> SyntaxNode {
 }
 
 pub fn parse_source_file(src: &str) -> SourceFile {
-    SourceFile::cast(parse_entry(ra_ap_parser::TopEntryPoint::SourceFile, src)).unwrap()
+    SourceFile::cast(parse_syntax(ra_ap_parser::TopEntryPoint::SourceFile, src)).unwrap()
 }
 
 pub fn parse_expr_snippet(src: &str) -> Option<ast::Expr> {
-    ast::Expr::cast(parse_entry(ra_ap_parser::TopEntryPoint::Expr, src))
+    ast::Expr::cast(parse_syntax(ra_ap_parser::TopEntryPoint::Expr, src))
 }
 
 pub fn is_valid_rust_ident(s: &str) -> bool {
@@ -259,7 +259,7 @@ pub fn is_valid_rust_ident(s: &str) -> bool {
     lexed.len() == 1 && lexed.kind(0) == SyntaxKind::IDENT && lexed.errors().next().is_none()
 }
 
-pub fn parse_file(src: &str) -> (FileSummary, FileRegistration) {
+pub fn parse_file(src: &str) -> (FileSummary, FileLinks) {
     let tree = parse_source_file(src);
     let mut c = Collector {
         src,
@@ -267,7 +267,7 @@ pub fn parse_file(src: &str) -> (FileSummary, FileRegistration) {
         mod_path: Vec::new(),
         cur_mod_idx: 0,
         summary: FileSummary::default(),
-        reg: FileRegistration::default(),
+        links: FileLinks::default(),
     };
     for item in tree.items() {
         c.collect_item(&item);
@@ -275,7 +275,7 @@ pub fn parse_file(src: &str) -> (FileSummary, FileRegistration) {
     c.summary.defs.shrink_to_fit();
     c.summary.impls.shrink_to_fit();
     c.summary.uses.shrink_to_fit();
-    (c.summary, c.reg)
+    (c.summary, c.links)
 }
 
 struct Collector<'a> {
@@ -284,7 +284,7 @@ struct Collector<'a> {
     mod_path: Vec<SmolStr>,
     cur_mod_idx: u16,
     summary: FileSummary,
-    reg: FileRegistration,
+    links: FileLinks,
 }
 
 impl<'a> Collector<'a> {
@@ -418,13 +418,13 @@ impl<'a> Collector<'a> {
                 let Some(tidx) = self.push_item(DefKind::Trait, t) else {
                     return;
                 };
-                self.collect_assocs(t.assoc_item_list(), true, DefOwner::Def(tidx));
-                for (assoc_name, bounds) in trait_assoc_bound_lists(t) {
+                self.collect_assoc_items(t.assoc_item_list(), true, DefOwner::Def(tidx));
+                for (assoc_name, bounds) in trait_assoc_type_bounds(t) {
                     for short in bounds
                         .bounds()
-                        .filter_map(|b| ast_type_head(&b.ty()?, &[]).short_name())
+                        .filter_map(|b| ast_impl_target(&b.ty()?, &[]).short_name())
                     {
-                        self.reg
+                        self.links
                             .assoc_bounds
                             .push((tidx, assoc_name.clone(), short));
                     }
@@ -436,18 +436,18 @@ impl<'a> Collector<'a> {
                     .into_iter()
                     .filter_map(|tp| tp.name().map(|n| SmolStr::new(strip_raw_ident(n.text()))))
                     .collect();
-                let trait_short = imp
+                let trait_name = imp
                     .trait_()
-                    .and_then(|t| ast_type_head(&t, &[]).short_name());
+                    .and_then(|t| ast_impl_target(&t, &[]).short_name());
                 let impl_idx = self.summary.impls.len() as u32;
-                self.collect_assocs(
+                self.collect_assoc_items(
                     imp.assoc_item_list(),
-                    trait_short.is_some(),
+                    trait_name.is_some(),
                     DefOwner::Impl(impl_idx),
                 );
                 self.summary.impls.push(ImplBlock {
-                    self_head: ast_type_head(&self_ty, &tps),
-                    trait_short,
+                    target: ast_impl_target(&self_ty, &tps),
+                    trait_name,
                     mod_idx: self.cur_mod_idx,
                     range: imp.syntax().text_range(),
                     header_span: self.lines.span(self.src, self_ty.syntax().text_range()),
@@ -494,7 +494,7 @@ impl<'a> Collector<'a> {
                     self.mod_path.pop();
                     self.cur_mod_idx = prev;
                 } else {
-                    self.reg.mod_decls.push(ModDecl {
+                    self.links.mod_decls.push(ModDecl {
                         mod_idx: self.cur_mod_idx,
                         name,
                         path_attr: extract_path_attr(m),
@@ -520,7 +520,7 @@ impl<'a> Collector<'a> {
                         .rename()
                         .and_then(|r| r.name())
                         .map_or_else(|| name.clone(), |n| SmolStr::new(strip_raw_ident(n.text())));
-                    self.reg.root_extern_crates.push((local, name));
+                    self.links.root_extern_crates.push((local, name));
                 }
             }
             ast::Item::ExternBlock(eb) => {
@@ -540,7 +540,7 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn collect_assocs(
+    fn collect_assoc_items(
         &mut self,
         list: Option<ast::AssocItemList>,
         in_trait: bool,
@@ -572,45 +572,45 @@ impl<'a> Collector<'a> {
     }
 }
 
-fn ast_type_head(ty: &ast::Type, tps: &[SmolStr]) -> TypeHead {
+fn ast_impl_target(ty: &ast::Type, tps: &[SmolStr]) -> ImplTarget {
     match ty {
         ast::Type::RefType(rt) => rt
             .ty()
-            .map_or(TypeHead::Blanket, |t| ast_type_head(&t, tps)),
+            .map_or(ImplTarget::Blanket, |t| ast_impl_target(&t, tps)),
         ast::Type::ParenType(pt) => pt
             .ty()
-            .map_or(TypeHead::Blanket, |t| ast_type_head(&t, tps)),
+            .map_or(ImplTarget::Blanket, |t| ast_impl_target(&t, tps)),
         ast::Type::PathType(pt) => {
             let Some((p, nr)) = pt
                 .path()
                 .and_then(|p| Some((p.clone(), p.segment()?.name_ref()?)))
             else {
-                return TypeHead::Blanket;
+                return ImplTarget::Blanket;
             };
             let last = strip_raw_ident(nr.text());
             if p.qualifier().is_none() {
                 if tps.iter().any(|tp| tp.as_str() == last) {
-                    return TypeHead::Blanket;
+                    return ImplTarget::Blanket;
                 }
-                if let Some(prim) = PrimTy::from_name(last) {
-                    return TypeHead::Primitive(prim);
+                if let Some(prim) = PrimitiveType::from_name(last) {
+                    return ImplTarget::Primitive(prim);
                 }
             }
-            TypeHead::Named(SmolStr::new(last))
+            ImplTarget::Named(SmolStr::new(last))
         }
-        ast::Type::SliceType(_) => TypeHead::Slice,
-        ast::Type::ArrayType(_) => TypeHead::Array,
-        ast::Type::TupleType(tt) => TypeHead::Tuple(tt.fields().count()),
-        ast::Type::PtrType(_) => TypeHead::Ptr,
-        ast::Type::FnPtrType(_) => TypeHead::FnPtr,
+        ast::Type::SliceType(_) => ImplTarget::Slice,
+        ast::Type::ArrayType(_) => ImplTarget::Array,
+        ast::Type::TupleType(tt) => ImplTarget::Tuple(tt.fields().count()),
+        ast::Type::PtrType(_) => ImplTarget::Ptr,
+        ast::Type::FnPtrType(_) => ImplTarget::FnPtr,
         ast::Type::DynTraitType(dt) => dt
             .type_bound_list()
             .and_then(|l| {
                 l.bounds()
-                    .find_map(|b| ast_type_head(&b.ty()?, &[]).short_name())
+                    .find_map(|b| ast_impl_target(&b.ty()?, &[]).short_name())
             })
-            .map_or(TypeHead::Blanket, TypeHead::DynTrait),
-        _ => TypeHead::Blanket,
+            .map_or(ImplTarget::Blanket, ImplTarget::DynTrait),
+        _ => ImplTarget::Blanket,
     }
 }
 
@@ -714,7 +714,7 @@ pub fn type_params_of(node: &impl HasGenericParams) -> Vec<ast::TypeParam> {
         .collect()
 }
 
-pub fn trait_assoc_bound_lists(tr: &ast::Trait) -> Vec<(SmolStr, ast::TypeBoundList)> {
+pub fn trait_assoc_type_bounds(tr: &ast::Trait) -> Vec<(SmolStr, ast::TypeBoundList)> {
     let mut out: Vec<(SmolStr, ast::TypeBoundList)> = tr
         .assoc_item_list()
         .into_iter()
