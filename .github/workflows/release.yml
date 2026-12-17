@@ -16,58 +16,60 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
     if: ${{ !inputs.publish_vscode }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          - label: macos
+            targets: aarch64-apple-darwin x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-          - target: x86_64-unknown-linux-gnu
+          - label: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          - target: aarch64-unknown-linux-gnu
+          - label: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tar.gz
-          - target: x86_64-pc-windows-msvc
+          - label: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust target
-        run: rustup target add ${{ matrix.target }}
+      - name: Install Rust targets
+        run: rustup target add ${{ matrix.targets }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Package (Unix)
+      - name: Build and package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          name="rusant-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "stage/${name}"
-          cp "target/${{ matrix.target }}/release/rusant" LICENSE README.md "stage/${name}/"
-          tar -czf "${name}.tar.gz" -C stage "${name}"
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "${target}"
+            name="rusant-${GITHUB_REF_NAME}-${target}"
+            mkdir -p "stage/${name}"
+            cp "target/${target}/release/rusant" LICENSE README.md "stage/${name}/"
+            tar -czf "${name}.tar.gz" -C stage "${name}"
+          done
 
-      - name: Package (Windows)
+      - name: Build and package (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $name = "rusant-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          cargo build --release --locked --target ${{ matrix.targets }}
+          $name = "rusant-$env:GITHUB_REF_NAME-${{ matrix.targets }}"
           New-Item -ItemType Directory -Force -Path "stage/$name" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/rusant.exe", "LICENSE", "README.md" "stage/$name/"
+          Copy-Item "target/${{ matrix.targets }}/release/rusant.exe", "LICENSE", "README.md" "stage/$name/"
           Compress-Archive -Path "stage/$name" -DestinationPath "$name.zip"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rusant-${{ matrix.target }}
+          name: rusant-${{ matrix.label }}
           path: |
             rusant-*.tar.gz
             rusant-*.zip
