@@ -103,7 +103,7 @@ language-servers = ["rusant"]
 
 ### VS Code
 
-Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=PSeitz.rusant):
+Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=PSeitz.rusant) or [Open VSX](https://open-vsx.org/extension/PSeitz/rusant) (Cursor, Windsurf, VSCodium):
 
 ```sh
 code --install-extension PSeitz.rusant
