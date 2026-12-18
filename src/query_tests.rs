@@ -1631,18 +1631,51 @@ pub mod outsider {
     assert_eq!(inside_def[0].span.start, find_pos(lib_rs, "Secret;"));
 }
 
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("rusant-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, content).unwrap();
+        crate::index::canonicalize_or_keep(&p)
+    }
+
+    fn remove(&self, rel: &str) {
+        std::fs::remove_file(self.root.join(rel)).unwrap();
+    }
+
+    fn scan(&self) -> WorkspaceIndex {
+        WorkspaceIndex::scan(&self.root)
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 #[test]
 fn file_deletion_cfg_test_removal_path_attr_and_multi_target_crates() {
-    let tmp = std::env::temp_dir().join(format!("rusant-fund-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(tmp.join("src/alt")).unwrap();
-    std::fs::create_dir_all(tmp.join("tests/helpers")).unwrap();
-
-    std::fs::write(
-        tmp.join("Cargo.toml"),
+    let ws = TempWorkspace::new("multi-target");
+    ws.write(
+        "Cargo.toml",
         "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
+    );
     let lib_rs = r#"
 pub struct LibItem;
 fn priv_parent() {}
@@ -1674,22 +1707,14 @@ fn it() {
 "#;
     let helpers_rs = "pub fn setup() {}\n";
 
-    std::fs::write(tmp.join("src/lib.rs"), lib_rs).unwrap();
-    std::fs::write(tmp.join("src/main.rs"), main_rs).unwrap();
-    std::fs::write(tmp.join("src/cli.rs"), cli_rs).unwrap();
-    std::fs::write(tmp.join("src/alt/custom.rs"), custom_rs).unwrap();
-    std::fs::write(tmp.join("src/toggled.rs"), toggled_rs).unwrap();
-    std::fs::write(tmp.join("tests/it.rs"), test_it_rs).unwrap();
-    std::fs::write(tmp.join("tests/helpers/mod.rs"), helpers_rs).unwrap();
-
-    let mut idx = WorkspaceIndex::scan(&tmp);
-    let lib_p = crate::index::canonicalize_or_keep(&tmp.join("src/lib.rs"));
-    let main_p = crate::index::canonicalize_or_keep(&tmp.join("src/main.rs"));
-    let cli_p = crate::index::canonicalize_or_keep(&tmp.join("src/cli.rs"));
-    let custom_p = crate::index::canonicalize_or_keep(&tmp.join("src/alt/custom.rs"));
-    let toggled_p = crate::index::canonicalize_or_keep(&tmp.join("src/toggled.rs"));
-    let test_it_p = crate::index::canonicalize_or_keep(&tmp.join("tests/it.rs"));
-    let helpers_p = crate::index::canonicalize_or_keep(&tmp.join("tests/helpers/mod.rs"));
+    let lib_p = ws.write("src/lib.rs", lib_rs);
+    let main_p = ws.write("src/main.rs", main_rs);
+    let cli_p = ws.write("src/cli.rs", cli_rs);
+    let custom_p = ws.write("src/alt/custom.rs", custom_rs);
+    let toggled_p = ws.write("src/toggled.rs", toggled_rs);
+    let test_it_p = ws.write("tests/it.rs", test_it_rs);
+    let helpers_p = ws.write("tests/helpers/mod.rs", helpers_rs);
+    let mut idx = ws.scan();
 
     // 1. Multi-target separation: `src/main.rs` resolves `crate::cli::run` and `demo_pkg::LibItem`.
     let cli_def = definition(&mut idx, &main_p, find_pos(main_rs, "run()"));
@@ -1754,7 +1779,7 @@ fn it() {
     );
 
     // 5. Deleting `toggled.rs` from disk + `reload_from_disk` clears all ghost references & symbols.
-    std::fs::remove_file(&toggled_p).unwrap();
+    ws.remove("src/toggled.rs");
     idx.reload_from_disk(&toggled_p);
     let refs_after_delete = references(
         &mut idx,
@@ -1775,6 +1800,210 @@ fn it() {
             .any(|s| s.name == "use_lib"),
         "deleted file symbols should be removed from workspace_symbols"
     );
+}
 
-    let _ = std::fs::remove_dir_all(&tmp);
+#[test]
+fn resolver_depth_truncation_does_not_poison_shorter_path() {
+    // 16 glob hops reach `m15` right at the depth limit (16), where `m15`'s glob to `leaf`
+    // is truncated (>16). The second glob in `entry` enters `m15` directly at depth 1 inside
+    // the SAME `Resolver` call and must still find `leaf::Target`.
+    let mut src = String::from("pub mod leaf { pub struct Target; }\n");
+    for i in 0..15 {
+        src.push_str(&format!(
+            "pub mod m{i} {{ pub use crate::m{}::*; }}\n",
+            i + 1
+        ));
+    }
+    src.push_str("pub mod m15 { pub use crate::leaf::*; }\n");
+    src.push_str(
+        r#"
+pub mod entry {
+    pub use crate::m0::*;
+    pub use crate::m15::*;
+    pub fn probe() -> Target { Target }
+}
+"#,
+    );
+    let lib_p = PathBuf::from("/ws/src/lib.rs");
+    let mut idx =
+        WorkspaceIndex::from_memory_files(PathBuf::from("/ws"), vec![(lib_p.clone(), src.clone())]);
+
+    let defs = definition(&mut idx, &lib_p, find_pos(&src, "Target {"));
+    assert_eq!(
+        defs.len(),
+        1,
+        "depth-truncated lookup poisoned m15: {defs:?}"
+    );
+    assert_eq!(defs[0].span.start, find_pos(&src, "Target;"));
+}
+
+#[test]
+fn associated_type_bounds_resolve_through_trait_and_type_aliases() {
+    // `Elem` has no explicit `impl Inner for Elem`; the solver must infer `Elem: Inner<Out = Val>`
+    // via `Outer::Item: AliasedInner<Out = Val>` and `impl AliasedOuter for Holder { type Item = ElemAlias; }`.
+    let lib_p = PathBuf::from("/ws/src/lib.rs");
+    let lib_rs = r#"
+pub mod traits {
+    pub struct Val;
+    impl Val {
+        pub fn ping(&self) -> u32 { 7 }
+    }
+    pub trait Inner {
+        type Out;
+        fn produce(&self) -> Self::Out;
+    }
+}
+
+pub mod outer_mod {
+    use crate::traits::Inner as AliasedInner;
+    pub trait Outer {
+        type Item: AliasedInner<Out = crate::traits::Val>;
+    }
+}
+
+pub mod impl_mod {
+    use crate::outer_mod::Outer as AliasedOuter;
+    pub struct Holder;
+    pub struct Elem;
+    pub type ElemAlias = Elem;
+    impl AliasedOuter for Holder {
+        type Item = ElemAlias;
+    }
+}
+
+pub fn call_ping(e: impl_mod::Elem) -> u32 {
+    use traits::Inner;
+    e.produce().ping()
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(lib_p.clone(), lib_rs.into())],
+    );
+
+    let ping_def = definition(&mut idx, &lib_p, find_pos(lib_rs, "ping()\n"));
+    assert_eq!(ping_def.len(), 1, "{ping_def:?}");
+    assert_eq!(ping_def[0].span.start, find_pos(lib_rs, "ping(&self)"));
+}
+
+#[test]
+fn extern_crate_alias_removed_on_live_edit_stops_resolving() {
+    let ws = TempWorkspace::new("extern-crate");
+    ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"dep_lib\", \"app\"]\nresolver = \"2\"\n",
+    );
+    ws.write(
+        "dep_lib/Cargo.toml",
+        "[package]\nname = \"dep-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let dep_rs = "pub struct Widget;\n";
+    let dep_p = ws.write("dep_lib/src/lib.rs", dep_rs);
+
+    ws.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep-lib = { path = \"../dep_lib\" }\n",
+    );
+    let app_rs = r#"
+extern crate dep_lib as aliased_dep;
+pub fn make() -> aliased_dep::Widget {
+    aliased_dep::Widget
+}
+"#;
+    let app_p = ws.write("app/src/lib.rs", app_rs);
+    let mut idx = ws.scan();
+
+    let before = definition(&mut idx, &app_p, find_pos(app_rs, "Widget {"));
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0].path, dep_p);
+
+    let edited = app_rs.replace("extern crate dep_lib as aliased_dep;\n", "");
+    idx.set_file_text(&app_p, edited.clone());
+
+    let after = definition(&mut idx, &app_p, find_pos(&edited, "Widget {"));
+    assert!(
+        after.is_empty(),
+        "removed `extern crate` alias must not keep resolving: {after:?}"
+    );
+}
+
+#[test]
+fn unsaved_file_through_symlink_and_all_cargo_targets() {
+    let ws = TempWorkspace::new("symlink-targets");
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let lib_rs = "pub struct LibItem;\n";
+    let tool_rs = "use demo_pkg::LibItem;\nfn main() { let _ = LibItem; }\n";
+    let sub_main_rs = "mod helper;\nuse demo_pkg::LibItem;\nfn main() { let _ = LibItem; crate::helper::work(); }\n";
+    let sub_helper_rs = "pub fn work() {}\n";
+    let example_rs = "use demo_pkg::LibItem;\nfn main() { let _ = LibItem; }\n";
+    let bench_rs = "use demo_pkg::LibItem;\nfn main() { let _ = LibItem; }\n";
+
+    let lib_p = ws.write("src/lib.rs", lib_rs);
+    let tool_p = ws.write("src/bin/tool.rs", tool_rs);
+    let sub_main_p = ws.write("src/bin/sub_bin/main.rs", sub_main_rs);
+    let sub_helper_p = ws.write("src/bin/sub_bin/helper.rs", sub_helper_rs);
+    let example_p = ws.write("examples/ex.rs", example_rs);
+    let bench_p = ws.write("benches/perf.rs", bench_rs);
+
+    let mut idx = ws.scan();
+
+    // Every single-file and directory Cargo target resolves `demo_pkg::LibItem` AND its own modules.
+    for (p, src) in [
+        (&tool_p, tool_rs),
+        (&sub_main_p, sub_main_rs),
+        (&example_p, example_rs),
+        (&bench_p, bench_rs),
+    ] {
+        let d = definition(&mut idx, p, find_pos(src, "LibItem;"));
+        assert_eq!(d.len(), 1, "expected LibItem from {p:?}: {d:?}");
+        assert_eq!(d[0].path, lib_p);
+    }
+    let work_def = definition(&mut idx, &sub_main_p, find_pos(sub_main_rs, "work()"));
+    assert_eq!(work_def.len(), 1, "{work_def:?}");
+    assert_eq!(work_def[0].path, sub_helper_p);
+
+    // Opening an unsaved file via a symlinked directory path and later saving it on disk
+    // must map to the exact same FileId with zero duplicate references.
+    #[cfg(unix)]
+    {
+        let link_ws = TempWorkspace::new("symlink-alias");
+        let link_root = link_ws.root.join("linked");
+        std::os::unix::fs::symlink(&ws.root, &link_root).unwrap();
+
+        let unsaved_via_link = link_root.join("src/new_unsaved.rs");
+        let unsaved_src = "use crate::LibItem;\npub fn fresh() -> LibItem { LibItem }\n";
+        idx.set_file_text(&unsaved_via_link, unsaved_src.into());
+        let fid_before = idx
+            .file_id(&unsaved_via_link)
+            .expect("unsaved file indexed");
+
+        // Now write the file to disk under the real path and close/reload the buffer.
+        let real_saved_p = ws.write("src/new_unsaved.rs", unsaved_src);
+        idx.close_file(&unsaved_via_link);
+        idx.reload_from_disk(&real_saved_p);
+
+        assert_eq!(
+            idx.file_id(&real_saved_p),
+            Some(fid_before),
+            "unsaved symlink path and saved canonical path must share one FileId"
+        );
+        let refs = references(
+            &mut idx,
+            &lib_p,
+            find_pos(lib_rs, "LibItem;"),
+            ReferenceOptions {
+                include_declaration: false,
+                exclude_tests: false,
+            },
+        );
+        let new_file_hits: Vec<_> = refs.iter().filter(|l| l.path == real_saved_p).collect();
+        assert_eq!(
+            new_file_hits.len(),
+            3,
+            "expected exactly 3 references in new_unsaved.rs (no duplicate FileId): {new_file_hits:?}"
+        );
+    }
 }
