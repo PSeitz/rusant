@@ -85,7 +85,7 @@ pub fn in_scope_traits(index: &mut WorkspaceIndex, cur_mod: &ModId) -> Vec<DefRe
 
 struct Resolver<'a> {
     index: &'a mut WorkspaceIndex,
-    /// Lookup keys currently on the recursion stack or known to return no results. Removed once a lookup succeeds.
+    /// Lookup keys on the recursion stack or known to return no results. Removed when a lookup succeeds.
     skip_lookups: FxHashSet<(ModId, SmolStr, Namespace)>,
 }
 
@@ -201,7 +201,7 @@ impl<'a> Resolver<'a> {
             .cloned()
             .unwrap_or_else(|| SmolStr::new(name));
         Some(ModId::crate_root(Some(
-            self.index.ensure_external_crate(&target)?,
+            self.index.load_external_crate(&target)?,
         )))
     }
 
@@ -235,7 +235,7 @@ impl<'a> Resolver<'a> {
         pub_only: bool,
         depth: u8,
     ) -> Vec<ResolvedItem> {
-        self.index.load_deferred_mod(mod_id);
+        self.index.load_deferred_module(mod_id);
         let mut out = Vec::new();
         if let Some(scope) = self.index.modules.get(mod_id) {
             for &dref in scope.items.get(name).into_iter().flatten() {
@@ -397,7 +397,7 @@ fn prelude_module(
         "std"
     };
     Some(ModId {
-        crate_id: Some(index.ensure_external_crate(krate)?),
+        crate_id: Some(index.load_external_crate(krate)?),
         path: vec![SmolStr::new_static("prelude"), SmolStr::new_static(edition)],
     })
 }
@@ -414,7 +414,7 @@ const CORE_TRAIT_PATHS: &[(&str, &[&str])] = &[
 ];
 
 pub fn resolve_core_item(index: &mut WorkspaceIndex, segs: &[&str]) -> Option<DefRef> {
-    let cid = index.ensure_external_crate("core")?;
+    let cid = index.load_external_crate("core")?;
     Resolver::new(index)
         .resolve_path(
             &ModId::crate_root(Some(cid)),

@@ -1157,3 +1157,125 @@ pub fn demo(items: Vec<Item>, opt: Option<Item>) -> u64 {
     assert_eq!(narrow.len(), 1, "{narrow:?}");
     assert_eq!(narrow[0].label, ": Boxed");
 }
+
+#[test]
+fn references_follow_use_aliases_and_track_live_edits() {
+    let lib_rs = "\
+pub mod inner {
+    pub struct Origin;
+}
+pub use inner::Origin as MidAlias;
+";
+    let user_rs = "\
+use crate::MidAlias as FinalAlias;
+
+fn take(x: FinalAlias) -> FinalAlias {
+    x
+}
+";
+    let other_rs = "\
+struct FinalAlias;
+fn unrelated(_: FinalAlias) {}
+";
+
+    let root = PathBuf::from("/ws");
+    let lib_p = root.join("src/lib.rs");
+    let user_p = root.join("src/user.rs");
+    let other_p = root.join("src/other.rs");
+    let mut idx = WorkspaceIndex::from_memory_files(
+        root,
+        vec![
+            (lib_p.clone(), lib_rs.to_string()),
+            (user_p.clone(), user_rs.to_string()),
+            (other_p.clone(), other_rs.to_string()),
+        ],
+    );
+
+    // 1. References from `Origin` follow transitive aliases (`MidAlias` -> `FinalAlias`)
+    //    and ignore the unrelated `struct FinalAlias` in `other.rs`.
+    let origin_pos = find_pos(lib_rs, "Origin;");
+    let refs_from_origin = references(
+        &mut idx,
+        &lib_p,
+        origin_pos,
+        ReferenceOptions {
+            include_declaration: true,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        refs_from_origin
+            .iter()
+            .any(|l| l.path == user_p && l.span.start.line == 2),
+        "expected FinalAlias param hit in user.rs: {refs_from_origin:?}"
+    );
+    assert!(
+        !refs_from_origin.iter().any(|l| l.path == other_p),
+        "unrelated FinalAlias in other.rs should not match: {refs_from_origin:?}"
+    );
+
+    // 2. Definition & references starting from the `as FinalAlias` token and its call site.
+    let as_alias_pos = find_pos(user_rs, "FinalAlias;");
+    let def_loc = definition(&mut idx, &user_p, as_alias_pos);
+    assert_eq!(def_loc.len(), 1, "{def_loc:?}");
+    assert_eq!(def_loc[0].path, lib_p);
+    assert_eq!(def_loc[0].span.start.line, 1);
+
+    let refs_from_alias = references(
+        &mut idx,
+        &user_p,
+        find_pos(user_rs, "FinalAlias)"),
+        ReferenceOptions {
+            include_declaration: true,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        refs_from_alias
+            .iter()
+            .any(|l| l.path == lib_p && l.span.start.line == 1),
+        "expected Origin def hit when querying from FinalAlias: {refs_from_alias:?}"
+    );
+
+    // 3. Renaming `Origin` edits `Origin` tokens only, leaving `MidAlias`/`FinalAlias` intact.
+    let edits = rename(&mut idx, &lib_p, origin_pos, "RenamedOrigin").unwrap();
+    assert!(
+        edits.iter().all(|(p, _)| *p == lib_p),
+        "renaming Origin should not touch user.rs alias call sites: {edits:?}"
+    );
+
+    // 4. Live edits update the inverted index: adding a reference finds it, removing it drops it.
+    let extra_p = idx.root.join("src/extra.rs");
+    idx.set_file_text(
+        &extra_p,
+        "use crate::inner::Origin;\nfn f(_: Origin) {}\n".into(),
+    );
+    let refs_after_add = references(
+        &mut idx,
+        &lib_p,
+        origin_pos,
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        refs_after_add.iter().any(|l| l.path == extra_p),
+        "expected live-added file in references: {refs_after_add:?}"
+    );
+
+    idx.set_file_text(&extra_p, "fn f() {}\n".into());
+    let refs_after_remove = references(
+        &mut idx,
+        &lib_p,
+        origin_pos,
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        !refs_after_remove.iter().any(|l| l.path == extra_p),
+        "removed reference should not appear after reindex: {refs_after_remove:?}"
+    );
+}

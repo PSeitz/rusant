@@ -1,6 +1,6 @@
 # rusant for VS Code
 
-VS Code client for [`rusant`](https://github.com/PSeitz/rusant), a lightweight syntax-based Rust language server for fast code navigation.
+VS Code client for [`rusant`](https://github.com/PSeitz/rusant), a lightweight Rust language server for fast code navigation.
 
 ## Prerequisites
 

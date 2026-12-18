@@ -42,7 +42,7 @@ Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) on Apple M4 Max
 
 ## How it works
 
-- **Syntax scan on startup**: parses workspace `.rs` files in parallel with `ra_ap_syntax` into a compact item and module index, then drops the ASTs.
+- **Syntax scan on startup**: parses workspace `.rs` files in parallel with `ra_ap_syntax` into an item, module, and identifier index, then drops the ASTs.
 - **On-demand type inference**: re-parses files on query (64-file LRU cache) to infer local types, autoderef, generics, traits, and associated types inside function bodies.
 - **Lazy dependencies**: reads `Cargo.toml` and `Cargo.lock`, loading crates from `~/.cargo` and `rust-src` only when a query reaches them.
 - **No build step**: skips `cargo check`, `build.rs`, and proc-macro expansion.

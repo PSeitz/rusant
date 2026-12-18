@@ -5,6 +5,7 @@ use ra_ap_syntax::{
     AstNode, Edition, NodeOrToken, SmolStr, SourceFile, SyntaxKind, SyntaxNode, TextRange,
     WalkEvent,
 };
+use rustc_hash::FxHashSet;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Position {
@@ -89,7 +90,7 @@ pub enum DefKind {
     Field,
 }
 
-const PRIMS: &[&str] = &[
+const PRIMITIVE_TYPES: &[&str] = &[
     "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64",
     "u128", "usize", "f16", "f32", "f64", "f128",
 ];
@@ -107,7 +108,7 @@ impl PrimitiveType {
     pub const F64: Self = Self("f64");
 
     pub fn from_name(s: &str) -> Option<Self> {
-        PRIMS.iter().copied().find(|&p| p == s).map(Self)
+        PRIMITIVE_TYPES.iter().copied().find(|&p| p == s).map(Self)
     }
     pub fn as_str(self) -> &'static str {
         self.0
@@ -191,19 +192,20 @@ impl UseImport {
 }
 
 #[derive(Debug, Clone)]
-pub struct ModDecl {
+pub struct ModuleDeclaration {
     pub name: SmolStr,
     pub path_attr: Option<Box<str>>,
     pub mod_idx: u16,
     pub is_cfg_test: bool,
 }
 
-/// Cross-file links extracted by `parse_file` and wired into `WorkspaceIndex` during indexing.
+/// Data extracted during `parse_file` that `WorkspaceIndex` indexes once and discards.
 #[derive(Debug, Default)]
-pub struct FileLinks {
-    pub mod_decls: Vec<ModDecl>,
-    pub assoc_bounds: Vec<(u32, SmolStr, SmolStr)>,
+pub struct FileIndexData {
+    pub module_declarations: Vec<ModuleDeclaration>,
+    pub associated_type_bounds: Vec<(u32, SmolStr, SmolStr)>,
     pub root_extern_crates: Vec<(SmolStr, SmolStr)>,
+    pub identifiers: Vec<SmolStr>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -224,9 +226,25 @@ impl FileSummary {
     }
 }
 
-/// Parse `src` synchronously at `entry` without spawning `ra_ap_syntax`'s background drop thread.
-fn parse_syntax(entry: ra_ap_parser::TopEntryPoint, src: &str) -> SyntaxNode {
+/// Parse `src` synchronously on the calling thread, bypassing `ra_ap_syntax`'s background drop thread.
+fn parse_syntax(
+    entry: ra_ap_parser::TopEntryPoint,
+    src: &str,
+    collect_identifiers: bool,
+) -> (SyntaxNode, Vec<SmolStr>) {
     let lexed = ra_ap_parser::LexedStr::new(Edition::CURRENT, src);
+    let identifiers = if collect_identifiers {
+        let mut seen = FxHashSet::default();
+        (0..lexed.len())
+            .filter(|&i| lexed.kind(i) == SyntaxKind::IDENT)
+            .filter_map(|i| {
+                let ident = strip_raw_prefix(lexed.text(i));
+                seen.insert(ident).then(|| SmolStr::new(ident))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let output = entry.parse(&lexed.to_input(Edition::CURRENT));
     let mut builder = rowan::GreenNodeBuilder::new();
     lexed.intersperse_trivia(&output, &mut |step| match step {
@@ -237,20 +255,20 @@ fn parse_syntax(entry: ra_ap_parser::TopEntryPoint, src: &str) -> SyntaxNode {
         ra_ap_parser::StrStep::Exit => builder.finish_node(),
         ra_ap_parser::StrStep::Error { .. } => {}
     });
-    SyntaxNode::new_root(builder.finish())
+    (SyntaxNode::new_root(builder.finish()), identifiers)
 }
 
 pub fn parse_source_file(src: &str) -> SourceFile {
-    SourceFile::cast(parse_syntax(ra_ap_parser::TopEntryPoint::SourceFile, src)).unwrap()
+    SourceFile::cast(parse_syntax(ra_ap_parser::TopEntryPoint::SourceFile, src, false).0).unwrap()
 }
 
 pub fn parse_expr_snippet(src: &str) -> Option<ast::Expr> {
-    ast::Expr::cast(parse_syntax(ra_ap_parser::TopEntryPoint::Expr, src))
+    ast::Expr::cast(parse_syntax(ra_ap_parser::TopEntryPoint::Expr, src, false).0)
 }
 
-pub fn is_valid_rust_ident(s: &str) -> bool {
+pub fn is_valid_rust_identifier(s: &str) -> bool {
     if matches!(
-        strip_raw_ident(s),
+        strip_raw_prefix(s),
         "_" | "self" | "Self" | "super" | "crate"
     ) {
         return false;
@@ -259,15 +277,19 @@ pub fn is_valid_rust_ident(s: &str) -> bool {
     lexed.len() == 1 && lexed.kind(0) == SyntaxKind::IDENT && lexed.errors().next().is_none()
 }
 
-pub fn parse_file(src: &str) -> (FileSummary, FileLinks) {
-    let tree = parse_source_file(src);
+pub fn parse_file(src: &str) -> (FileSummary, FileIndexData) {
+    let (node, identifiers) = parse_syntax(ra_ap_parser::TopEntryPoint::SourceFile, src, true);
+    let tree = SourceFile::cast(node).unwrap();
     let mut c = Collector {
         src,
         lines: LineIndex::new(src),
         mod_path: Vec::new(),
         cur_mod_idx: 0,
         summary: FileSummary::default(),
-        links: FileLinks::default(),
+        index_data: FileIndexData {
+            identifiers,
+            ..Default::default()
+        },
     };
     for item in tree.items() {
         c.collect_item(&item);
@@ -275,7 +297,7 @@ pub fn parse_file(src: &str) -> (FileSummary, FileLinks) {
     c.summary.defs.shrink_to_fit();
     c.summary.impls.shrink_to_fit();
     c.summary.uses.shrink_to_fit();
-    (c.summary, c.links)
+    (c.summary, c.index_data)
 }
 
 struct Collector<'a> {
@@ -284,7 +306,7 @@ struct Collector<'a> {
     mod_path: Vec<SmolStr>,
     cur_mod_idx: u16,
     summary: FileSummary,
-    links: FileLinks,
+    index_data: FileIndexData,
 }
 
 impl<'a> Collector<'a> {
@@ -321,7 +343,7 @@ impl<'a> Collector<'a> {
     ) -> Option<u32> {
         let n = name?;
         Some(self.push_def(
-            SmolStr::new(strip_raw_ident(n.text())),
+            SmolStr::new(strip_raw_prefix(n.text())),
             kind,
             is_pub,
             node.text_range(),
@@ -418,35 +440,37 @@ impl<'a> Collector<'a> {
                 let Some(tidx) = self.push_item(DefKind::Trait, t) else {
                     return;
                 };
-                self.collect_assoc_items(t.assoc_item_list(), true, DefOwner::Def(tidx));
-                for (assoc_name, bounds) in trait_assoc_type_bounds(t) {
+                self.collect_associated_items(t.assoc_item_list(), true, DefOwner::Def(tidx));
+                for (assoc_name, bounds) in trait_associated_type_bounds(t) {
                     for short in bounds
                         .bounds()
-                        .filter_map(|b| ast_impl_target(&b.ty()?, &[]).short_name())
+                        .filter_map(|b| impl_target_from_syntax(&b.ty()?, &[]).short_name())
                     {
-                        self.links
-                            .assoc_bounds
-                            .push((tidx, assoc_name.clone(), short));
+                        self.index_data.associated_type_bounds.push((
+                            tidx,
+                            assoc_name.clone(),
+                            short,
+                        ));
                     }
                 }
             }
             ast::Item::Impl(imp) => {
                 let Some(self_ty) = imp.self_ty() else { return };
-                let tps: Vec<SmolStr> = type_params_of(imp)
+                let type_params: Vec<SmolStr> = type_params_of(imp)
                     .into_iter()
-                    .filter_map(|tp| tp.name().map(|n| SmolStr::new(strip_raw_ident(n.text()))))
+                    .filter_map(|tp| tp.name().map(|n| SmolStr::new(strip_raw_prefix(n.text()))))
                     .collect();
                 let trait_name = imp
                     .trait_()
-                    .and_then(|t| ast_impl_target(&t, &[]).short_name());
+                    .and_then(|t| impl_target_from_syntax(&t, &[]).short_name());
                 let impl_idx = self.summary.impls.len() as u32;
-                self.collect_assoc_items(
+                self.collect_associated_items(
                     imp.assoc_item_list(),
                     trait_name.is_some(),
                     DefOwner::Impl(impl_idx),
                 );
                 self.summary.impls.push(ImplBlock {
-                    target: ast_impl_target(&self_ty, &tps),
+                    target: impl_target_from_syntax(&self_ty, &type_params),
                     trait_name,
                     mod_idx: self.cur_mod_idx,
                     range: imp.syntax().text_range(),
@@ -475,7 +499,7 @@ impl<'a> Collector<'a> {
             }
             ast::Item::Module(m) => {
                 let Some(n) = m.name() else { return };
-                let name = SmolStr::new(strip_raw_ident(n.text()));
+                let name = SmolStr::new(strip_raw_prefix(n.text()));
                 if let Some(list) = m.item_list() {
                     self.push_item(DefKind::Module, m);
                     let prev = self.cur_mod_idx;
@@ -494,7 +518,7 @@ impl<'a> Collector<'a> {
                     self.mod_path.pop();
                     self.cur_mod_idx = prev;
                 } else {
-                    self.links.mod_decls.push(ModDecl {
+                    self.index_data.module_declarations.push(ModuleDeclaration {
                         mod_idx: self.cur_mod_idx,
                         name,
                         path_attr: extract_path_attr(m),
@@ -515,12 +539,12 @@ impl<'a> Collector<'a> {
             }
             ast::Item::ExternCrate(ec) if self.cur_mod_idx == 0 => {
                 if let Some(nr) = ec.name_ref() {
-                    let name = SmolStr::new(strip_raw_ident(nr.text()));
-                    let local = ec
-                        .rename()
-                        .and_then(|r| r.name())
-                        .map_or_else(|| name.clone(), |n| SmolStr::new(strip_raw_ident(n.text())));
-                    self.links.root_extern_crates.push((local, name));
+                    let name = SmolStr::new(strip_raw_prefix(nr.text()));
+                    let local = ec.rename().and_then(|r| r.name()).map_or_else(
+                        || name.clone(),
+                        |n| SmolStr::new(strip_raw_prefix(n.text())),
+                    );
+                    self.index_data.root_extern_crates.push((local, name));
                 }
             }
             ast::Item::ExternBlock(eb) => {
@@ -540,7 +564,7 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn collect_assoc_items(
+    fn collect_associated_items(
         &mut self,
         list: Option<ast::AssocItemList>,
         in_trait: bool,
@@ -572,14 +596,14 @@ impl<'a> Collector<'a> {
     }
 }
 
-fn ast_impl_target(ty: &ast::Type, tps: &[SmolStr]) -> ImplTarget {
+fn impl_target_from_syntax(ty: &ast::Type, type_params: &[SmolStr]) -> ImplTarget {
     match ty {
-        ast::Type::RefType(rt) => rt
-            .ty()
-            .map_or(ImplTarget::Blanket, |t| ast_impl_target(&t, tps)),
-        ast::Type::ParenType(pt) => pt
-            .ty()
-            .map_or(ImplTarget::Blanket, |t| ast_impl_target(&t, tps)),
+        ast::Type::RefType(rt) => rt.ty().map_or(ImplTarget::Blanket, |t| {
+            impl_target_from_syntax(&t, type_params)
+        }),
+        ast::Type::ParenType(pt) => pt.ty().map_or(ImplTarget::Blanket, |t| {
+            impl_target_from_syntax(&t, type_params)
+        }),
         ast::Type::PathType(pt) => {
             let Some((p, nr)) = pt
                 .path()
@@ -587,9 +611,9 @@ fn ast_impl_target(ty: &ast::Type, tps: &[SmolStr]) -> ImplTarget {
             else {
                 return ImplTarget::Blanket;
             };
-            let last = strip_raw_ident(nr.text());
+            let last = strip_raw_prefix(nr.text());
             if p.qualifier().is_none() {
-                if tps.iter().any(|tp| tp.as_str() == last) {
+                if type_params.iter().any(|tp| tp.as_str() == last) {
                     return ImplTarget::Blanket;
                 }
                 if let Some(prim) = PrimitiveType::from_name(last) {
@@ -607,7 +631,7 @@ fn ast_impl_target(ty: &ast::Type, tps: &[SmolStr]) -> ImplTarget {
             .type_bound_list()
             .and_then(|l| {
                 l.bounds()
-                    .find_map(|b| ast_impl_target(&b.ty()?, &[]).short_name())
+                    .find_map(|b| impl_target_from_syntax(&b.ty()?, &[]).short_name())
             })
             .map_or(ImplTarget::Blanket, ImplTarget::DynTrait),
         _ => ImplTarget::Blanket,
@@ -628,7 +652,7 @@ pub fn extract_derive_paths(attrs: ast::AstChildren<ast::Attr>) -> Vec<Vec<Strin
             .filter_map(NodeOrToken::into_token)
         {
             match tok.kind() {
-                SyntaxKind::IDENT => cur.push(strip_raw_ident(tok.text()).to_string()),
+                SyntaxKind::IDENT => cur.push(strip_raw_prefix(tok.text()).to_string()),
                 SyntaxKind::COMMA | SyntaxKind::R_PAREN if !cur.is_empty() => {
                     out.push(std::mem::take(&mut cur));
                 }
@@ -667,7 +691,7 @@ fn collect_use_tree(
                 let r = tree.rename()?;
                 r.underscore_token()
                     .map(|_| SmolStr::new_static("_"))
-                    .or_else(|| r.name().map(|n| SmolStr::new(strip_raw_ident(n.text()))))
+                    .or_else(|| r.name().map(|n| SmolStr::new(strip_raw_prefix(n.text()))))
             })
             .flatten();
         out.push(UseImport {
@@ -683,7 +707,7 @@ fn collect_use_tree(
 
 pub fn path_segments(path: &ast::Path) -> Vec<String> {
     path.segments()
-        .filter_map(|s| s.name_ref().map(|n| strip_raw_ident(n.text()).to_string()))
+        .filter_map(|s| s.name_ref().map(|n| strip_raw_prefix(n.text()).to_string()))
         .collect()
 }
 
@@ -714,14 +738,14 @@ pub fn type_params_of(node: &impl HasGenericParams) -> Vec<ast::TypeParam> {
         .collect()
 }
 
-pub fn trait_assoc_type_bounds(tr: &ast::Trait) -> Vec<(SmolStr, ast::TypeBoundList)> {
+pub fn trait_associated_type_bounds(tr: &ast::Trait) -> Vec<(SmolStr, ast::TypeBoundList)> {
     let mut out: Vec<(SmolStr, ast::TypeBoundList)> = tr
         .assoc_item_list()
         .into_iter()
         .flat_map(|l| l.assoc_items())
         .filter_map(|item| match item {
             ast::AssocItem::TypeAlias(ta) => Some((
-                SmolStr::new(strip_raw_ident(ta.name()?.text())),
+                SmolStr::new(strip_raw_prefix(ta.name()?.text())),
                 ta.type_bound_list()?,
             )),
             _ => None,
@@ -791,12 +815,14 @@ pub fn item_header(node: &SyntaxNode) -> String {
 pub fn has_test_attr(node: &SyntaxNode) -> bool {
     node.children().filter_map(ast::Attr::cast).any(|a| {
         if let Some(ast::Meta::CfgMeta(cm)) = a.meta() {
-            return cm.cfg_predicate().is_some_and(|p| cfg_pred_is_test(&p));
+            return cm
+                .cfg_predicate()
+                .is_some_and(|p| cfg_predicate_is_test(&p));
         }
         a.path()
             .and_then(|p| p.segment()?.name_ref())
             .is_some_and(|nr| {
-                let last = strip_raw_ident(nr.text());
+                let last = strip_raw_prefix(nr.text());
                 matches!(
                     last,
                     "test" | "rstest" | "test_case" | "proptest" | "quickcheck"
@@ -809,30 +835,18 @@ pub fn node_is_test(node: &SyntaxNode) -> bool {
     node.ancestors().any(|anc| has_test_attr(&anc))
 }
 
-fn cfg_pred_is_test(pred: &ast::CfgPredicate) -> bool {
+fn cfg_predicate_is_test(pred: &ast::CfgPredicate) -> bool {
     match pred {
         ast::CfgPredicate::CfgAtom(a) => {
             a.eq_token().is_none() && a.ident_token().is_some_and(|t| t.text() == "test")
         }
         ast::CfgPredicate::CfgComposite(c) => {
             c.keyword().is_none_or(|k| k.text() != "not")
-                && c.cfg_predicates().any(|p| cfg_pred_is_test(&p))
+                && c.cfg_predicates().any(|p| cfg_predicate_is_test(&p))
         }
     }
 }
 
-pub fn strip_raw_ident(raw: &str) -> &str {
+pub fn strip_raw_prefix(raw: &str) -> &str {
     raw.strip_prefix("r#").unwrap_or(raw)
-}
-
-pub fn contains_ident_word(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    memchr::memmem::find_iter(haystack, needle).any(|pos| {
-        let end = pos + needle.len();
-        (pos == 0 || !is_word(haystack[pos - 1]))
-            && (end == haystack.len() || !is_word(haystack[end]))
-    })
 }

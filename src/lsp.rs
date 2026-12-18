@@ -71,8 +71,8 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                 if connection.handle_shutdown(&req)? {
                     break;
                 }
-                let doc_path = request_doc_path(&req.params);
-                let idx = workspaces.for_doc(doc_path.as_deref());
+                let file_path = request_file_path(&req.params);
+                let idx = workspaces.workspace_for_file(file_path.as_deref());
                 connection
                     .sender
                     .send(Message::Response(handle_request(idx, &config, req)))?;
@@ -103,20 +103,20 @@ fn handle_notification(workspaces: &mut Workspaces, config: &mut ServerConfig, n
                 .filter_map(|ev| uri_to_path(ev.get("uri")?.as_str()?))
                 .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"))
             {
-                if let Some(idx) = workspaces.existing_for_doc(&path) {
+                if let Some(idx) = workspaces.find_workspace_for_file(&path) {
                     idx.reload_from_disk(&path);
                 }
             }
         }
         "textDocument/didClose" => {
-            if let Some(path) = request_doc_path(&p)
-                && let Some(idx) = workspaces.existing_for_doc(&path)
+            if let Some(path) = request_file_path(&p)
+                && let Some(idx) = workspaces.find_workspace_for_file(&path)
             {
                 idx.close_file(&path);
             }
         }
         m @ ("textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave") => {
-            let Some(path) = request_doc_path(&p) else {
+            let Some(path) = request_file_path(&p) else {
                 return;
             };
             let text = match m {
@@ -126,7 +126,7 @@ fn handle_notification(workspaces: &mut Workspaces, config: &mut ServerConfig, n
                     .and_then(|v| v.as_array()?.last()?.get("text")?.as_str()),
                 _ => p.get("text").and_then(Value::as_str),
             };
-            let idx = workspaces.for_doc(Some(&path));
+            let idx = workspaces.workspace_for_file(Some(&path));
             match text {
                 Some(t) => _ = idx.set_file_text(&path, t.into()),
                 None if m == "textDocument/didSave" => idx.reload_from_disk(&path),
@@ -165,13 +165,13 @@ impl Workspaces {
             .or_else(|| self.workspaces.iter().position(|w| w.contains_file(canon)))
     }
 
-    fn existing_for_doc(&mut self, doc_path: &Path) -> Option<&mut WorkspaceIndex> {
-        let idx = self.find_existing(&canonicalize_or_keep(doc_path))?;
+    fn find_workspace_for_file(&mut self, path: &Path) -> Option<&mut WorkspaceIndex> {
+        let idx = self.find_existing(&canonicalize_or_keep(path))?;
         Some(&mut self.workspaces[idx])
     }
 
-    fn for_doc(&mut self, doc_path: Option<&Path>) -> &mut WorkspaceIndex {
-        let idx = match doc_path {
+    fn workspace_for_file(&mut self, path: Option<&Path>) -> &mut WorkspaceIndex {
+        let idx = match path {
             Some(path) => {
                 let canon = canonicalize_or_keep(path);
                 let (active, len) = (self.active, self.workspaces.len());
@@ -220,7 +220,7 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
         | "textDocument/implementation"
         | "textDocument/typeDefinition"
         | "textDocument/references") => {
-            let mut locs: Vec<_> = request_doc_position(&p)
+            let mut locs: Vec<_> = request_file_position(&p)
                 .map(|(path, pos)| match m {
                     "textDocument/implementation" => query::implementation(index, &path, pos),
                     "textDocument/typeDefinition" => query::type_definition(index, &path, pos),
@@ -253,7 +253,7 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
             })
         }
         "textDocument/documentSymbol" => Ok(Value::Array(
-            request_doc_path(&p)
+            request_file_path(&p)
                 .and_then(|path| index.file_id(&path))
                 .map(|fid| build_document_symbols(index, fid))
                 .unwrap_or_default(),
@@ -274,7 +274,7 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
                     .collect(),
             ))
         }
-        "textDocument/hover" => Ok(request_doc_position(&p)
+        "textDocument/hover" => Ok(request_file_position(&p)
             .and_then(|(path, pos)| query::hover(index, &path, pos))
             .map_or(Value::Null, |c| {
                 insert_if_some(
@@ -284,7 +284,7 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
                 )
             })),
         "textDocument/inlayHint" => Ok(Value::Array(
-            request_doc_path(&p)
+            request_file_path(&p)
                 .zip(p.get("range").and_then(|r| {
                     Some(Span {
                         start: parse_position(r.get("start")?)?,
@@ -303,14 +303,14 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
                 })
                 .collect(),
         )),
-        "textDocument/prepareRename" => Ok(request_doc_position(&p)
+        "textDocument/prepareRename" => Ok(request_file_position(&p)
             .and_then(|(path, pos)| query::prepare_rename(index, &path, pos))
             .map_or(Value::Null, |(span, placeholder)| {
                 json!({ "range": range_json(span), "placeholder": placeholder })
             })),
         "textDocument/rename" => (|| {
             let bad = || (ErrorCode::InvalidParams, "invalid params".to_string());
-            let (path, pos) = request_doc_position(&p).ok_or_else(bad)?;
+            let (path, pos) = request_file_position(&p).ok_or_else(bad)?;
             let new_name = p.get("newName").and_then(Value::as_str).ok_or_else(bad)?;
             let edits = query::rename(index, &path, pos, new_name)
                 .map_err(|e| (ErrorCode::InvalidParams, e))?;
@@ -429,7 +429,7 @@ fn symbol_kind(kind: DefKind) -> u32 {
     }
 }
 
-fn request_doc_path(p: &Value) -> Option<PathBuf> {
+fn request_file_path(p: &Value) -> Option<PathBuf> {
     uri_to_path(p.pointer("/textDocument/uri")?.as_str()?)
 }
 fn parse_position(v: &Value) -> Option<Position> {
@@ -438,8 +438,8 @@ fn parse_position(v: &Value) -> Option<Position> {
         col: v.get("character")?.as_u64()? as u32,
     })
 }
-fn request_doc_position(p: &Value) -> Option<(PathBuf, Position)> {
-    Some((request_doc_path(p)?, parse_position(p.get("position")?)?))
+fn request_file_position(p: &Value) -> Option<(PathBuf, Position)> {
+    Some((request_file_path(p)?, parse_position(p.get("position")?)?))
 }
 fn position_json(p: Position) -> Value {
     json!({ "line": p.line, "character": p.col })
