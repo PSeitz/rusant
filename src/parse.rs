@@ -153,6 +153,7 @@ pub enum DefOwner {
     Module,
     Def(u32),
     Impl(u32),
+    Local,
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +190,14 @@ impl UseImport {
     pub fn last_segment(&self) -> &str {
         self.path.rsplit_once("::").map_or(&self.path, |(_, s)| s)
     }
+
+    pub fn bound_name(&self) -> Option<&str> {
+        match self.alias.as_deref() {
+            Some("_") => None,
+            Some(a) => Some(a),
+            None => Some(self.last_segment()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +214,7 @@ pub struct FileIndexData {
     pub module_declarations: Vec<ModuleDeclaration>,
     pub associated_type_bounds: Vec<(u32, SmolStr, SmolStr)>,
     pub root_extern_crates: Vec<(SmolStr, SmolStr)>,
+    pub aliases: Vec<(u16, SmolStr, SmolStr, bool)>,
     pub identifiers: Vec<SmolStr>,
 }
 
@@ -285,6 +295,7 @@ pub fn parse_file(src: &str) -> (FileSummary, FileIndexData) {
         lines: LineIndex::new(src),
         mod_path: Vec::new(),
         cur_mod_idx: 0,
+        in_body: false,
         summary: FileSummary::default(),
         index_data: FileIndexData {
             identifiers,
@@ -305,6 +316,7 @@ struct Collector<'a> {
     lines: LineIndex,
     mod_path: Vec<SmolStr>,
     cur_mod_idx: u16,
+    in_body: bool,
     summary: FileSummary,
     index_data: FileIndexData,
 }
@@ -352,6 +364,14 @@ impl<'a> Collector<'a> {
         ))
     }
 
+    fn item_owner(&self) -> DefOwner {
+        if self.in_body {
+            DefOwner::Local
+        } else {
+            DefOwner::Module
+        }
+    }
+
     fn push_item<N: AstNode + HasName + HasVisibility>(
         &mut self,
         kind: DefKind,
@@ -359,10 +379,10 @@ impl<'a> Collector<'a> {
     ) -> Option<u32> {
         self.push_named(
             kind,
-            node.visibility().is_some(),
+            !self.in_body && node.visibility().is_some(),
             node.name(),
             node.syntax(),
-            DefOwner::Module,
+            self.item_owner(),
         )
     }
 
@@ -379,12 +399,14 @@ impl<'a> Collector<'a> {
     }
 
     fn collect_in_body(&mut self, node: &SyntaxNode) {
+        let prev = std::mem::replace(&mut self.in_body, true);
         for child in node.children() {
             match ast::Item::cast(child.clone()) {
                 Some(item) => self.collect_item(&item),
                 None => self.collect_in_body(&child),
             }
         }
+        self.in_body = prev;
     }
 
     fn collect_item(&mut self, item: &ast::Item) {
@@ -483,18 +505,44 @@ impl<'a> Collector<'a> {
                     self.collect_in_body(b.syntax());
                 }
             }
-            ast::Item::TypeAlias(n) => _ = self.push_item(DefKind::TypeAlias, n),
-            ast::Item::Const(n) => _ = self.push_item(DefKind::Const, n),
-            ast::Item::Static(n) => _ = self.push_item(DefKind::Static, n),
+            ast::Item::TypeAlias(n) => {
+                if let Some(idx) = self.push_item(DefKind::TypeAlias, n)
+                    && let Some(ty) = n.ty()
+                    && let Some(target_short) = impl_target_from_syntax(&ty, &[]).short_name()
+                {
+                    let alias_name = self.summary.defs[idx as usize].name.clone();
+                    if alias_name != target_short {
+                        self.index_data.aliases.push((
+                            self.cur_mod_idx,
+                            target_short,
+                            alias_name,
+                            true,
+                        ));
+                    }
+                }
+            }
+            ast::Item::Const(n) => {
+                self.push_item(DefKind::Const, n);
+                if let Some(b) = n.body() {
+                    self.collect_in_body(b.syntax());
+                }
+            }
+            ast::Item::Static(n) => {
+                self.push_item(DefKind::Static, n);
+                if let Some(b) = n.body() {
+                    self.collect_in_body(b.syntax());
+                }
+            }
             ast::Item::MacroDef(n) => _ = self.push_item(DefKind::Macro, n),
             ast::Item::MacroRules(m) => {
                 self.push_named(
                     DefKind::Macro,
-                    m.attrs()
-                        .any(|a| a.simple_name().as_deref() == Some("macro_export")),
+                    !self.in_body
+                        && m.attrs()
+                            .any(|a| a.simple_name().as_deref() == Some("macro_export")),
                     m.name(),
                     m.syntax(),
-                    DefOwner::Module,
+                    self.item_owner(),
                 );
             }
             ast::Item::Module(m) => {
@@ -502,6 +550,10 @@ impl<'a> Collector<'a> {
                 let name = SmolStr::new(strip_raw_prefix(n.text()));
                 if let Some(list) = m.item_list() {
                     self.push_item(DefKind::Module, m);
+                    if self.in_body {
+                        list.items().for_each(|sub| self.collect_item(&sub));
+                        return;
+                    }
                     let prev = self.cur_mod_idx;
                     self.mod_path.push(name);
                     let pos = self
@@ -517,7 +569,7 @@ impl<'a> Collector<'a> {
                     list.items().for_each(|sub| self.collect_item(&sub));
                     self.mod_path.pop();
                     self.cur_mod_idx = prev;
-                } else {
+                } else if !self.in_body {
                     self.index_data.module_declarations.push(ModuleDeclaration {
                         mod_idx: self.cur_mod_idx,
                         name,
@@ -527,17 +579,22 @@ impl<'a> Collector<'a> {
                 }
             }
             ast::Item::Use(u) => {
-                if let Some(tree) = u.use_tree() {
-                    collect_use_tree(
-                        &tree,
-                        self.cur_mod_idx,
-                        u.visibility().is_some(),
-                        &mut Vec::new(),
-                        &mut self.summary.uses,
-                    );
+                let uses = parse_use_item(u, self.cur_mod_idx);
+                for imp in &uses {
+                    if let Some(alias) = imp.alias.as_ref().filter(|a| a.as_str() != "_") {
+                        self.index_data.aliases.push((
+                            self.cur_mod_idx,
+                            SmolStr::new(imp.last_segment()),
+                            alias.clone(),
+                            false,
+                        ));
+                    }
+                }
+                if !self.in_body {
+                    self.summary.uses.extend(uses);
                 }
             }
-            ast::Item::ExternCrate(ec) if self.cur_mod_idx == 0 => {
+            ast::Item::ExternCrate(ec) if !self.in_body && self.cur_mod_idx == 0 => {
                 if let Some(nr) = ec.name_ref() {
                     let name = SmolStr::new(strip_raw_prefix(nr.text()));
                     let local = ec.rename().and_then(|r| r.name()).map_or_else(
@@ -572,12 +629,17 @@ impl<'a> Collector<'a> {
     ) {
         for assoc in list.into_iter().flat_map(|al| al.assoc_items()) {
             let (kind, vis, name, has_self) = match &assoc {
-                ast::AssocItem::Fn(f) => (
-                    DefKind::Method,
-                    f.visibility().is_some(),
-                    f.name(),
-                    f.param_list().is_some_and(|pl| pl.self_param().is_some()),
-                ),
+                ast::AssocItem::Fn(f) => {
+                    if let Some(b) = f.body() {
+                        self.collect_in_body(b.syntax());
+                    }
+                    (
+                        DefKind::Method,
+                        f.visibility().is_some(),
+                        f.name(),
+                        f.param_list().is_some_and(|pl| pl.self_param().is_some()),
+                    )
+                }
                 ast::AssocItem::TypeAlias(ta) => (
                     DefKind::TypeAlias,
                     ta.visibility().is_some(),
@@ -585,6 +647,9 @@ impl<'a> Collector<'a> {
                     false,
                 ),
                 ast::AssocItem::Const(c) => {
+                    if let Some(b) = c.body() {
+                        self.collect_in_body(b.syntax());
+                    }
                     (DefKind::Const, c.visibility().is_some(), c.name(), false)
                 }
                 ast::AssocItem::MacroCall(_) => continue,
@@ -662,6 +727,20 @@ pub fn extract_derive_paths(attrs: ast::AstChildren<ast::Attr>) -> Vec<Vec<Strin
         if !cur.is_empty() {
             out.push(cur);
         }
+    }
+    out
+}
+
+pub fn parse_use_item(u: &ast::Use, mod_idx: u16) -> Vec<UseImport> {
+    let mut out = Vec::new();
+    if let Some(tree) = u.use_tree() {
+        collect_use_tree(
+            &tree,
+            mod_idx,
+            u.visibility().is_some(),
+            &mut Vec::new(),
+            &mut out,
+        );
     }
     out
 }

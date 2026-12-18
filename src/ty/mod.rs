@@ -1,7 +1,7 @@
 pub mod infer;
 
 use ra_ap_syntax::ast::{self, HasAttrs, HasGenericArgs, HasGenericParams, HasName, HasTypeBounds};
-use ra_ap_syntax::{AstNode, SmolStr};
+use ra_ap_syntax::{AstNode, SmolStr, SyntaxKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::index::{DefRef, ImplRef, ModId, WorkspaceIndex};
@@ -9,7 +9,9 @@ use crate::parse::{
     DefKind, DefOwner, ImplTarget, PrimitiveType, extract_derive_paths, path_segments,
     strip_raw_prefix, trait_associated_type_bounds, type_params_of,
 };
-use crate::resolve::{Namespace, ResolvedItem, core_trait, in_scope_traits, resolve_path};
+use crate::resolve::{
+    BlockScope, Namespace, ResolvedItem, block_scopes_at, core_trait, in_scope_traits, resolve_path,
+};
 
 pub use infer::{BodyTypes, infer_body};
 
@@ -518,6 +520,7 @@ pub struct TypeScope {
     pub self_type: Option<Type>,
     pub trait_context: Option<(DefRef, Vec<Type>)>,
     pub params: FxHashMap<String, Type>,
+    pub local_scopes: Vec<BlockScope>,
     impl_node: Option<ast::Impl>,
 }
 
@@ -528,6 +531,7 @@ impl TypeScope {
             self_type: None,
             trait_context: None,
             params: FxHashMap::default(),
+            local_scopes: Vec::new(),
             impl_node: None,
         }
     }
@@ -605,6 +609,13 @@ impl<'a> Solver<'a> {
         depth: u8,
     ) -> (TypeScope, Vec<Type>) {
         let mut scope = TypeScope::new(self.index.def_mod_id(dref));
+        if self.index.get_def(dref).owner == DefOwner::Local
+            && let Some(node) = self
+                .index
+                .syntax_at(dref.file_id, self.index.get_def(dref).range)
+        {
+            scope.local_scopes = block_scopes_at(self.index, dref.file_id, &node);
+        }
         let bound = self
             .index
             .def_node::<ast::AnyHasGenericParams>(dref)
@@ -620,6 +631,13 @@ impl<'a> Solver<'a> {
     ) -> Option<(ast::Impl, TypeScope)> {
         let imp = self.index.impl_node(iref)?;
         let mut scope = TypeScope::new(self.index.impl_mod_id(iref));
+        if imp
+            .syntax()
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::STMT_LIST)
+        {
+            scope.local_scopes = block_scopes_at(self.index, iref.file_id, imp.syntax());
+        }
         match bindings {
             Some(b) => scope.params = b.clone(),
             None => _ = self.bind_generics(&mut scope, &imp, &[], false, 0),
@@ -902,7 +920,13 @@ impl<'a> Solver<'a> {
             }
         }
 
-        for item in resolve_path(self.index, &scope.mod_id, &segs, Namespace::Type) {
+        for item in resolve_path(
+            self.index,
+            &scope.mod_id,
+            &scope.local_scopes,
+            &segs,
+            Namespace::Type,
+        ) {
             match item {
                 ResolvedItem::Primitive(p) => return Type::Primitive(p),
                 ResolvedItem::Def(def_ref) => match self.index.get_def(def_ref).kind {
@@ -1182,31 +1206,17 @@ impl<'a> Solver<'a> {
         }
 
         let trait_name = self.index.get_def(trait_def).name.clone();
+        let trait_names = self.index.alias_names(&[trait_name], true);
         let impls: Vec<_> = [self_type.impl_target(self.index), Some(ImplTarget::Blanket)]
             .into_iter()
             .flatten()
-            .flat_map(|h| {
-                self.index
-                    .impls_by_target
-                    .get(&h)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-            })
+            .flat_map(|h| self.index.impls_for_target(&h))
             .collect();
         for iref in impls {
-            let Some(tshort) = self.index.get_impl(iref).trait_name.as_deref() else {
+            let Some(tshort) = self.index.get_impl(iref).trait_name.as_ref() else {
                 continue;
             };
-            if tshort != trait_name.as_str()
-                && !self
-                    .index
-                    .get_file(iref.file_id)
-                    .summary
-                    .uses
-                    .iter()
-                    .any(|u| u.alias.as_deref() == Some(tshort))
-            {
+            if !trait_names.contains(tshort) {
                 continue;
             }
             if let Some(m) = self.with_rollback(|s| {
@@ -1250,9 +1260,9 @@ impl<'a> Solver<'a> {
             .into_iter()
             .filter(|p| p.last().map(String::as_str) == Some(trait_name.as_str()))
             .any(|path| {
-                resolve_path(self.index, &type_mod, &path, Namespace::Type)
+                resolve_path(self.index, &type_mod, &[], &path, Namespace::Type)
                     .contains(&ResolvedItem::Def(trait_def))
-                    || resolve_path(self.index, &type_mod, &path, Namespace::Macro)
+                    || resolve_path(self.index, &type_mod, &[], &path, Namespace::Macro)
                         .into_iter()
                         .any(|r| matches!(r, ResolvedItem::Def(d) if self.index.get_file(d.file_id).crate_id == trait_crate))
             })
@@ -1298,14 +1308,13 @@ impl<'a> Solver<'a> {
         depth: u8,
     ) -> Option<MatchedImpl> {
         let trait_name = self.index.get_def(trait_def).name.clone();
-        let bounded_associated_types = self
-            .index
-            .associated_type_bounds_by_trait
-            .get(&trait_name)?
-            .clone();
-        let want_name = self_type.impl_target(self.index).and_then(|h| match h {
-            ImplTarget::Named(n) => Some(n),
-            ImplTarget::Primitive(p) => Some(SmolStr::new_static(p.as_str())),
+        let bounded_associated_types = self.index.associated_type_bounds(&trait_name);
+        if bounded_associated_types.is_empty() {
+            return None;
+        }
+        let want_names = self_type.impl_target(self.index).and_then(|h| match h {
+            ImplTarget::Named(n) => Some(self.index.alias_names(&[n], true)),
+            ImplTarget::Primitive(p) => Some(vec![SmolStr::new_static(p.as_str())]),
             _ => None,
         });
 
@@ -1319,14 +1328,11 @@ impl<'a> Solver<'a> {
                 else {
                     continue;
                 };
-                if want_name.as_ref().is_some_and(|wn| {
-                    !assoc_syntax
-                        .syntax()
-                        .text()
-                        .to_string()
-                        .contains(wn.as_str())
-                }) {
-                    continue;
+                if let Some(ref wns) = want_names {
+                    let text = assoc_syntax.syntax().text().to_string();
+                    if !wns.iter().any(|wn| text.contains(wn.as_str())) {
+                        continue;
+                    }
                 }
                 if let Some(m) = self.with_rollback(|s| {
                     let (imp, imp_scope, imp_tb) = s.match_trait_impl_header(iref, owner_trait)?;
@@ -1470,6 +1476,7 @@ impl<'a> Solver<'a> {
     pub fn resolve_associated_fn(
         &mut self,
         cur_mod: &ModId,
+        local_scopes: &[BlockScope],
         receiver_ty: &Type,
         name: &str,
         turbofish: &[Type],
@@ -1509,25 +1516,29 @@ impl<'a> Solver<'a> {
             }
         }
 
-        if self
-            .in_scope_traits_cache
-            .as_ref()
-            .is_none_or(|(m, _)| m != cur_mod)
-        {
+        let expand_in_scope = |this: &mut Self, scopes: &[BlockScope]| {
             let mut seen = FxHashSet::default();
-            let traits = in_scope_traits(self.index, cur_mod)
+            in_scope_traits(this.index, cur_mod, scopes)
                 .into_iter()
-                .flat_map(|tdef| self.expand_bound(&TraitBound::new(tdef, Vec::new())))
+                .flat_map(|tdef| this.expand_bound(&TraitBound::new(tdef, Vec::new())))
                 .map(|b| b.trait_def)
                 .filter(|&d| seen.insert(d))
-                .collect();
-            self.in_scope_traits_cache = Some((cur_mod.clone(), traits));
-        }
-        let matching: Vec<(DefRef, DefRef)> = self
-            .in_scope_traits_cache
-            .as_ref()
-            .unwrap()
-            .1
+                .collect::<Vec<_>>()
+        };
+        let traits = if local_scopes.is_empty() {
+            if self
+                .in_scope_traits_cache
+                .as_ref()
+                .is_none_or(|(m, _)| m != cur_mod)
+            {
+                let traits = expand_in_scope(self, &[]);
+                self.in_scope_traits_cache = Some((cur_mod.clone(), traits));
+            }
+            self.in_scope_traits_cache.as_ref().unwrap().1.clone()
+        } else {
+            expand_in_scope(self, local_scopes)
+        };
+        let matching: Vec<(DefRef, DefRef)> = traits
             .iter()
             .filter_map(|&tdef| {
                 Some((
@@ -1591,12 +1602,7 @@ impl<'a> Solver<'a> {
         if matches!(step, Type::Ref { .. }) {
             return None;
         }
-        for iref in self
-            .index
-            .impls_by_target
-            .get(&step.impl_target(self.index)?)?
-            .clone()
-        {
+        for iref in self.index.impls_for_target(&step.impl_target(self.index)?) {
             if self.index.get_impl(iref).trait_name.is_some() {
                 continue;
             }

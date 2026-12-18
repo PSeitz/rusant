@@ -382,6 +382,7 @@ fn build_document_symbols(index: &WorkspaceIndex, fid: FileId) -> Vec<Value> {
                     .push((def.name_span.start, sym)),
                 None => top.push((def.name_span.start, sym)),
             },
+            DefOwner::Local => {}
         }
     }
     for (_, sym) in &mut top {

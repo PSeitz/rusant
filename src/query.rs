@@ -7,12 +7,14 @@ use ra_ap_syntax::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::index::{DefRef, FileId, ImplRef, WorkspaceIndex};
+use crate::index::{DefRef, FileId, ImplRef, ModId, WorkspaceIndex};
 use crate::parse::{
     DefKind, DefOwner, ImplTarget, LineIndex, Position, Span, extract_doc_comments, has_test_attr,
     is_valid_rust_identifier, item_header, node_is_test, path_segments, strip_raw_prefix,
 };
-use crate::resolve::{Namespace, ResolvedItem, resolve_path, resolve_use_path_from};
+use crate::resolve::{
+    Namespace, ResolvedItem, block_scopes_at, resolve_path, resolve_use_path_from,
+};
 use crate::ty::{BodyTypes, Solver, Type, TypeScope, infer_body};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,11 +216,7 @@ pub fn implementation(index: &mut WorkspaceIndex, path: &Path, pos: Position) ->
                 .collect()
         }
         DefKind::Struct | DefKind::Enum | DefKind::Union => {
-            let impls = index
-                .impls_by_target
-                .get(&ImplTarget::Named(name))
-                .cloned()
-                .unwrap_or_default();
+            let impls = index.impls_for_target(&ImplTarget::Named(name));
             let mut s = Solver::new(index);
             impls
                 .into_iter()
@@ -348,8 +346,14 @@ fn resolve_cursor(
             }
         }
         if let Some(dref) = index.def_at_range(file_id, gp.text_range(), None) {
+            let def = index.get_def(dref);
+            let item = if def.kind == DefKind::Module && def.owner == DefOwner::Module {
+                ResolvedItem::Module(index.def_mod_id(dref).child(def.name.clone()))
+            } else {
+                ResolvedItem::Def(dref)
+            };
             return Some(CursorTarget::Items {
-                items: vec![ResolvedItem::Def(dref)],
+                items: vec![item],
                 is_definition: true,
             });
         }
@@ -452,7 +456,8 @@ fn resolve_cursor(
     } else {
         Namespace::Any
     };
-    let hits = resolve_path(index, &mod_id, &segs[..=cursor_idx], ns);
+    let local_scopes = block_scopes_at(index, file_id, &parent);
+    let hits = resolve_path(index, &mod_id, &local_scopes, &segs[..=cursor_idx], ns);
     if !hits.is_empty() || is_macro {
         return (!hits.is_empty()).then_some(CursorTarget::Items {
             items: hits,
@@ -464,9 +469,12 @@ fn resolve_cursor(
         && let Some(last) = segs.last()
     {
         let mut s = Solver::new(index);
-        let recv = s.path_type_from_syntax(&TypeScope::new(mod_id.clone()), &qual);
+        let mut ts = TypeScope::new(mod_id.clone());
+        ts.local_scopes = local_scopes.clone();
+        let recv = s.path_type_from_syntax(&ts, &qual);
         if !recv.is_unknown()
-            && let Some((def, _)) = s.resolve_associated_fn(&mod_id, &recv, last, &[], false)
+            && let Some((def, _)) =
+                s.resolve_associated_fn(&mod_id, &local_scopes, &recv, last, &[], false)
         {
             return Some(CursorTarget::single(ResolvedItem::Def(def)));
         }
@@ -580,7 +588,7 @@ fn expand_trait_and_impl_methods(
             DefOwner::Def(_) => index
                 .parent_of(dref)
                 .filter(|&p| index.get_def(p).kind == DefKind::Trait),
-            DefOwner::Module => None,
+            DefOwner::Module | DefOwner::Local => None,
         };
         if let Some(t) = tref {
             set.extend(
@@ -604,14 +612,18 @@ fn file_may_reference(
     target.iter().any(|item| match *item {
         ResolvedItem::Def(dref) => {
             let def = index.get_def(dref);
+            if def.owner == DefOwner::Local {
+                return fid == dref.file_id;
+            }
             if def.is_pub || def.kind == DefKind::Variant {
                 return true;
             }
             let tmod = index.def_mod_id(dref);
             file.crate_id == tmod.crate_id
                 && (def.owner != DefOwner::Module
+                    || def.kind == DefKind::Macro
                     || fid == dref.file_id
-                    || file.mod_path.starts_with(&tmod.path))
+                    || index.is_descendant_module(&file.inline_module(0), &tmod))
         }
         _ => true,
     })
@@ -641,50 +653,37 @@ fn target_is_test_only(
     })
 }
 
+fn resolved_item_name(index: &WorkspaceIndex, item: &ResolvedItem) -> Option<SmolStr> {
+    match item {
+        ResolvedItem::Def(dref) => Some(index.get_def(*dref).name.clone()),
+        ResolvedItem::Module(mid) => mid
+            .path
+            .last()
+            .cloned()
+            .or_else(|| index.crate_name(mid.crate_id).map(SmolStr::new)),
+        ResolvedItem::Primitive(_) => None,
+    }
+}
+
 fn collect_reference_names(
     index: &WorkspaceIndex,
     name: &str,
     target: Option<&FxHashSet<ResolvedItem>>,
     include_aliases: bool,
-    is_member_target: bool,
-    origin_crate: Option<usize>,
-    origin_is_external: bool,
+    can_be_use_aliased: bool,
 ) -> Vec<SmolStr> {
-    let mut names = vec![SmolStr::new(name)];
-    let Some(tgt) = target.filter(|_| include_aliases && !is_member_target) else {
-        return names;
+    let mut seeds = vec![SmolStr::new(name)];
+    let Some(tgt) = target.filter(|_| include_aliases && can_be_use_aliased) else {
+        return seeds;
     };
-    let mut seen: FxHashSet<SmolStr> = names.iter().cloned().collect();
-    for item in tgt {
-        if let ResolvedItem::Def(dref) = *item {
-            let def_name = &index.get_def(dref).name;
-            if seen.insert(def_name.clone()) {
-                names.push(def_name.clone());
-            }
-        }
-    }
-    let mut frontier = names.clone();
-    while !frontier.is_empty() {
-        let mut next = Vec::new();
-        for fid in index.files_containing_identifiers(&frontier) {
-            let f = index.get_file(fid);
-            if f.is_external && !(origin_is_external && f.crate_id == origin_crate) {
-                continue;
-            }
-            for u in &f.summary.uses {
-                if let Some(alias) = &u.alias
-                    && alias != "_"
-                    && seen.contains(u.last_segment())
-                    && seen.insert(alias.clone())
-                {
-                    names.push(alias.clone());
-                    next.push(alias.clone());
-                }
-            }
-        }
-        frontier = next;
-    }
-    names
+    seeds.extend(tgt.iter().filter_map(|it| resolved_item_name(index, it)));
+    index.alias_names(&seeds, false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AliasBinding {
+    Block(FileId, TextRange),
+    Module(ModId, bool),
 }
 
 pub fn references(
@@ -739,11 +738,13 @@ fn find_references(
     }
 
     let target = cursor_target.and_then(|ct| expand_trait_and_impl_methods(index, ct));
-    let (pre_filter, is_member_target) = target
-        .as_ref()
-        .map_or((ReferenceSyntaxFilter::Any, false), |t| {
-            reference_syntax_filter(index, t)
-        });
+    let pre_filter = target.as_ref().map_or(ReferenceSyntaxFilter::Any, |t| {
+        reference_syntax_filter(index, t)
+    });
+    let can_be_use_aliased = !matches!(
+        pre_filter,
+        ReferenceSyntaxFilter::Field | ReferenceSyntaxFilter::Method { .. }
+    );
     let filter_tests = opts.exclude_tests && !target_is_test_only(index, target.as_ref());
     let (cur_crate, cur_ext) = {
         let f = index.get_file(cur_fid);
@@ -755,9 +756,7 @@ fn find_references(
         &name,
         target.as_ref(),
         include_aliases,
-        is_member_target,
-        cur_crate,
-        cur_ext,
+        can_be_use_aliased,
     );
     let candidates: Vec<FileId> = index
         .files_containing_identifiers(&search_names)
@@ -807,10 +806,11 @@ fn find_references(
                 }
                 NodeOrToken::Token(t) => t,
             };
-            if tok.kind() != SyntaxKind::IDENT
-                || !search_names
-                    .iter()
-                    .any(|n| n == strip_raw_prefix(tok.text()))
+            if tok.kind() != SyntaxKind::IDENT {
+                continue;
+            }
+            let tok_name = strip_raw_prefix(tok.text());
+            if !search_names.iter().any(|n| n == tok_name)
                 || !token_matches_reference_syntax(&tok, pre_filter)
             {
                 continue;
@@ -837,13 +837,14 @@ fn find_references(
                         })
                         .is_some_and(|it| tgt.contains(it)),
                     None => {
-                        !is_member_target
+                        can_be_use_aliased
                             && tok.parent().is_some_and(|p| {
                                 p.ancestors().any(|n| n.kind() == SyntaxKind::MACRO_CALL)
                                     && resolve_path(
                                         index,
                                         &index.enclosing_mod_id(fid, &p),
-                                        std::slice::from_ref(&name),
+                                        &block_scopes_at(index, fid, &p),
+                                        &[tok_name],
                                         Namespace::Any,
                                     )
                                     .iter()
@@ -880,7 +881,7 @@ enum ReferenceSyntaxFilter {
 fn reference_syntax_filter(
     index: &WorkspaceIndex,
     target: &FxHashSet<ResolvedItem>,
-) -> (ReferenceSyntaxFilter, bool) {
+) -> ReferenceSyntaxFilter {
     let defs: Vec<_> = target
         .iter()
         .filter_map(|it| Some(index.get_def(it.as_def()?)))
@@ -888,7 +889,7 @@ fn reference_syntax_filter(
     let has_member = defs
         .iter()
         .any(|d| matches!(d.kind, DefKind::Field | DefKind::Method | DefKind::Variant));
-    let filter = if defs.is_empty() || defs.len() != target.len() {
+    if defs.is_empty() || defs.len() != target.len() {
         ReferenceSyntaxFilter::Any
     } else if defs.iter().all(|d| d.kind == DefKind::Field) {
         ReferenceSyntaxFilter::Field
@@ -907,8 +908,7 @@ fn reference_syntax_filter(
         ReferenceSyntaxFilter::NonMember
     } else {
         ReferenceSyntaxFilter::Any
-    };
-    (filter, has_member)
+    }
 }
 
 fn token_matches_reference_syntax(tok: &SyntaxToken, filter: ReferenceSyntaxFilter) -> bool {
@@ -967,7 +967,7 @@ pub fn prepare_rename(
     path: &Path,
     pos: Position,
 ) -> Option<(Span, String)> {
-    let (span, name, _) = resolve_rename_target(index, path, pos)?;
+    let (span, name, _, _) = resolve_rename_target(index, path, pos)?;
     Some((span, name))
 }
 
@@ -980,7 +980,7 @@ pub fn rename(
     if !is_valid_rust_identifier(new_name) {
         return Err(format!("invalid Rust identifier: `{new_name}`"));
     }
-    let Some((_, old_name, kind)) = resolve_rename_target(index, path, pos) else {
+    let Some((_, old_name, kind, alias_binding)) = resolve_rename_target(index, path, pos) else {
         return Err("cannot rename symbol at cursor".into());
     };
     if new_name == old_name {
@@ -997,6 +997,19 @@ pub fn rename(
         },
         false,
     ) {
+        if let Some(ref expected) = alias_binding {
+            let Some((_, fid, _, tok)) = load_cursor(index, &loc.path, loc.span.start) else {
+                continue;
+            };
+            let found = alias_binding_at(index, fid, &tok, &old_name);
+            let same = found.as_ref() == Some(expected)
+                || (matches!(expected, AliasBinding::Module(_, true))
+                    && found.is_none()
+                    && !is_use_rename_token(&tok));
+            if !same {
+                continue;
+            }
+        }
         by_path.entry(loc.path).or_default().push(loc.span);
     }
 
@@ -1030,36 +1043,88 @@ pub fn rename(
     Ok(out)
 }
 
+fn is_use_rename_token(tok: &SyntaxToken) -> bool {
+    tok.parent()
+        .and_then(|p| p.ancestors().find_map(ast::UseTree::cast))
+        .and_then(|ut| ut.rename())
+        .is_some_and(|r| r.syntax().text_range().contains_range(tok.text_range()))
+}
+
+fn alias_binding_at(
+    index: &WorkspaceIndex,
+    file_id: FileId,
+    token: &SyntaxToken,
+    alias_name: &str,
+) -> Option<AliasBinding> {
+    let parent = token.parent()?;
+    if let Some(bs) = block_scopes_at(index, file_id, &parent)
+        .into_iter()
+        .rev()
+        .find(|bs| {
+            bs.uses
+                .iter()
+                .any(|u| u.alias.as_deref() == Some(alias_name))
+        })
+    {
+        return Some(AliasBinding::Block(file_id, bs.range));
+    }
+    let mod_id = index.enclosing_mod_id(file_id, &parent);
+    index
+        .module_uses(&mod_id)
+        .into_iter()
+        .find(|u| u.alias.as_deref() == Some(alias_name))
+        .map(|u| AliasBinding::Module(mod_id, u.is_pub))
+}
+
 fn resolve_rename_target(
     index: &mut WorkspaceIndex,
     path: &Path,
     pos: Position,
-) -> Option<(Span, String, RenameKind)> {
+) -> Option<(Span, String, RenameKind, Option<AliasBinding>)> {
     let (src, cur_fid, li, token, target) = resolve_cursor_at(index, path, pos)?;
     if index.get_file(cur_fid).is_external || !is_valid_rust_identifier(token.text()) {
         return None;
     }
-    let kind = match target {
-        CursorTarget::Local { .. } => RenameKind::Local,
-        other => {
-            let is_field = expand_trait_and_impl_methods(index, other)?
-                .iter()
-                .try_fold(false, |acc, it| {
-                    let d = it.as_def()?;
-                    (!index.get_file(d.file_id).is_external)
-                        .then_some(acc || index.get_def(d).kind == DefKind::Field)
-                })?;
-            if is_field {
-                RenameKind::Field
-            } else {
-                RenameKind::Item
+    let tok_name = strip_raw_prefix(token.text()).to_string();
+    let is_alias = matches!(
+        &target,
+        CursorTarget::Items { items, is_definition }
+            if is_use_rename_token(&token)
+                || (!is_definition
+                    && !items.iter().any(|it| {
+                        resolved_item_name(index, it).as_deref() == Some(tok_name.as_str())
+                    }))
+    );
+    let (kind, alias_binding) = if is_alias {
+        (
+            RenameKind::Item,
+            Some(alias_binding_at(index, cur_fid, &token, &tok_name)?),
+        )
+    } else {
+        let kind = match target {
+            CursorTarget::Local { .. } => RenameKind::Local,
+            other => {
+                let is_field = expand_trait_and_impl_methods(index, other)?
+                    .iter()
+                    .try_fold(false, |acc, it| {
+                        let d = it.as_def()?;
+                        (!index.get_file(d.file_id).is_external)
+                            .then_some(acc || index.get_def(d).kind == DefKind::Field)
+                    })?;
+                if is_field {
+                    RenameKind::Field
+                } else {
+                    RenameKind::Item
+                }
             }
-        }
+        };
+        (kind, None)
     };
     Some((
         li.span(&src, token.text_range()),
-        strip_raw_prefix(token.text()).into(),
+        tok_name,
         kind,
+        alias_binding,
     ))
 }
 
@@ -1123,15 +1188,20 @@ pub fn workspace_symbols(index: &WorkspaceIndex, query: &str) -> Vec<WorkspaceSy
         .enumerate()
         .filter(|(_, f)| !f.is_external)
         .flat_map(|(fi, f)| {
-            f.summary.defs.iter().enumerate().map(move |(di, d)| {
-                (
-                    DefRef {
-                        file_id: FileId(fi as u32),
-                        def_idx: di as u32,
-                    },
-                    d,
-                )
-            })
+            f.summary
+                .defs
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.owner != DefOwner::Local)
+                .map(move |(di, d)| {
+                    (
+                        DefRef {
+                            file_id: FileId(fi as u32),
+                            def_idx: di as u32,
+                        },
+                        d,
+                    )
+                })
         });
     let q = query.to_ascii_lowercase();
     let qb = q.as_bytes();

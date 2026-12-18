@@ -4,7 +4,10 @@ use rustc_hash::FxHashMap;
 
 use crate::index::{DefRef, FileId, WorkspaceIndex};
 use crate::parse::{DefKind, PrimitiveType, parse_expr_snippet, path_segments, strip_raw_prefix};
-use crate::resolve::{Namespace, ResolvedItem, resolve_core_item, resolve_path};
+use crate::resolve::{
+    Namespace, ResolvedItem, block_scope_from_stmt_list, block_scopes_at, resolve_core_item,
+    resolve_path,
+};
 use crate::ty::{FnSignature, Solver, TraitBound, Type, TypeScope, core_fn_traits};
 
 #[derive(Debug, Default)]
@@ -15,6 +18,7 @@ pub struct BodyTypes {
 }
 
 struct BodyInferer<'a> {
+    file_id: FileId,
     solver: Solver<'a>,
     scope: TypeScope,
     local_scopes: Vec<FxHashMap<String, (Type, TextRange)>>,
@@ -46,10 +50,16 @@ pub fn infer_body(
         .filter_map(ast::Item::cast)
         .find(|i| matches!(i, ast::Item::Impl(_) | ast::Item::Trait(_)));
 
+    let outer_local_scopes = block_scopes_at(index, file_id, body_owner.syntax());
     let (mut inf, mut next_rigid) = (
         BodyInferer {
+            file_id,
             solver: Solver::new(index),
-            scope: TypeScope::new(mod_id),
+            scope: {
+                let mut ts = TypeScope::new(mod_id);
+                ts.local_scopes = outer_local_scopes;
+                ts
+            },
             local_scopes: vec![FxHashMap::default()],
             return_type: Type::Unknown,
             loop_break_types: Vec::new(),
@@ -250,6 +260,7 @@ impl<'a> BodyInferer<'a> {
                 resolve_path(
                     self.solver.index,
                     &self.scope.mod_id,
+                    &self.scope.local_scopes,
                     segs,
                     Namespace::Value,
                 )
@@ -275,15 +286,21 @@ impl<'a> BodyInferer<'a> {
     ) -> Option<(DefRef, DefRef, Vec<Type>)> {
         let segs = path_segments(path);
         let mut target = self.resolve_self_or_variant(&segs, expected).or_else(|| {
-            resolve_path(self.solver.index, &self.scope.mod_id, &segs, Namespace::Any)
-                .iter()
-                .filter_map(ResolvedItem::as_def)
-                .find(|&d| {
-                    matches!(
-                        self.solver.index.get_def(d).kind,
-                        DefKind::Struct | DefKind::Union | DefKind::Variant | DefKind::TypeAlias
-                    )
-                })
+            resolve_path(
+                self.solver.index,
+                &self.scope.mod_id,
+                &self.scope.local_scopes,
+                &segs,
+                Namespace::Any,
+            )
+            .iter()
+            .filter_map(ResolvedItem::as_def)
+            .find(|&d| {
+                matches!(
+                    self.solver.index.get_def(d).kind,
+                    DefKind::Struct | DefKind::Union | DefKind::Variant | DefKind::TypeAlias
+                )
+            })
         })?;
         self.set_resolution(path.syntax().text_range(), ResolvedItem::Def(target));
         if self.solver.index.get_def(target).kind == DefKind::TypeAlias
@@ -515,10 +532,14 @@ impl<'a> BodyInferer<'a> {
                 {
                     return Some((c, Some(tuple_ctor(self, c))));
                 }
-                if let Some((def, sig)) =
-                    self.solver
-                        .resolve_associated_fn(&self.scope.mod_id, &recv, last, &tf, false)
-                {
+                if let Some((def, sig)) = self.solver.resolve_associated_fn(
+                    &self.scope.mod_id,
+                    &self.scope.local_scopes,
+                    &recv,
+                    last,
+                    &tf,
+                    false,
+                ) {
                     return Some((def, Some(sig)));
                 }
             }
@@ -527,6 +548,7 @@ impl<'a> BodyInferer<'a> {
         for dref in resolve_path(
             self.solver.index,
             &self.scope.mod_id,
+            &self.scope.local_scopes,
             &segs,
             Namespace::Value,
         )
@@ -554,6 +576,11 @@ impl<'a> BodyInferer<'a> {
         self.with_local_scope(|this| {
             let mut last = Type::unit();
             if let Some(sl) = block.stmt_list() {
+                let bscope = block_scope_from_stmt_list(this.solver.index, this.file_id, &sl);
+                let pushed = !bscope.defs.is_empty() || !bscope.uses.is_empty();
+                if pushed {
+                    this.scope.local_scopes.push(bscope);
+                }
                 for stmt in sl.statements() {
                     match stmt {
                         ast::Stmt::LetStmt(ls) => {
@@ -576,6 +603,9 @@ impl<'a> BodyInferer<'a> {
                 }
                 if let Some(tail) = sl.tail_expr() {
                     last = this.infer_expr(&tail, expected);
+                }
+                if pushed {
+                    this.scope.local_scopes.pop();
                 }
             }
             last
@@ -766,6 +796,7 @@ impl<'a> BodyInferer<'a> {
             resolve_path(
                 this.solver.index,
                 &this.scope.mod_id,
+                &this.scope.local_scopes,
                 &[name],
                 Namespace::Type,
             )
@@ -915,6 +946,7 @@ impl<'a> BodyInferer<'a> {
             .0;
         let sig = match self.solver.resolve_associated_fn(
             &self.scope.mod_id,
+            &self.scope.local_scopes,
             &recv,
             strip_raw_prefix(nr.text()),
             &tf,

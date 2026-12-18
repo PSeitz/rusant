@@ -4,7 +4,7 @@ use crate::index::WorkspaceIndex;
 use crate::parse::{LineIndex, Position, Span};
 use crate::query::{
     ReferenceOptions, RenameEdit, definition, hover, implementation, inlay_hints, prepare_rename,
-    references, rename, type_definition,
+    references, rename, type_definition, workspace_symbols,
 };
 
 fn find_pos(src: &str, needle: &str) -> Position {
@@ -1278,4 +1278,503 @@ fn unrelated(_: FinalAlias) {}
         !refs_after_remove.iter().any(|l| l.path == extra_p),
         "removed reference should not appear after reindex: {refs_after_remove:?}"
     );
+}
+
+#[test]
+fn aliased_impls_traits_variants_modules_macros_and_alias_rename() {
+    let lib_p = PathBuf::from("/ws/src/lib.rs");
+    let lib_rs = r#"
+pub mod core_types {
+    pub struct Foo;
+    pub enum Color { Red, Blue }
+    pub trait Greeter {
+        fn greet(&self) -> u32;
+    }
+}
+
+pub mod impls {
+    use crate::core_types::{Foo as MyFoo, Greeter as MyGreeter};
+    pub type TypeFoo = crate::core_types::Foo;
+
+    impl MyFoo {
+        pub fn from_use_alias(&self) -> u32 { 1 }
+    }
+    impl TypeFoo {
+        pub fn from_type_alias(&self) -> u32 { 2 }
+    }
+    impl MyGreeter for MyFoo {
+        fn greet(&self) -> u32 { 3 }
+    }
+}
+
+pub mod caller {
+    use crate::core_types::Color::Red as Crimson;
+    use crate::core_types as ct;
+    use crate::core_types::Foo as LocalFoo;
+
+    pub fn use_all(f: ct::Foo) -> u32 {
+        let _c = Crimson;
+        let _ = format!("{:?}", LocalFoo);
+        f.from_use_alias() + f.from_type_alias()
+    }
+}
+
+pub mod unrelated_alias {
+    use crate::core_types::Foo as LocalFoo;
+    pub fn keep(_: LocalFoo) {}
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(lib_p.clone(), lib_rs.into())],
+    );
+
+    // 1. Methods from both `impl MyFoo` (use alias) and `impl TypeFoo` (type alias) resolve.
+    let d1 = definition(&mut idx, &lib_p, find_pos(lib_rs, "from_use_alias()"));
+    assert_eq!(d1.len(), 1, "{d1:?}");
+    assert_eq!(d1[0].span.start, find_pos(lib_rs, "from_use_alias(&self)"));
+
+    let d2 = definition(&mut idx, &lib_p, find_pos(lib_rs, "from_type_alias()"));
+    assert_eq!(d2.len(), 1, "{d2:?}");
+    assert_eq!(d2[0].span.start, find_pos(lib_rs, "from_type_alias(&self)"));
+
+    // 2. `implementation` on `Foo` finds all 3 impl blocks (use alias, type alias, trait impl).
+    let foo_impls = implementation(&mut idx, &lib_p, find_pos(lib_rs, "Foo;"));
+    assert_eq!(foo_impls.len(), 3, "{foo_impls:?}");
+
+    // 3. `implementation` on `Greeter` and `references` on `Greeter::greet` find `impl MyGreeter`.
+    let greeter_impls = implementation(&mut idx, &lib_p, find_pos(lib_rs, "Greeter {"));
+    assert_eq!(greeter_impls.len(), 1, "{greeter_impls:?}");
+    let greet_refs = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "greet(&self) -> u32;"),
+        ReferenceOptions {
+            include_declaration: true,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        greet_refs
+            .iter()
+            .any(|l| l.span.start == find_pos(lib_rs, "greet(&self) -> u32 { 3 }")),
+        "expected aliased trait impl method in references: {greet_refs:?}"
+    );
+
+    // 4. Enum variant alias (`Red as Crimson`) found in references from both sides.
+    let red_refs = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "Red,"),
+        ReferenceOptions {
+            include_declaration: true,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        red_refs
+            .iter()
+            .any(|l| l.span.start == find_pos(lib_rs, "Crimson;")),
+        "expected variant alias use in references: {red_refs:?}"
+    );
+
+    // 5. Module alias (`core_types as ct`) finds `mod core_types` when queried from `ct`.
+    let mod_refs = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "ct::Foo"),
+        ReferenceOptions {
+            include_declaration: true,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        mod_refs
+            .iter()
+            .any(|l| l.span.start == find_pos(lib_rs, "core_types {")),
+        "expected mod core_types from alias ct: {mod_refs:?}"
+    );
+
+    // 6. Aliased reference inside macro call (`format!("{:?}", LocalFoo)`).
+    let foo_refs = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "Foo;"),
+        ReferenceOptions {
+            include_declaration: true,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        foo_refs
+            .iter()
+            .any(|l| l.span.start == find_pos(lib_rs, "LocalFoo);")),
+        "expected aliased Foo inside format! macro: {foo_refs:?}"
+    );
+
+    // 7. Renaming `LocalFoo` in `caller` must NOT touch `LocalFoo` in `unrelated_alias`.
+    let alias_edits = rename(
+        &mut idx,
+        &lib_p,
+        find_pos_in(lib_rs, "pub mod caller", "LocalFoo;"),
+        "CallerFoo",
+    )
+    .unwrap();
+    let spans: Vec<_> = alias_edits
+        .iter()
+        .flat_map(|(_, es)| es.iter().map(|e| e.span.start))
+        .collect();
+    assert!(
+        spans.contains(&find_pos_in(lib_rs, "pub mod caller", "LocalFoo;")),
+        "{spans:?}"
+    );
+    assert!(spans.contains(&find_pos(lib_rs, "LocalFoo);")), "{spans:?}");
+    assert!(
+        !spans.contains(&find_pos_in(lib_rs, "pub mod unrelated_alias", "LocalFoo;")),
+        "unrelated module alias must not be renamed: {spans:?}"
+    );
+    assert!(
+        !spans.contains(&find_pos(lib_rs, "LocalFoo) {}")),
+        "unrelated module alias use must not be renamed: {spans:?}"
+    );
+}
+
+#[test]
+fn body_scoped_uses_and_local_items_do_not_leak() {
+    let lib_p = PathBuf::from("/ws/src/lib.rs");
+    let lib_rs = r#"
+pub mod other {
+    pub struct Helper;
+    impl Helper {
+        pub fn val(&self) -> i32 { 42 }
+    }
+    pub trait Ext {
+        fn ext_val(&self) -> i32;
+    }
+    impl Ext for super::Owner {
+        fn ext_val(&self) -> i32 { 7 }
+    }
+}
+
+pub struct Owner;
+
+impl Owner {
+    pub fn inside_method(&self) -> i32 {
+        use crate::other::Helper as MethodHelper;
+        use crate::other::Ext;
+        let h = MethodHelper;
+        h.val() + self.ext_val()
+    }
+
+    pub fn sibling_method(&self) -> i32 {
+        self.ext_val()
+    }
+}
+
+pub fn with_local() -> i32 {
+    use crate::other::Helper as FnHelper;
+    struct LocalBox { n: i32 }
+    impl LocalBox {
+        fn get(&self) -> i32 { self.n }
+    }
+    let _h = FnHelper;
+    let b = LocalBox { n: 5 };
+    b.get()
+}
+
+pub fn sibling_fn() {
+    let _: FnHelper;
+    let _: LocalBox;
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(lib_p.clone(), lib_rs.into())],
+    );
+
+    // 1. `use` inside `impl` method resolves both value and extension trait method.
+    let h_val = definition(&mut idx, &lib_p, find_pos_in(lib_rs, "h.val()", "val"));
+    assert_eq!(h_val.len(), 1, "{h_val:?}");
+    assert_eq!(h_val[0].span.start, find_pos(lib_rs, "val(&self)"));
+
+    let ext_in_m = definition(
+        &mut idx,
+        &lib_p,
+        find_pos_in(lib_rs, "self.ext_val()\n    }", "ext_val"),
+    );
+    assert_eq!(ext_in_m.len(), 1, "{ext_in_m:?}");
+
+    // 2. Extension trait imported inside `inside_method` must NOT leak into `sibling_method`.
+    let ext_in_sibling = definition(
+        &mut idx,
+        &lib_p,
+        find_pos_in(lib_rs, "pub fn sibling_method", "ext_val"),
+    );
+    assert!(
+        ext_in_sibling.is_empty(),
+        "method-local trait import leaked into sibling method: {ext_in_sibling:?}"
+    );
+
+    // 3. `references` on `Helper` finds both `MethodHelper` (inside impl method) and `FnHelper`.
+    let helper_refs = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "Helper;"),
+        ReferenceOptions {
+            include_declaration: true,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        helper_refs
+            .iter()
+            .any(|l| l.span.start == find_pos(lib_rs, "MethodHelper;")),
+        "missing impl-method-local alias in references: {helper_refs:?}"
+    );
+    assert!(
+        helper_refs
+            .iter()
+            .any(|l| l.span.start == find_pos(lib_rs, "FnHelper;")),
+        "missing fn-local alias in references: {helper_refs:?}"
+    );
+
+    // 4. Local struct + local impl inside `with_local` resolves, does NOT leak to `sibling_fn`
+    //    and does NOT pollute `workspace_symbols`.
+    let get_def = definition(&mut idx, &lib_p, find_pos_in(lib_rs, "b.get()", "get"));
+    assert_eq!(get_def.len(), 1, "{get_def:?}");
+    assert_eq!(get_def[0].span.start, find_pos(lib_rs, "get(&self)"));
+
+    let leaked_alias = definition(
+        &mut idx,
+        &lib_p,
+        find_pos_in(lib_rs, "pub fn sibling_fn", "FnHelper"),
+    );
+    assert!(
+        leaked_alias.is_empty(),
+        "fn-local use alias leaked into sibling fn: {leaked_alias:?}"
+    );
+    let leaked_struct = definition(
+        &mut idx,
+        &lib_p,
+        find_pos_in(lib_rs, "pub fn sibling_fn", "LocalBox"),
+    );
+    assert!(
+        leaked_struct.is_empty(),
+        "fn-local struct leaked into sibling fn: {leaked_struct:?}"
+    );
+    assert!(
+        !workspace_symbols(&idx, "LocalBox")
+            .iter()
+            .any(|s| s.name == "LocalBox"),
+        "local struct should not appear in workspace_symbols"
+    );
+}
+
+#[test]
+fn resolver_preserves_cross_namespace_imports_and_pub_only_isolation() {
+    let lib_p = PathBuf::from("/ws/src/lib.rs");
+    let lib_rs = r#"
+pub mod macros {
+    #[macro_export]
+    macro_rules! Dual { () => {}; }
+}
+
+pub mod dual {
+    pub trait Dual {}
+    pub use crate::macros::Dual;
+}
+
+pub mod use_dual {
+    use crate::dual::Dual;
+    pub fn run() {
+        Dual!();
+    }
+}
+
+pub mod priv_mod {
+    pub mod hidden {
+        pub struct Secret;
+    }
+    use hidden::Secret;
+    pub fn inside() -> Secret { Secret }
+}
+
+pub mod outsider {
+    pub use crate::priv_mod::*;
+}
+"#;
+    let mut idx = WorkspaceIndex::from_memory_files(
+        PathBuf::from("/ws"),
+        vec![(lib_p.clone(), lib_rs.into())],
+    );
+
+    // 1. `use crate::dual::Dual;` resolves BOTH `trait Dual` (Type) and `macro_rules! Dual` (Macro).
+    let dual_defs = definition(
+        &mut idx,
+        &lib_p,
+        find_pos_in(lib_rs, "use crate::dual::Dual;", "Dual;"),
+    );
+    assert_eq!(dual_defs.len(), 2, "expected trait + macro: {dual_defs:?}");
+
+    // 2. `Dual!()` resolves to the macro.
+    let macro_def = definition(&mut idx, &lib_p, find_pos(lib_rs, "Dual!()"));
+    assert_eq!(macro_def.len(), 1, "{macro_def:?}");
+    assert_eq!(macro_def[0].span.start, find_pos(lib_rs, "Dual { ()"));
+
+    // 3. `pub_only = true` lookup failure (via outsider glob) must not poison `priv_mod::inside`.
+    let inside_def = definition(
+        &mut idx,
+        &lib_p,
+        find_pos_in(lib_rs, "pub fn inside()", "Secret {"),
+    );
+    assert_eq!(inside_def.len(), 1, "{inside_def:?}");
+    assert_eq!(inside_def[0].span.start, find_pos(lib_rs, "Secret;"));
+}
+
+#[test]
+fn file_deletion_cfg_test_removal_path_attr_and_multi_target_crates() {
+    let tmp = std::env::temp_dir().join(format!("rusant-fund-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src/alt")).unwrap();
+    std::fs::create_dir_all(tmp.join("tests/helpers")).unwrap();
+
+    std::fs::write(
+        tmp.join("Cargo.toml"),
+        "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib_rs = r#"
+pub struct LibItem;
+fn priv_parent() {}
+
+#[path = "alt/custom.rs"]
+mod custom;
+
+#[cfg(test)]
+mod toggled;
+"#;
+    let main_rs = r#"
+mod cli;
+use demo_pkg::LibItem;
+fn main() {
+    let _ = LibItem;
+    crate::cli::run();
+}
+"#;
+    let cli_rs = "pub fn run() {}\n";
+    let custom_rs = "pub fn call_parent() { super::priv_parent(); }\n";
+    let toggled_rs = "pub fn use_lib() { let _ = crate::LibItem; }\n";
+    let test_it_rs = r#"
+mod helpers;
+use demo_pkg::LibItem;
+fn it() {
+    let _ = LibItem;
+    crate::helpers::setup();
+}
+"#;
+    let helpers_rs = "pub fn setup() {}\n";
+
+    std::fs::write(tmp.join("src/lib.rs"), lib_rs).unwrap();
+    std::fs::write(tmp.join("src/main.rs"), main_rs).unwrap();
+    std::fs::write(tmp.join("src/cli.rs"), cli_rs).unwrap();
+    std::fs::write(tmp.join("src/alt/custom.rs"), custom_rs).unwrap();
+    std::fs::write(tmp.join("src/toggled.rs"), toggled_rs).unwrap();
+    std::fs::write(tmp.join("tests/it.rs"), test_it_rs).unwrap();
+    std::fs::write(tmp.join("tests/helpers/mod.rs"), helpers_rs).unwrap();
+
+    let mut idx = WorkspaceIndex::scan(&tmp);
+    let lib_p = crate::index::canonicalize_or_keep(&tmp.join("src/lib.rs"));
+    let main_p = crate::index::canonicalize_or_keep(&tmp.join("src/main.rs"));
+    let cli_p = crate::index::canonicalize_or_keep(&tmp.join("src/cli.rs"));
+    let custom_p = crate::index::canonicalize_or_keep(&tmp.join("src/alt/custom.rs"));
+    let toggled_p = crate::index::canonicalize_or_keep(&tmp.join("src/toggled.rs"));
+    let test_it_p = crate::index::canonicalize_or_keep(&tmp.join("tests/it.rs"));
+    let helpers_p = crate::index::canonicalize_or_keep(&tmp.join("tests/helpers/mod.rs"));
+
+    // 1. Multi-target separation: `src/main.rs` resolves `crate::cli::run` and `demo_pkg::LibItem`.
+    let cli_def = definition(&mut idx, &main_p, find_pos(main_rs, "run()"));
+    assert_eq!(cli_def.len(), 1, "{cli_def:?}");
+    assert_eq!(cli_def[0].path, cli_p);
+
+    let lib_from_main = definition(&mut idx, &main_p, find_pos(main_rs, "LibItem;"));
+    assert_eq!(lib_from_main.len(), 1, "{lib_from_main:?}");
+    assert_eq!(lib_from_main[0].path, lib_p);
+
+    // 2. Integration test `tests/it.rs` resolves `crate::helpers::setup` AND `demo_pkg::LibItem`.
+    let helper_def = definition(&mut idx, &test_it_p, find_pos(test_it_rs, "setup()"));
+    assert_eq!(helper_def.len(), 1, "{helper_def:?}");
+    assert_eq!(helper_def[0].path, helpers_p);
+
+    let lib_from_test = definition(&mut idx, &test_it_p, find_pos(test_it_rs, "LibItem;"));
+    assert_eq!(lib_from_test.len(), 1, "{lib_from_test:?}");
+    assert_eq!(lib_from_test[0].path, lib_p);
+
+    // 3. `#[path = "alt/custom.rs"]` finds references to private parent fn `priv_parent`.
+    let priv_refs = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "priv_parent()"),
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests: true,
+        },
+    );
+    assert!(
+        priv_refs.iter().any(|l| l.path == custom_p),
+        "expected #[path] child module reference to private parent fn: {priv_refs:?}"
+    );
+
+    // 4. Removing `#[cfg(test)]` from `mod toggled;` makes `toggled.rs` visible with `exclude_tests: true`.
+    let refs_before = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "LibItem;"),
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests: true,
+        },
+    );
+    assert!(!refs_before.iter().any(|l| l.path == toggled_p));
+    assert!(!refs_before.iter().any(|l| l.path == test_it_p));
+
+    let lib_rs_no_cfg = lib_rs.replace("#[cfg(test)]\nmod toggled;", "mod toggled;");
+    idx.set_file_text(&lib_p, lib_rs_no_cfg);
+    let refs_after_toggle = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "LibItem;"),
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests: true,
+        },
+    );
+    assert!(
+        refs_after_toggle.iter().any(|l| l.path == toggled_p),
+        "removing #[cfg(test)] should unmark test_modules: {refs_after_toggle:?}"
+    );
+
+    // 5. Deleting `toggled.rs` from disk + `reload_from_disk` clears all ghost references & symbols.
+    std::fs::remove_file(&toggled_p).unwrap();
+    idx.reload_from_disk(&toggled_p);
+    let refs_after_delete = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "LibItem;"),
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests: false,
+        },
+    );
+    assert!(
+        !refs_after_delete.iter().any(|l| l.path == toggled_p),
+        "deleted file should not remain in references: {refs_after_delete:?}"
+    );
+    assert!(
+        !workspace_symbols(&idx, "use_lib")
+            .iter()
+            .any(|s| s.name == "use_lib"),
+        "deleted file symbols should be removed from workspace_symbols"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

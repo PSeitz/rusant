@@ -1,8 +1,66 @@
-use ra_ap_syntax::SmolStr;
-use rustc_hash::FxHashSet;
+use ra_ap_syntax::{AstNode, SmolStr, SyntaxNode, TextRange, ast};
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::index::{DefRef, ModId, WorkspaceIndex};
-use crate::parse::{DefKind, PrimitiveType};
+use crate::index::{DefRef, FileId, ModId, WorkspaceIndex};
+use crate::parse::{DefKind, PrimitiveType, UseImport, parse_use_item};
+
+#[derive(Debug, Clone, Default)]
+pub struct BlockScope {
+    pub range: TextRange,
+    pub defs: Vec<DefRef>,
+    pub uses: Vec<UseImport>,
+}
+
+pub fn block_scope_from_stmt_list(
+    index: &WorkspaceIndex,
+    file_id: FileId,
+    sl: &ast::StmtList,
+) -> BlockScope {
+    let mut scope = BlockScope {
+        range: sl.syntax().text_range(),
+        ..Default::default()
+    };
+    for stmt in sl.statements() {
+        let ast::Stmt::Item(item) = stmt else {
+            continue;
+        };
+        match item {
+            ast::Item::Use(u) => scope.uses.extend(parse_use_item(&u, 0)),
+            other => {
+                if let Some(dref) = index.def_at_range(file_id, other.syntax().text_range(), None) {
+                    scope.defs.push(dref);
+                }
+            }
+        }
+    }
+    scope
+}
+
+/// Collects enclosing block scopes from outermost to innermost for `node`.
+pub fn block_scopes_at(
+    index: &WorkspaceIndex,
+    file_id: FileId,
+    node: &SyntaxNode,
+) -> Vec<BlockScope> {
+    let mut scopes: Vec<_> = node
+        .ancestors()
+        .take_while(|a| !ast::Module::can_cast(a.kind()))
+        .filter_map(|a| ast::BlockExpr::cast(a)?.stmt_list())
+        .map(|sl| block_scope_from_stmt_list(index, file_id, &sl))
+        .filter(|s| !s.defs.is_empty() || !s.uses.is_empty())
+        .collect();
+    scopes.reverse();
+    scopes
+}
+
+fn single_namespaces(ns: Namespace) -> &'static [Namespace] {
+    match ns {
+        Namespace::Any => &[Namespace::Type, Namespace::Value, Namespace::Macro],
+        Namespace::Type => &[Namespace::Type],
+        Namespace::Value => &[Namespace::Value],
+        Namespace::Macro => &[Namespace::Macro],
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Namespace {
@@ -56,11 +114,12 @@ pub fn matches_namespace(kind: DefKind, ns: Namespace) -> bool {
 pub fn resolve_path<S: AsRef<str>>(
     index: &mut WorkspaceIndex,
     cur_mod: &ModId,
+    local_scopes: &[BlockScope],
     segments: &[S],
     ns: Namespace,
 ) -> Vec<ResolvedItem> {
     let segs: Vec<&str> = segments.iter().map(AsRef::as_ref).collect();
-    Resolver::new(index).resolve_path(cur_mod, &segs, ns, true, 0)
+    Resolver::new(index).resolve_path(cur_mod, local_scopes, &segs, ns, true, 0)
 }
 
 pub fn resolve_use_path_from<S: AsRef<str>>(
@@ -73,9 +132,21 @@ pub fn resolve_use_path_from<S: AsRef<str>>(
     Resolver::new(index).resolve_use_path(mod_id, &segs, ns, 0)
 }
 
-pub fn in_scope_traits(index: &mut WorkspaceIndex, cur_mod: &ModId) -> Vec<DefRef> {
+pub fn in_scope_traits(
+    index: &mut WorkspaceIndex,
+    cur_mod: &ModId,
+    local_scopes: &[BlockScope],
+) -> Vec<DefRef> {
     let (mut traits, mut visited) = (Vec::new(), FxHashSet::default());
     let mut r = Resolver::new(index);
+    for bs in local_scopes {
+        for &d in &bs.defs {
+            if r.index.get_def(d).kind == DefKind::Trait && !traits.contains(&d) {
+                traits.push(d);
+            }
+        }
+        r.collect_traits_from_uses(cur_mod, &bs.uses, false, &mut visited, &mut traits, 0);
+    }
     r.collect_traits(cur_mod, false, &mut visited, &mut traits, 0);
     if let Some(pmod) = prelude_module(r.index, cur_mod, "rust_2024") {
         r.collect_traits(&pmod, true, &mut visited, &mut traits, 0);
@@ -85,34 +156,32 @@ pub fn in_scope_traits(index: &mut WorkspaceIndex, cur_mod: &ModId) -> Vec<DefRe
 
 struct Resolver<'a> {
     index: &'a mut WorkspaceIndex,
-    /// Lookup keys on the recursion stack or known to return no results. Removed when a lookup succeeds.
-    skip_lookups: FxHashSet<(ModId, SmolStr, Namespace)>,
+    /// `false` = currently on recursion stack, `true` = confirmed empty without hitting depth/cycle limit.
+    lookup_state: FxHashMap<(ModId, SmolStr, Namespace, bool), bool>,
+    hit_limit: bool,
 }
 
 impl<'a> Resolver<'a> {
     fn new(index: &'a mut WorkspaceIndex) -> Self {
         Self {
             index,
-            skip_lookups: FxHashSet::default(),
+            lookup_state: FxHashMap::default(),
+            hit_limit: false,
         }
     }
 
     fn resolve_path(
         &mut self,
         cur_mod: &ModId,
+        local_scopes: &[BlockScope],
         segments: &[&str],
         ns: Namespace,
         allow_prelude: bool,
         depth: u8,
     ) -> Vec<ResolvedItem> {
         if segments.is_empty() || depth > 16 {
+            self.hit_limit |= depth > 16;
             return Vec::new();
-        }
-        if segments.len() == 1
-            && ns == Namespace::Type
-            && let Some(p) = PrimitiveType::from_name(segments[0])
-        {
-            return vec![ResolvedItem::Primitive(p)];
         }
 
         let (mut current, rest): (Vec<ResolvedItem>, &[&str]) = match segments[0] {
@@ -135,30 +204,20 @@ impl<'a> Resolver<'a> {
                 } else {
                     ns
                 };
-                let mut found = self.lookup_in_module(cur_mod, first, first_ns, false, depth);
-                if found.is_empty()
-                    && matches!(first_ns, Namespace::Type | Namespace::Any)
-                    && let Some(cm) = self.resolve_crate_root(cur_mod, first)
-                {
-                    found.push(ResolvedItem::Module(cm));
-                }
-                if found.is_empty() && allow_prelude {
-                    found = ["rust_2024", "v1"]
-                        .into_iter()
-                        .find_map(|ed| {
-                            let pmod = prelude_module(self.index, cur_mod, ed)?;
-                            let hits =
-                                self.lookup_in_module(&pmod, first, first_ns, true, depth + 1);
-                            (!hits.is_empty()).then_some(hits)
-                        })
-                        .unwrap_or_default();
-                }
-                if found.is_empty()
-                    && matches!(first_ns, Namespace::Type | Namespace::Any)
-                    && let Some(p) = PrimitiveType::from_name(first)
-                {
-                    found.push(ResolvedItem::Primitive(p));
-                }
+                let mut found: Vec<_> = single_namespaces(first_ns)
+                    .iter()
+                    .flat_map(|&single_ns| {
+                        self.lookup_first_segment(
+                            cur_mod,
+                            local_scopes,
+                            first,
+                            single_ns,
+                            allow_prelude,
+                            depth,
+                        )
+                    })
+                    .collect();
+                dedup_items(&mut found);
                 (found, &segments[1..])
             }
         };
@@ -194,10 +253,65 @@ impl<'a> Resolver<'a> {
         current
     }
 
+    fn lookup_first_segment(
+        &mut self,
+        cur_mod: &ModId,
+        local_scopes: &[BlockScope],
+        name: &str,
+        ns: Namespace,
+        allow_prelude: bool,
+        depth: u8,
+    ) -> Vec<ResolvedItem> {
+        for bs in local_scopes.iter().rev() {
+            let defs: Vec<_> = bs
+                .defs
+                .iter()
+                .copied()
+                .filter(|&d| {
+                    let def = self.index.get_def(d);
+                    def.name == name && matches_namespace(def.kind, ns)
+                })
+                .map(ResolvedItem::Def)
+                .collect();
+            if !defs.is_empty() {
+                return defs;
+            }
+            let via_uses = self.lookup_in_uses(cur_mod, &bs.uses, name, ns, false, depth);
+            if !via_uses.is_empty() {
+                return via_uses;
+            }
+        }
+        let hit = self.lookup_in_module(cur_mod, name, ns, false, depth);
+        if !hit.is_empty() {
+            return hit;
+        }
+        if ns == Namespace::Type
+            && let Some(cm) = self.resolve_crate_root(cur_mod, name)
+        {
+            return vec![ResolvedItem::Module(cm)];
+        }
+        if allow_prelude {
+            for ed in ["rust_2024", "v1"] {
+                if let Some(pmod) = prelude_module(self.index, cur_mod, ed) {
+                    let hits = self.lookup_in_module(&pmod, name, ns, true, depth + 1);
+                    if !hits.is_empty() {
+                        return hits;
+                    }
+                }
+            }
+        }
+        if ns == Namespace::Type
+            && let Some(p) = PrimitiveType::from_name(name)
+        {
+            return vec![ResolvedItem::Primitive(p)];
+        }
+        Vec::new()
+    }
+
     fn resolve_crate_root(&mut self, cur_mod: &ModId, name: &str) -> Option<ModId> {
         let target = cur_mod
             .crate_id
-            .and_then(|cid| self.index.crates[cid].extern_crates.get(name))
+            .and_then(|cid| self.index.crates[cid].extern_crate_target(name))
             .cloned()
             .unwrap_or_else(|| SmolStr::new(name));
         Some(ModId::crate_root(Some(
@@ -213,16 +327,32 @@ impl<'a> Resolver<'a> {
         pub_only: bool,
         depth: u8,
     ) -> Vec<ResolvedItem> {
+        if ns == Namespace::Any {
+            let mut out: Vec<_> = single_namespaces(ns)
+                .iter()
+                .flat_map(|&s| self.lookup_in_module(mod_id, name, s, pub_only, depth))
+                .collect();
+            dedup_items(&mut out);
+            return out;
+        }
         if depth > 16 {
+            self.hit_limit = true;
             return Vec::new();
         }
-        let key = (mod_id.clone(), SmolStr::new(name), ns);
-        if !self.skip_lookups.insert(key.clone()) {
+        let key = (mod_id.clone(), SmolStr::new(name), ns, pub_only);
+        if let Some(&failed) = self.lookup_state.get(&key) {
+            self.hit_limit |= !failed;
             return Vec::new();
         }
+        self.lookup_state.insert(key.clone(), false);
+        let saved_limit = std::mem::replace(&mut self.hit_limit, false);
         let out = self.search_module(mod_id, name, ns, pub_only, depth);
-        if !out.is_empty() {
-            self.skip_lookups.remove(&key);
+        let child_limit = self.hit_limit;
+        self.hit_limit = saved_limit || child_limit;
+        if out.is_empty() && !child_limit {
+            self.lookup_state.insert(key, true);
+        } else {
+            self.lookup_state.remove(&key);
         }
         out
     }
@@ -246,7 +376,7 @@ impl<'a> Resolver<'a> {
                     out.push(ResolvedItem::Def(dref));
                 }
             }
-            if matches!(ns, Namespace::Type | Namespace::Any)
+            if ns == Namespace::Type
                 && let Some(child) = scope.children.get(name)
             {
                 out.push(ResolvedItem::Module(child.clone()));
@@ -255,23 +385,34 @@ impl<'a> Resolver<'a> {
         if !out.is_empty() {
             return out;
         }
-        if matches!(ns, Namespace::Type | Namespace::Any)
+        if ns == Namespace::Type
             && mod_id.path.is_empty()
             && mod_id
                 .crate_id
-                .is_some_and(|cid| self.index.crates[cid].extern_crates.contains_key(name))
+                .is_some_and(|cid| self.index.crates[cid].extern_crate_target(name).is_some())
             && let Some(cm) = self.resolve_crate_root(mod_id, name)
         {
             return vec![ResolvedItem::Module(cm)];
         }
 
         let uses = self.index.module_uses(mod_id);
-        for u in uses.iter().filter(|u| {
-            !u.is_glob
-                && (!pub_only || u.is_pub)
-                && u.alias.as_deref() != Some("_")
-                && u.alias.as_deref().unwrap_or_else(|| u.last_segment()) == name
-        }) {
+        self.lookup_in_uses(mod_id, &uses, name, ns, pub_only, depth)
+    }
+
+    fn lookup_in_uses(
+        &mut self,
+        mod_id: &ModId,
+        uses: &[UseImport],
+        name: &str,
+        ns: Namespace,
+        pub_only: bool,
+        depth: u8,
+    ) -> Vec<ResolvedItem> {
+        let mut out = Vec::new();
+        for u in uses
+            .iter()
+            .filter(|u| !u.is_glob && (!pub_only || u.is_pub) && u.bound_name() == Some(name))
+        {
             out.extend(self.resolve_use(mod_id, &u.path, ns, depth + 1));
         }
         if !out.is_empty() {
@@ -317,14 +458,21 @@ impl<'a> Resolver<'a> {
         ns: Namespace,
         depth: u8,
     ) -> Vec<ResolvedItem> {
-        let hits = self.resolve_path(mod_id, path, ns, false, depth);
+        let hits = self.resolve_path(mod_id, &[], path, ns, false, depth);
         if !hits.is_empty()
             || mod_id.path.is_empty()
             || matches!(path.first().copied(), Some("crate" | "self" | "super"))
         {
             return hits;
         }
-        self.resolve_path(&ModId::crate_root(mod_id.crate_id), path, ns, false, depth)
+        self.resolve_path(
+            &ModId::crate_root(mod_id.crate_id),
+            &[],
+            path,
+            ns,
+            false,
+            depth,
+        )
     }
 
     fn collect_traits(
@@ -345,12 +493,20 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        for u in self
-            .index
-            .module_uses(mod_id)
-            .into_iter()
-            .filter(|u| !pub_only || u.is_pub)
-        {
+        let uses = self.index.module_uses(mod_id);
+        self.collect_traits_from_uses(mod_id, &uses, pub_only, visited, out, depth);
+    }
+
+    fn collect_traits_from_uses(
+        &mut self,
+        mod_id: &ModId,
+        uses: &[UseImport],
+        pub_only: bool,
+        visited: &mut FxHashSet<ModId>,
+        out: &mut Vec<DefRef>,
+        depth: u8,
+    ) {
+        for u in uses.iter().filter(|u| !pub_only || u.is_pub) {
             for t in self.resolve_use(mod_id, &u.path, Namespace::Type, depth + 1) {
                 match t {
                     ResolvedItem::Module(tmod) if u.is_glob => {
@@ -418,6 +574,7 @@ pub fn resolve_core_item(index: &mut WorkspaceIndex, segs: &[&str]) -> Option<De
     Resolver::new(index)
         .resolve_path(
             &ModId::crate_root(Some(cid)),
+            &[],
             segs,
             Namespace::Type,
             false,
