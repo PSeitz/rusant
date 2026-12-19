@@ -2813,129 +2813,149 @@ pub fn probe(c: Concrete, w: Wrap<Concrete>, m: Missing, wm: Wrap<&Missing>) {
 }
 
 #[test]
-fn crate_dependency_filtering_and_non_dyn_trait_scope_filtering() {
+fn references_narrow_by_receiver_type_and_follow_producers_and_globs() {
     let root = PathBuf::from("/ws");
-    let a_lib = PathBuf::from("/ws/crate_a/src/lib.rs");
-    let b_lib = PathBuf::from("/ws/crate_b/src/lib.rs");
-    let c_lib = PathBuf::from("/ws/crate_c/src/lib.rs");
-    let u_lib = PathBuf::from("/ws/crate_u/src/lib.rs");
+    let lib_path = PathBuf::from("/ws/src/lib.rs");
+    let producer_path = PathBuf::from("/ws/src/producer.rs");
+    let consumer_path = PathBuf::from("/ws/src/consumer.rs");
+    let glob_path = PathBuf::from("/ws/src/glob_caller.rs");
 
-    let a_src = r#"
-pub struct Widget;
-impl Widget {
-    pub fn len(&self) -> usize { 1 }
+    let lib_src = r#"
+pub mod producer;
+pub mod consumer;
+pub mod glob_caller;
+pub mod noise0; pub mod noise1; pub mod noise2; pub mod noise3; pub mod noise4;
+pub mod noise5; pub mod noise6; pub mod noise7; pub mod noise8; pub mod noise9;
+
+pub struct Ring {
+    pub count: usize,
+}
+impl Ring {
+    pub fn new() -> Self { Self { count: 0 } }
+    pub fn len(&self) -> usize { self.count }
 }
 
-pub trait Finish {
-    fn finish(self) -> u32;
+pub trait CustomCollect {
+    fn collect(&self) -> usize;
 }
-impl Finish for Widget {
-    fn finish(self) -> u32 { 7 }
+impl CustomCollect for Ring {
+    fn collect(&self) -> usize { self.count }
 }
 "#;
-    let b_src = r#"
-use crate_a::{Finish, Widget};
-pub fn make_widget() -> Widget { Widget }
-pub fn use_in_b(w: Widget) -> (usize, u32) {
-    (w.len(), w.finish())
+    let producer_src = r#"
+use crate::{CustomCollect, Ring};
+
+pub struct Holder {
+    pub inner: Ring,
+}
+
+pub struct DerefWrap(Ring);
+impl std::ops::Deref for DerefWrap {
+    type Target = Ring;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+pub fn make_ring() -> Ring { Ring::new() }
+pub fn make_dyn() -> Box<dyn CustomCollect> { Box::new(Ring::new()) }
+pub fn make_wrap() -> DerefWrap { DerefWrap(Ring::new()) }
+"#;
+    // Consumer NEVER mentions `Ring` or `CustomCollect` directly; reaches them via producers & Deref.
+    let consumer_src = r#"
+use crate::producer::{Holder, make_dyn, make_ring, make_wrap};
+
+pub fn use_all(h: Holder) -> usize {
+    let a = make_ring().len();
+    let b = h.inner.len();
+    let c = make_wrap().len();
+    let d = h.inner.count;
+    let e = make_dyn().collect();
+    a + b + c + d + e
 }
 "#;
-    let c_src = r#"
-pub fn use_in_c() -> (usize, u32) {
-    let w = crate_b::make_widget();
-    let n = w.len();
-    // Function-local trait import must still be found by references.
-    use crate_a::Finish;
-    (n, w.finish())
-}
-"#;
-    let u_src = r#"
-pub struct Other;
-impl Other {
-    pub fn len(&self) -> usize { 0 }
-    pub fn finish(self) -> u32 { 0 }
-}
-pub fn unrelated(o: Other) -> (usize, u32) {
-    (o.len(), o.finish())
+    let glob_src = r#"
+use crate::*;
+
+pub fn via_glob(r: &Ring) -> usize {
+    r.collect()
 }
 "#;
 
-    let fs = MemoryFileSystem::new(&root);
-    fs.write(
-        PathBuf::from("/ws/Cargo.toml"),
-        "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\", \"crate_u\"]\n",
-    );
-    fs.write(
-        PathBuf::from("/ws/crate_a/Cargo.toml"),
-        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n",
-    );
-    fs.write(
-        PathBuf::from("/ws/crate_b/Cargo.toml"),
-        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n",
-    );
-    fs.write(
-        PathBuf::from("/ws/crate_c/Cargo.toml"),
-        "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_b = { path = \"../crate_b\" }\n",
-    );
-    fs.write(
-        PathBuf::from("/ws/crate_u/Cargo.toml"),
-        "[package]\nname = \"crate_u\"\nversion = \"0.1.0\"\n",
-    );
-    fs.write(a_lib.clone(), a_src);
-    fs.write(b_lib.clone(), b_src);
-    fs.write(c_lib.clone(), c_src);
-    fs.write(u_lib.clone(), u_src);
+    let mut files = vec![
+        (lib_path.clone(), lib_src.to_string()),
+        (producer_path.clone(), producer_src.to_string()),
+        (consumer_path.clone(), consumer_src.to_string()),
+        (glob_path.clone(), glob_src.to_string()),
+    ];
+    // Add 10 unrelated noise files containing `new`, `len`, `count`, `collect` so narrowing triggers (> 8 files).
+    for i in 0..10 {
+        files.push((
+            PathBuf::from(format!("/ws/src/noise{i}.rs")),
+            format!(
+                "pub struct Noise{i} {{ pub count: usize }}\nimpl Noise{i} {{\n    pub fn new() -> Self {{ Self {{ count: 0 }} }}\n    pub fn len(&self) -> usize {{ self.count }}\n    pub fn collect(&self) -> usize {{ self.count }}\n}}\npub fn f{i}() -> usize {{ let n = Noise{i}::new(); n.len() + n.count + n.collect() }}\n"
+            ),
+        ));
+    }
 
-    let mut idx = WorkspaceIndex::scan_with_fs(&root, Arc::new(fs));
+    let mut idx = memory_index(root, files);
+    let opts = ReferenceOptions {
+        include_declaration: false,
+        exclude_tests: true,
+    };
 
-    let cid = |p: &PathBuf| idx.get_file(idx.file_id(p).unwrap()).crate_id;
-    assert!(idx.crate_can_reach(cid(&b_lib), cid(&a_lib)));
-    assert!(idx.crate_can_reach(cid(&c_lib), cid(&a_lib)));
-    assert!(!idx.crate_can_reach(cid(&u_lib), cid(&a_lib)));
-
+    // 1. Inherent `self` method `Ring::len` found across producer, fn-return, pub field, and Deref wrapper.
     let len_refs = references(
         &mut idx,
-        &a_lib,
-        find_pos_in(a_src, "pub fn len(&self)", "len"),
-        ReferenceOptions {
-            include_declaration: false,
-            exclude_tests: true,
-        },
+        &lib_path,
+        find_pos_in(lib_src, "pub fn len(", "len"),
+        opts,
     );
-    let len_paths: Vec<PathBuf> = len_refs.iter().map(|l| l.path.clone()).collect();
-    assert!(
-        len_paths.contains(&b_lib),
-        "missing direct dep ref: {len_paths:?}"
+    assert_eq!(
+        len_refs.len(),
+        3,
+        "expected 3 Ring::len calls in consumer (make_ring, h.inner, make_wrap), got: {len_refs:?}"
+    );
+    assert!(len_refs.iter().all(|l| l.path == consumer_path));
+
+    // 2. Inherent associated fn `Ring::new` found in producer.rs without false hits in noise files.
+    let new_refs = references(
+        &mut idx,
+        &lib_path,
+        find_pos_in(lib_src, "pub fn new(", "new"),
+        opts,
+    );
+    assert_eq!(
+        new_refs.len(),
+        3,
+        "expected 3 Ring::new calls in producer, got: {new_refs:?}"
+    );
+    assert!(new_refs.iter().all(|l| l.path == producer_path));
+
+    // 3. Struct field `Ring.count` found in consumer.rs via `h.inner.count` + lib.rs.
+    let field_refs = references(
+        &mut idx,
+        &lib_path,
+        find_pos_in(lib_src, "pub count:", "count"),
+        opts,
     );
     assert!(
-        len_paths.contains(&c_lib),
-        "missing transitive dep ref: {len_paths:?}"
-    );
-    assert!(
-        !len_paths.contains(&u_lib),
-        "unexpected unrelated crate ref: {len_paths:?}"
+        field_refs.iter().any(|l| l.path == consumer_path),
+        "expected h.inner.count in consumer.rs, got: {field_refs:?}"
     );
 
-    let fin_refs = references(
+    // 4. Non-prelude trait method `CustomCollect::collect` found via BOTH glob import and `Box<dyn CustomCollect>`.
+    let col_refs = references(
         &mut idx,
-        &a_lib,
-        find_pos_in(a_src, "fn finish(self) -> u32;", "finish"),
-        ReferenceOptions {
-            include_declaration: false,
-            exclude_tests: true,
-        },
+        &lib_path,
+        find_pos_in(lib_src, "fn collect(&self) -> usize;", "collect"),
+        opts,
     );
-    let fin_paths: Vec<PathBuf> = fin_refs.iter().map(|l| l.path.clone()).collect();
+    let col_paths: Vec<PathBuf> = col_refs.iter().map(|l| l.path.clone()).collect();
     assert!(
-        fin_paths.contains(&b_lib),
-        "missing module-use trait ref: {fin_paths:?}"
+        col_paths.contains(&consumer_path),
+        "missing dyn trait call in consumer: {col_paths:?}"
     );
     assert!(
-        fin_paths.contains(&c_lib),
-        "missing block-use trait ref: {fin_paths:?}"
-    );
-    assert!(
-        !fin_paths.contains(&u_lib),
-        "unexpected unrelated crate ref: {fin_paths:?}"
+        col_paths.contains(&glob_path),
+        "missing glob-imported trait call: {col_paths:?}"
     );
 }

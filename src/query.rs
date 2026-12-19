@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use ra_ap_syntax::ast::{self, HasArgList, HasName};
+use ra_ap_syntax::ast::{self, HasName, HasVisibility};
 use ra_ap_syntax::{
     AstNode, NodeOrToken, SmolStr, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken, TextRange,
     TextSize, WalkEvent,
@@ -11,10 +11,10 @@ use crate::index::{DefRef, FileId, ImplRef, ModId, WorkspaceIndex};
 use crate::parse::{
     DefKind, DefOwner, ImplTarget, LineIndex, Position, Span, extract_doc_comments, has_test_attr,
     is_valid_rust_identifier, item_header, node_is_test, path_segments, strip_raw_prefix,
-    type_params_of,
 };
 use crate::resolve::{
-    Namespace, ResolvedItem, block_scopes_at, in_scope_traits, resolve_path, resolve_use_path_from,
+    Namespace, ResolvedItem, block_scopes_at, in_scope_traits, prelude_module, resolve_path,
+    resolve_use_path_from,
 };
 use crate::ty::{BodyTypes, Solver, Type, TypeScope, infer_body};
 
@@ -638,127 +638,18 @@ fn file_may_reference(
             if def.owner == DefOwner::Local {
                 return fid == dref.file_id;
             }
-            let tmod = index.def_mod_id(dref);
-            if !index.crate_can_reach(file.crate_id, tmod.crate_id) {
-                return false;
-            }
             if def.is_pub || def.kind == DefKind::Variant {
                 return true;
             }
+            let tmod = index.def_mod_id(dref);
             file.crate_id == tmod.crate_id
                 && (def.owner != DefOwner::Module
                     || def.kind == DefKind::Macro
                     || fid == dref.file_id
                     || index.is_descendant_module(&file.inline_module(0), &tmod))
         }
-        ResolvedItem::Module(ref mid) => index.crate_can_reach(file.crate_id, mid.crate_id),
-        ResolvedItem::Primitive(_) => true,
+        _ => true,
     })
-}
-
-/// For inherent associated functions without `self` (e.g. `Foo::new`), returns the set of
-/// type names (including `use`/`type` aliases) that can appear directly before `::method`.
-fn inherent_assoc_qualifiers(
-    index: &WorkspaceIndex,
-    target: &FxHashSet<ResolvedItem>,
-) -> Option<FxHashSet<SmolStr>> {
-    let mut seeds = Vec::new();
-    for item in target {
-        let dref = item.as_def()?;
-        let def = index.get_def(dref);
-        if def.kind != DefKind::Method || def.has_self {
-            return None;
-        }
-        let DefOwner::Impl(impl_idx) = def.owner else {
-            return None;
-        };
-        let imp = index.get_impl(ImplRef {
-            file_id: dref.file_id,
-            impl_idx,
-        });
-        if imp.trait_name.is_some() {
-            return None;
-        }
-        let ImplTarget::Named(name) = &imp.target else {
-            return None;
-        };
-        seeds.push(name.clone());
-    }
-    (!seeds.is_empty()).then(|| index.alias_names(&seeds, true).into_iter().collect())
-}
-
-fn qualifier_matches_inherent_type(qual: &ast::Path, allowed: &FxHashSet<SmolStr>) -> bool {
-    let Some(seg) = qual.segment() else {
-        return true;
-    };
-    if seg.type_anchor().is_some() || seg.self_type_token().is_some() {
-        return true;
-    }
-    let Some(nr) = seg.name_ref() else {
-        return true;
-    };
-    // Allow associated-type qualifiers like `T::Assoc::new` or `Self::Assoc::new`.
-    if let Some(prev_seg) = qual.qualifier().and_then(|q| q.segment())
-        && (prev_seg.type_anchor().is_some()
-            || prev_seg.self_type_token().is_some()
-            || prev_seg
-                .name_ref()
-                .and_then(|n| n.text().chars().next())
-                .is_some_and(char::is_uppercase))
-    {
-        return true;
-    }
-    allowed.contains(strip_raw_prefix(nr.text()))
-}
-
-/// If every target is a method of the same trait `T` and the trait method cannot be called on
-/// `dyn T` (by-value `self`, generic method, or no `self`), callers must have `T` in scope.
-fn required_method_trait(
-    index: &mut WorkspaceIndex,
-    target: &FxHashSet<ResolvedItem>,
-) -> Option<DefRef> {
-    let mut trait_def = None;
-    let mut trait_method = None;
-    for item in target {
-        let dref = item.as_def()?;
-        let def = index.get_def(dref);
-        if def.kind != DefKind::Method {
-            return None;
-        }
-        let owner_trait = match def.owner {
-            DefOwner::Def(_) => index
-                .parent_of(dref)
-                .filter(|&p| index.get_def(p).kind == DefKind::Trait)?,
-            DefOwner::Impl(impl_idx) => {
-                let iref = ImplRef {
-                    file_id: dref.file_id,
-                    impl_idx,
-                };
-                index.get_impl(iref).trait_name.as_ref()?;
-                impl_trait_def(&mut Solver::new(index), iref)?
-            }
-            DefOwner::Module | DefOwner::Local => return None,
-        };
-        if let Some(prev) = trait_def {
-            if prev != owner_trait {
-                return None;
-            }
-        } else {
-            trait_def = Some(owner_trait);
-        }
-        if index.parent_of(dref) == Some(owner_trait) {
-            trait_method = Some(dref);
-        }
-    }
-    let tdef = trait_def?;
-    let mdef = trait_method?;
-    let fn_node = index.def_node::<ast::Fn>(mdef)?;
-    let is_non_dyn = !type_params_of(&fn_node).is_empty()
-        || match fn_node.param_list().and_then(|pl| pl.self_param()) {
-            None => true,
-            Some(sp) => sp.amp_token().is_none() && sp.ty().is_none(),
-        };
-    is_non_dyn.then_some(tdef)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -873,13 +764,6 @@ fn find_references(
     let pre_filter = target.as_ref().map_or(ReferenceSyntaxFilter::Any, |t| {
         reference_syntax_filter(index, t)
     });
-    let required_trait = target
-        .as_ref()
-        .and_then(|t| required_method_trait(index, t));
-    let assoc_qualifiers = target
-        .as_ref()
-        .and_then(|t| inherent_assoc_qualifiers(index, t));
-    let mut mod_has_required_trait: FxHashMap<ModId, bool> = FxHashMap::default();
     let can_be_use_aliased = !matches!(
         pre_filter,
         ReferenceSyntaxFilter::Field | ReferenceSyntaxFilter::Method { .. }
@@ -897,7 +781,7 @@ fn find_references(
         include_aliases,
         can_be_use_aliased,
     );
-    let candidates: Vec<FileId> = index
+    let mut candidates: Vec<FileId> = index
         .files_containing_identifiers(&search_names)
         .into_iter()
         .filter(|&fid| {
@@ -909,6 +793,14 @@ fn find_references(
                     .is_none_or(|t| file_may_reference(index, fid, t))
         })
         .collect();
+    let mut assoc_qualifiers: Option<FxHashSet<SmolStr>> = None;
+    if let Some(tgt) = target.as_ref()
+        && candidates.len() > 8
+        && let Some((allowed, quals)) = narrow_member_candidates(index, tgt, &candidates)
+    {
+        candidates.retain(|fid| allowed.contains(fid));
+        assoc_qualifiers = quals;
+    }
 
     let mut results = Vec::new();
     for fid in candidates {
@@ -963,25 +855,13 @@ fn find_references(
                     .filter(|s| s.kind() == SyntaxKind::PATH_SEGMENT)
                     .and_then(|s| ast::Path::cast(s.parent()?))
                     .and_then(|fp| fp.qualifier())
-                && !qualifier_matches_inherent_type(&qual, allowed)
+                && let Some(seg) = qual.segment()
+                && seg.type_anchor().is_none()
+                && seg.self_type_token().is_none()
+                && let Some(nr) = seg.name_ref()
+                && !allowed.contains(strip_raw_prefix(nr.text()))
             {
                 continue;
-            }
-            if let Some(req_trait) = required_trait
-                && let Some(parent) = tok.parent()
-                && member_access_kind(&parent) == Some(SyntaxKind::METHOD_CALL_EXPR)
-            {
-                let mod_id = index.enclosing_mod_id(fid, &parent);
-                let in_mod = *mod_has_required_trait
-                    .entry(mod_id.clone())
-                    .or_insert_with(|| in_scope_traits(index, &mod_id, &[]).contains(&req_trait));
-                if !in_mod
-                    && block_scopes_at(index, fid, &parent)
-                        .iter()
-                        .all(|bs| bs.uses.is_empty())
-                {
-                    continue;
-                }
             }
             let matched = match &target {
                 None => {
@@ -1038,83 +918,409 @@ fn find_references(
     dedup_locations(results.into_iter().map(|(_, l)| l).collect())
 }
 
+fn syntax_mentions_any(node: &SyntaxNode, names: &FxHashSet<SmolStr>) -> bool {
+    node.descendants_with_tokens().any(|el| {
+        el.into_token().is_some_and(|t| {
+            t.kind() == SyntaxKind::IDENT && names.contains(strip_raw_prefix(t.text()))
+        })
+    })
+}
+
+fn head_type_name(ty: &ast::Type) -> Option<SmolStr> {
+    match ty {
+        ast::Type::PathType(pt) => {
+            let seg = pt.path()?.segment()?;
+            Some(SmolStr::new(strip_raw_prefix(seg.name_ref()?.text())))
+        }
+        ast::Type::RefType(rt) => head_type_name(&rt.ty()?),
+        ast::Type::ParenType(pt) => head_type_name(&pt.ty()?),
+        _ => None,
+    }
+}
+
+fn collect_exposed_producers(
+    sf: &SourceFile,
+    active_types: &FxHashSet<SmolStr>,
+    propagate_values: bool,
+    include_private: bool,
+    new_types: &mut Vec<SmolStr>,
+    new_idents: &mut Vec<SmolStr>,
+) {
+    let name_str = |n: ast::Name| SmolStr::new(strip_raw_prefix(n.text()));
+    let mentions = |n: &SyntaxNode| syntax_mentions_any(n, active_types);
+    let visible = |v: Option<ast::Visibility>| include_private || v.is_some();
+
+    for node in sf.syntax().descendants() {
+        let parent_impl = || {
+            node.parent()
+                .and_then(|p| p.parent())
+                .and_then(ast::Impl::cast)
+        };
+        match node.kind() {
+            SyntaxKind::TYPE_ALIAS => {
+                let ta = ast::TypeAlias::cast(node.clone()).unwrap();
+                if ta.ty().is_some_and(|t| mentions(t.syntax())) {
+                    if let Some(imp) = parent_impl() {
+                        if propagate_values
+                            && let Some(name) = imp.self_ty().and_then(|t| head_type_name(&t))
+                        {
+                            new_types.push(name);
+                        }
+                        new_types.extend(ta.name().map(name_str));
+                    } else if visible(ta.visibility()) {
+                        new_types.extend(ta.name().map(name_str));
+                    }
+                }
+            }
+            _ if !propagate_values => {}
+            SyntaxKind::FN => {
+                let f = ast::Fn::cast(node.clone()).unwrap();
+                let imp = parent_impl();
+                let in_trait = imp.as_ref().is_some_and(|i| i.trait_().is_some());
+                if !visible(f.visibility()) && !in_trait {
+                    continue;
+                }
+                let self_on_tracked = imp
+                    .as_ref()
+                    .filter(|i| i.trait_().is_none())
+                    .and_then(|i| i.self_ty())
+                    .and_then(|t| head_type_name(&t))
+                    .is_some_and(|n| active_types.contains(&n))
+                    && f.param_list().and_then(|pl| pl.self_param()).is_some();
+                if self_on_tracked {
+                    continue;
+                }
+                let exposes = f.ret_type().is_some_and(|r| mentions(r.syntax()))
+                    || f.param_list().is_some_and(|pl| {
+                        pl.params().any(|p| {
+                            p.ty().is_some_and(|t| {
+                                let is_out_or_cb = t.syntax().text().contains_char('&')
+                                    || t.syntax().descendants_with_tokens().any(|el| {
+                                        el.into_token().is_some_and(|tk| {
+                                            matches!(tk.text(), "Fn" | "FnMut" | "FnOnce")
+                                        })
+                                    });
+                                is_out_or_cb && mentions(t.syntax())
+                            })
+                        })
+                    });
+                if exposes {
+                    if in_trait
+                        && let Some(name) = imp
+                            .and_then(|i| i.self_ty())
+                            .and_then(|t| head_type_name(&t))
+                    {
+                        new_types.push(name);
+                    }
+                    new_idents.extend(f.name().map(name_str));
+                }
+            }
+            SyntaxKind::RECORD_FIELD => {
+                let rf = ast::RecordField::cast(node).unwrap();
+                if visible(rf.visibility()) && rf.ty().is_some_and(|t| mentions(t.syntax())) {
+                    new_idents.extend(rf.name().map(name_str));
+                }
+            }
+            SyntaxKind::TUPLE_FIELD => {
+                let tf = ast::TupleField::cast(node.clone()).unwrap();
+                if visible(tf.visibility()) && tf.ty().is_some_and(|t| mentions(t.syntax())) {
+                    if let Some(st) = node.ancestors().find_map(ast::Struct::cast) {
+                        new_types.extend(st.name().map(name_str));
+                    } else if let Some(v) = node.ancestors().find_map(ast::Variant::cast) {
+                        new_idents.extend(v.name().map(name_str));
+                    }
+                }
+            }
+            SyntaxKind::VARIANT => {
+                let v = ast::Variant::cast(node.clone()).unwrap();
+                if v.field_list().is_some_and(|fl| mentions(fl.syntax()))
+                    && node
+                        .ancestors()
+                        .find_map(ast::Enum::cast)
+                        .is_some_and(|e| visible(e.visibility()))
+                {
+                    new_idents.extend(v.name().map(name_str));
+                }
+            }
+            SyntaxKind::STATIC => {
+                let st = ast::Static::cast(node).unwrap();
+                if visible(st.visibility()) && st.ty().is_some_and(|t| mentions(t.syntax())) {
+                    new_idents.extend(st.name().map(name_str));
+                }
+            }
+            SyntaxKind::CONST => {
+                let co = ast::Const::cast(node).unwrap();
+                if visible(co.visibility()) && co.ty().is_some_and(|t| mentions(t.syntax())) {
+                    new_idents.extend(co.name().map(name_str));
+                }
+            }
+            SyntaxKind::MACRO_RULES => {
+                let mr = ast::MacroRules::cast(node).unwrap();
+                if mentions(mr.syntax()) {
+                    new_idents.extend(mr.name().map(name_str));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Narrow `find_references` candidate files by starting from the owning receiver type or trait
+/// rather than scanning every file containing a ubiquitous member name like `new`, `len`, or `collect`.
+///
+/// Works for struct fields, inherent methods/associated functions, and non-prelude trait methods.
+/// Because Rust requires explicit types on all item signatures, a value of type `S` can only reach
+/// another file through an item whose signature mentions `S` (or a propagated alias/wrapper).
+/// For inherent `has_self == false` methods, also returns the allowed qualifier type names.
+fn narrow_member_candidates(
+    index: &mut WorkspaceIndex,
+    target: &FxHashSet<ResolvedItem>,
+    name_candidates: &[FileId],
+) -> Option<(FxHashSet<FileId>, Option<FxHashSet<SmolStr>>)> {
+    const MAX_NARROWED_FILES: usize = 128;
+
+    let drefs: Vec<DefRef> = target.iter().filter_map(ResolvedItem::as_def).collect();
+    if drefs.is_empty() || drefs.len() != target.len() {
+        return None;
+    }
+
+    let mut seed_types = Vec::new();
+    let mut seed_files: FxHashSet<FileId> = drefs.iter().map(|r| r.file_id).collect();
+    let mut target_trait: Option<DefRef> = None;
+    let mut propagate_values = false;
+
+    if drefs
+        .iter()
+        .all(|&r| index.get_def(r).kind == DefKind::Field)
+    {
+        propagate_values = true;
+        for &r in &drefs {
+            let parent = index.parent_of(r)?;
+            let pdef = index.get_def(parent);
+            if pdef.kind != DefKind::Struct {
+                return None;
+            }
+            seed_types.push(pdef.name.clone());
+        }
+    } else if drefs
+        .iter()
+        .all(|&r| index.get_def(r).kind == DefKind::Method)
+    {
+        let mut all_inherent = true;
+        let mut single_trait: Option<DefRef> = None;
+        for &r in &drefs {
+            let def = index.get_def(r);
+            propagate_values |= def.has_self;
+            match def.owner {
+                DefOwner::Impl(impl_idx) => {
+                    let iref = ImplRef {
+                        file_id: r.file_id,
+                        impl_idx,
+                    };
+                    if index.get_impl(iref).trait_name.is_some() {
+                        all_inherent = false;
+                        let td = impl_trait_def(&mut Solver::new(index), iref)?;
+                        if single_trait.is_some_and(|prev| prev != td) {
+                            return None;
+                        }
+                        single_trait = Some(td);
+                    } else if let ImplTarget::Named(name) = &index.get_impl(iref).target {
+                        seed_types.push(name.clone());
+                    } else {
+                        return None;
+                    }
+                }
+                DefOwner::Def(_) => {
+                    all_inherent = false;
+                    let td = index
+                        .parent_of(r)
+                        .filter(|&p| index.get_def(p).kind == DefKind::Trait)?;
+                    if single_trait.is_some_and(|prev| prev != td) {
+                        return None;
+                    }
+                    single_trait = Some(td);
+                }
+                DefOwner::Module | DefOwner::Local => return None,
+            }
+        }
+        if !all_inherent {
+            let td = single_trait?;
+            // Prelude traits (Iterator, Clone, From, ...) are in scope in every file.
+            let tfile = index.get_file(td.file_id);
+            if tfile.is_external
+                && matches!(
+                    index.crate_name(tfile.crate_id),
+                    Some("core" | "alloc" | "std")
+                )
+            {
+                let tmod = index.def_mod_id(td);
+                if ["rust_2024", "v1"].iter().any(|ed| {
+                    prelude_module(index, &tmod, ed)
+                        .is_some_and(|pm| in_scope_traits(index, &pm, &[]).contains(&td))
+                }) {
+                    return None;
+                }
+            }
+            seed_types.clear();
+            seed_types.push(index.get_def(td).name.clone());
+            seed_files.insert(td.file_id);
+            target_trait = Some(td);
+        }
+    } else {
+        return None;
+    }
+
+    if seed_types.is_empty() {
+        return None;
+    }
+
+    let mut active_types: FxHashSet<SmolStr> =
+        index.alias_names(&seed_types, true).into_iter().collect();
+    let initial_type_vec: Vec<SmolStr> = active_types.iter().cloned().collect();
+    let mut allowed_files: FxHashSet<FileId> = seed_files;
+    allowed_files.extend(index.files_containing_identifiers(&initial_type_vec));
+
+    // For trait methods, also include any candidate file whose glob import brings the trait into scope.
+    if let Some(td) = target_trait {
+        let mut checked_mods = FxHashMap::default();
+        for &fid in name_candidates {
+            if allowed_files.contains(&fid) {
+                continue;
+            }
+            let f = index.get_file(fid);
+            if !f.summary.uses.iter().any(|u| u.is_glob) {
+                continue;
+            }
+            let mod_indices: Vec<u16> = f
+                .summary
+                .uses
+                .iter()
+                .filter(|u| u.is_glob)
+                .map(|u| u.mod_idx)
+                .collect();
+            for midx in mod_indices {
+                let mid = index.get_file(fid).inline_module(midx);
+                let has_trait = *checked_mods
+                    .entry(mid.clone())
+                    .or_insert_with(|| in_scope_traits(index, &mid, &[]).contains(&td));
+                if has_trait {
+                    allowed_files.insert(fid);
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut queue: Vec<FileId> = allowed_files.iter().copied().collect();
+    let mut inspected: FxHashSet<FileId> = FxHashSet::default();
+    let mut exposed_idents: FxHashSet<SmolStr> = FxHashSet::default();
+
+    while let Some(fid) = queue.pop() {
+        if !inspected.insert(fid) {
+            continue;
+        }
+        if allowed_files.len() > MAX_NARROWED_FILES {
+            return None;
+        }
+        let fpath = index.get_file(fid).path.clone();
+        let Some(ftext) = index.file_text(&fpath) else {
+            continue;
+        };
+        let sf = index
+            .cached_syntax(fid)
+            .unwrap_or_else(|| crate::parse::parse_source_file(&ftext));
+
+        // Child submodules in separate files can access private items of their parent file.
+        let file_mod = index.get_file(fid).inline_module(0);
+        let has_external_children = index.modules.get(&file_mod).is_some_and(|m| {
+            m.children.values().any(|cm| {
+                index
+                    .modules
+                    .get(cm)
+                    .is_some_and(|cs| cs.files.iter().any(|&cf| cf != fid))
+            })
+        });
+
+        let mut new_types = Vec::new();
+        let mut new_idents = Vec::new();
+        collect_exposed_producers(
+            &sf,
+            &active_types,
+            propagate_values,
+            has_external_children,
+            &mut new_types,
+            &mut new_idents,
+        );
+
+        if !new_types.is_empty() {
+            let expanded = index.alias_names(&new_types, true);
+            let fresh: Vec<SmolStr> = expanded
+                .into_iter()
+                .filter(|n| active_types.insert(n.clone()))
+                .collect();
+            if !fresh.is_empty() {
+                for next_fid in index.files_containing_identifiers(&fresh) {
+                    if allowed_files.insert(next_fid) {
+                        queue.push(next_fid);
+                    }
+                }
+            }
+        }
+        if !new_idents.is_empty() {
+            let expanded = index.alias_names(&new_idents, false);
+            let fresh: Vec<SmolStr> = expanded
+                .into_iter()
+                .filter(|n| exposed_idents.insert(n.clone()))
+                .collect();
+            if !fresh.is_empty() {
+                allowed_files.extend(index.files_containing_identifiers(&fresh));
+            }
+        }
+    }
+
+    let assoc_quals = (!propagate_values && target_trait.is_none()).then_some(active_types);
+    (allowed_files.len() <= MAX_NARROWED_FILES).then_some((allowed_files, assoc_quals))
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ReferenceSyntaxFilter {
     Any,
     Field,
-    Method {
-        has_self: bool,
-        arg_count: Option<usize>,
-    },
-    NonMember {
-        fn_arg_count: Option<usize>,
-    },
-}
-
-fn uniform_param_count(index: &mut WorkspaceIndex, defs: &[DefRef]) -> Option<usize> {
-    let mut expected = None;
-    for &dref in defs {
-        let count = index
-            .def_node::<ast::Fn>(dref)?
-            .param_list()?
-            .params()
-            .count();
-        if let Some(prev) = expected {
-            if prev != count {
-                return None;
-            }
-        } else {
-            expected = Some(count);
-        }
-    }
-    expected
+    Method { has_self: bool },
+    NonMember,
 }
 
 fn reference_syntax_filter(
-    index: &mut WorkspaceIndex,
+    index: &WorkspaceIndex,
     target: &FxHashSet<ResolvedItem>,
 ) -> ReferenceSyntaxFilter {
-    let drefs: Vec<DefRef> = target.iter().filter_map(ResolvedItem::as_def).collect();
-    if drefs.is_empty() || drefs.len() != target.len() {
-        return ReferenceSyntaxFilter::Any;
-    }
-    let defs: Vec<_> = drefs.iter().map(|&r| index.get_def(r)).collect();
+    let defs: Vec<_> = target
+        .iter()
+        .filter_map(|it| Some(index.get_def(it.as_def()?)))
+        .collect();
     let has_member = defs
         .iter()
         .any(|d| matches!(d.kind, DefKind::Field | DefKind::Method | DefKind::Variant));
-    if defs.iter().all(|d| d.kind == DefKind::Field) {
+    if defs.is_empty() || defs.len() != target.len() {
+        ReferenceSyntaxFilter::Any
+    } else if defs.iter().all(|d| d.kind == DefKind::Field) {
         ReferenceSyntaxFilter::Field
     } else if defs
         .iter()
         .all(|d| d.kind == DefKind::Method && d.has_self == defs[0].has_self)
     {
-        let has_self = defs[0].has_self;
         ReferenceSyntaxFilter::Method {
-            has_self,
-            arg_count: uniform_param_count(index, &drefs),
+            has_self: defs[0].has_self,
         }
     } else if !has_member
         && defs
             .iter()
             .all(|d| !matches!(d.kind, DefKind::Macro | DefKind::Module))
     {
-        let fn_arg_count = defs
-            .iter()
-            .all(|d| d.kind == DefKind::Function)
-            .then(|| uniform_param_count(index, &drefs))
-            .flatten();
-        ReferenceSyntaxFilter::NonMember { fn_arg_count }
+        ReferenceSyntaxFilter::NonMember
     } else {
         ReferenceSyntaxFilter::Any
     }
-}
-
-fn direct_call_arg_count(path: &ast::Path) -> Option<usize> {
-    let path_expr = ast::PathExpr::cast(path.syntax().parent()?)?;
-    let call = ast::CallExpr::cast(path_expr.syntax().parent()?)?;
-    (call.expr()?.syntax() == path_expr.syntax())
-        .then(|| call.arg_list().map(|al| al.args().count()))
-        .flatten()
 }
 
 fn token_matches_reference_syntax(tok: &SyntaxToken, filter: ReferenceSyntaxFilter) -> bool {
@@ -1131,15 +1337,8 @@ fn token_matches_reference_syntax(tok: &SyntaxToken, filter: ReferenceSyntaxFilt
                 gpk == Some(SyntaxKind::RECORD_FIELD)
                     || ast::RecordPatField::for_field_name(&name).is_some()
             }
-            ReferenceSyntaxFilter::Method { arg_count, .. } => {
-                gpk == Some(SyntaxKind::FN)
-                    && arg_count.is_none_or(|n| {
-                        gp.and_then(ast::Fn::cast)
-                            .and_then(|f| f.param_list())
-                            .is_none_or(|pl| pl.params().count() == n)
-                    })
-            }
-            ReferenceSyntaxFilter::NonMember { .. } => gpk != Some(SyntaxKind::RECORD_FIELD),
+            ReferenceSyntaxFilter::Method { .. } => gpk == Some(SyntaxKind::FN),
+            ReferenceSyntaxFilter::NonMember => gpk != Some(SyntaxKind::RECORD_FIELD),
             ReferenceSyntaxFilter::Any => true,
         };
     }
@@ -1149,47 +1348,15 @@ fn token_matches_reference_syntax(tok: &SyntaxToken, filter: ReferenceSyntaxFilt
     match (filter, member_access_kind(&parent)) {
         (ReferenceSyntaxFilter::Field, Some(k)) => k != SyntaxKind::METHOD_CALL_EXPR,
         (ReferenceSyntaxFilter::Field, None) => ast::RecordExprField::for_field_name(&nr).is_some(),
-        (
-            ReferenceSyntaxFilter::Method {
-                has_self,
-                arg_count,
-            },
-            Some(SyntaxKind::METHOD_CALL_EXPR),
-        ) => {
+        (ReferenceSyntaxFilter::Method { has_self }, Some(SyntaxKind::METHOD_CALL_EXPR)) => {
             has_self
-                && arg_count.is_none_or(|n| {
-                    gp.and_then(ast::MethodCallExpr::cast)
-                        .and_then(|mc| mc.arg_list())
-                        .is_none_or(|al| al.args().count() == n)
-                })
         }
         (ReferenceSyntaxFilter::Method { .. }, Some(_)) => false,
-        (
-            ReferenceSyntaxFilter::Method {
-                has_self,
-                arg_count,
-            },
-            None,
-        ) => gp
+        (ReferenceSyntaxFilter::Method { .. }, None) => gp
             .filter(|s| s.kind() == SyntaxKind::PATH_SEGMENT)
             .and_then(|s| ast::Path::cast(s.parent()?))
-            .is_some_and(|fp| {
-                fp.parent_path().is_none()
-                    && fp.qualifier().is_some()
-                    && arg_count.is_none_or(|n| {
-                        direct_call_arg_count(&fp).is_none_or(|c| c == n + usize::from(has_self))
-                    })
-            }),
-        (ReferenceSyntaxFilter::NonMember { fn_arg_count }, m) => {
-            m.is_none()
-                && fn_arg_count.is_none_or(|n| {
-                    gp.filter(|s| s.kind() == SyntaxKind::PATH_SEGMENT)
-                        .and_then(|s| ast::Path::cast(s.parent()?))
-                        .filter(|fp| fp.parent_path().is_none())
-                        .and_then(|fp| direct_call_arg_count(&fp))
-                        .is_none_or(|c| c == n)
-                })
-        }
+            .is_some_and(|fp| fp.parent_path().is_none() && fp.qualifier().is_some()),
+        (ReferenceSyntaxFilter::NonMember, m) => m.is_none(),
         (ReferenceSyntaxFilter::Any, _) => true,
     }
 }

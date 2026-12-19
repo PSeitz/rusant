@@ -571,7 +571,7 @@ fn matching_children<'a>(
         .map(ResolvedItem::Def)
 }
 
-fn prelude_module(
+pub(crate) fn prelude_module(
     index: &mut WorkspaceIndex,
     cur_mod: &ModId,
     edition: &'static str,
