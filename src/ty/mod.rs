@@ -590,6 +590,7 @@ pub struct Solver<'a> {
     pub table: UnifyTable,
     resolving_associated_type_traits: FxHashSet<DefRef>,
     in_scope_traits_cache: Option<(ModId, Vec<DefRef>)>,
+    trait_search_budget: u32,
 }
 
 impl<'a> Solver<'a> {
@@ -599,6 +600,7 @@ impl<'a> Solver<'a> {
             table: UnifyTable::default(),
             resolving_associated_type_traits: FxHashSet::default(),
             in_scope_traits_cache: None,
+            trait_search_budget: 256,
         }
     }
 
@@ -616,13 +618,6 @@ impl<'a> Solver<'a> {
         if res.is_none() {
             self.rollback(undo_len, vars_len);
         }
-        res
-    }
-
-    fn probe<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let (undo_len, vars_len) = (self.table.undo.len(), self.table.vars.len());
-        let res = f(self);
-        self.rollback(undo_len, vars_len);
         res
     }
 
@@ -1294,9 +1289,13 @@ impl<'a> Solver<'a> {
         trait_args: &[Type],
         depth: u8,
     ) -> Option<MatchedImpl> {
-        if depth > 8 {
+        if depth == 0 {
+            self.trait_search_budget = 256;
+        }
+        if depth > 6 || self.trait_search_budget == 0 {
             return None;
         }
+        self.trait_search_budget -= 1;
         let self_type = self.table.follow_bindings(self_type);
         if self_type.is_unresolved() {
             return None;
@@ -1347,7 +1346,7 @@ impl<'a> Solver<'a> {
 
         let trait_name = self.index.get_def(trait_def).name.clone();
         let trait_names = self.index.alias_names(&[trait_name], true);
-        let candidates: Vec<(bool, ImplRef)> =
+        let mut candidates: Vec<(bool, ImplRef)> =
             [self_type.impl_target(self.index), Some(ImplTarget::Blanket)]
                 .into_iter()
                 .flatten()
@@ -1367,52 +1366,40 @@ impl<'a> Solver<'a> {
                 })
                 .collect();
 
-        let try_impl = |s: &mut Self, iref: ImplRef| {
-            let (imp, scope, bound) = s.match_trait_impl_header(iref, trait_def)?;
-            let impl_self_type = s.type_from_syntax(&scope, &imp.self_ty()?);
-            (s.table.match_concrete(&impl_self_type, &self_type)
-                && s.table.match_concrete_slice(trait_args, &bound.args)
-                && s.check_impl_bounds(&scope, &imp, depth + 1))
-            .then(|| {
-                let rank = (
-                    type_params_of(&imp).len(),
-                    std::cmp::Reverse(s.generic_bounds_from_syntax(&scope, &imp).len()),
-                );
-                (
-                    rank,
-                    MatchedImpl {
-                        impl_ref: Some(iref),
-                        trait_args: bound.args,
-                        impl_bindings: scope.params,
-                        associated_type_bindings: bound.associated_type_bindings,
-                    },
-                )
-            })
-        };
+        // Sort most-specific impls first (concrete > generic > blanket; fewer type params, more bounds)
+        // using pure syntax before evaluating bounds, so the first match wins without probing all impls.
+        if candidates.len() > 1 {
+            let mut ranked: Vec<_> = candidates
+                .into_iter()
+                .map(|(is_blanket, iref)| {
+                    let (tparams, bounds) =
+                        self.index.impl_node(iref).map_or((usize::MAX, 0), |imp| {
+                            (type_params_of(&imp).len(), impl_bound_count(&imp))
+                        });
+                    ((is_blanket, tparams, std::cmp::Reverse(bounds)), iref)
+                })
+                .collect();
+            ranked.sort_by_key(|(rank, _)| *rank);
+            candidates = ranked
+                .into_iter()
+                .map(|((is_blanket, _, _), iref)| (is_blanket, iref))
+                .collect();
+        }
 
-        // Fast path: single candidate or first concrete non-blanket match (0 type params).
-        if candidates.len() == 1 {
-            if let Some((_, m)) = self.with_rollback(|s| try_impl(s, candidates[0].1)) {
-                return Some(m);
-            }
-        } else {
-            let mut best = None;
-            for &(is_blanket, iref) in &candidates {
-                let Some((rank, _)) = self.probe(|s| try_impl(s, iref)) else {
-                    continue;
-                };
-                let full_rank = (is_blanket, rank.0, rank.1);
-                if !is_blanket && rank.0 == 0 {
-                    best = Some((full_rank, iref));
-                    break;
-                }
-                if best.as_ref().is_none_or(|(b, _)| full_rank < *b) {
-                    best = Some((full_rank, iref));
-                }
-            }
-            if let Some((_, iref)) = best
-                && let Some((_, m)) = self.with_rollback(|s| try_impl(s, iref))
-            {
+        for (_, iref) in candidates {
+            if let Some(m) = self.with_rollback(|s| {
+                let (imp, scope, bound) = s.match_trait_impl_header(iref, trait_def)?;
+                let impl_self_type = s.type_from_syntax(&scope, &imp.self_ty()?);
+                (s.table.match_concrete(&impl_self_type, &self_type)
+                    && s.table.match_concrete_slice(trait_args, &bound.args)
+                    && s.check_impl_bounds(&scope, &imp, depth + 1))
+                .then_some(MatchedImpl {
+                    impl_ref: Some(iref),
+                    trait_args: bound.args,
+                    impl_bindings: scope.params,
+                    associated_type_bindings: bound.associated_type_bindings,
+                })
+            }) {
                 return Some(m);
             }
         }
@@ -1922,6 +1909,22 @@ fn find_associated_item(
             && ((d.kind == DefKind::Method && (!require_self || d.has_self))
                 || (!require_self && d.kind == DefKind::Const))
     })
+}
+
+fn impl_bound_count(imp: &ast::Impl) -> usize {
+    let inline: usize = type_params_of(imp)
+        .into_iter()
+        .filter_map(|tp| tp.type_bound_list())
+        .map(|bl| bl.bounds().count())
+        .sum();
+    let where_bounds: usize = imp
+        .where_clause()
+        .into_iter()
+        .flat_map(|wc| wc.predicates())
+        .filter_map(|p| p.type_bound_list())
+        .map(|bl| bl.bounds().count())
+        .sum();
+    inline + where_bounds
 }
 
 fn associated_type_in_impl(
