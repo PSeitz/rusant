@@ -53,6 +53,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
 
   await startClient(context);
+  void checkRustSrc(context);
 }
 
 export async function deactivate(): Promise<void> {
@@ -328,5 +329,59 @@ function isExecutable(filePath: string): boolean {
     return fs.statSync(filePath).isFile();
   } catch {
     return false;
+  }
+}
+
+async function checkRustSrc(context: vscode.ExtensionContext): Promise<void> {
+  if (context.globalState.get<boolean>("rusant.ignoreMissingRustSrc")) {
+    return;
+  }
+  let sysroot: string;
+  try {
+    const { stdout } = await execFileAsync("rustc", ["--print", "sysroot"]);
+    sysroot = stdout.trim();
+  } catch {
+    return;
+  }
+  if (!sysroot) {
+    return;
+  }
+  const coreDir = path.join(sysroot, "lib", "rustlib", "src", "rust", "library", "core");
+  if (fs.existsSync(coreDir)) {
+    return;
+  }
+
+  const choice = await vscode.window.showWarningMessage(
+    "rusant: 'rust-src' component not found. Standard library navigation and type inference require it.",
+    "Install rust-src",
+    "Don't show again",
+  );
+  if (choice === "Don't show again") {
+    await context.globalState.update("rusant.ignoreMissingRustSrc", true);
+    return;
+  }
+  if (choice !== "Install rust-src") {
+    return;
+  }
+
+  try {
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "Installing rust-src via rustup...",
+        cancellable: false,
+      },
+      async () => {
+        await execFileAsync("rustup", ["component", "add", "rust-src"]);
+      },
+    );
+    await restartClient(context);
+    vscode.window.showInformationMessage("rusant: Installed rust-src and restarted server.");
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    outputChannel?.appendLine(`Failed to install rust-src: ${message}`);
+    vscode.window.showErrorMessage(
+      `Failed to install rust-src (${message}). Run 'rustup component add rust-src' manually.`,
+    );
   }
 }

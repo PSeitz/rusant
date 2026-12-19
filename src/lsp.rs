@@ -65,6 +65,19 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     if let Some(root) = root {
         workspaces.add_root(&root);
     }
+    let has_rust_src = workspaces.workspaces.first_mut().map_or_else(
+        || crate::deps::find_sysroot_library_dir(&OsFileSystem).is_some(),
+        |ws| ws.external_catalog.has_rust_src(),
+    );
+    if !has_rust_src {
+        let _ = connection.sender.send(Message::Notification(Notification {
+            method: "window/logMessage".to_string(),
+            params: json!({
+                "type": 2,
+                "message": "rust-src component not found; run 'rustup component add rust-src' for stdlib navigation and type inference"
+            }),
+        }));
+    }
 
     for msg in &connection.receiver {
         match msg {

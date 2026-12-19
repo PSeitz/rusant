@@ -120,19 +120,14 @@ impl ExternalCrateCatalog {
         find_newest_registry_dir(fs, cargo_home?, pkg?)
     }
 
+    pub fn has_rust_src(&mut self) -> bool {
+        self.sysroot_library_dir().is_some()
+    }
+
     fn sysroot_library_dir(&mut self) -> Option<PathBuf> {
         let fs = Arc::clone(&self.fs);
         self.sysroot_library
-            .get_or_insert_with(|| {
-                let out = Command::new("rustc")
-                    .args(["--print", "sysroot"])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())?;
-                let lib = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
-                    .join("lib/rustlib/src/rust/library");
-                fs.is_dir(&lib).then(|| fs.canonicalize(&lib))
-            })
+            .get_or_insert_with(|| find_sysroot_library_dir(fs.as_ref()))
             .clone()
     }
 
@@ -288,6 +283,17 @@ fn find_git_checkout_dir(
         .into_iter()
         .find(|p| fs.is_dir(p) && has_pkg(p))
         .or(Some(rev_dir))
+}
+
+pub fn find_sysroot_library_dir(fs: &dyn FileSystem) -> Option<PathBuf> {
+    let out = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let lib = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+        .join("lib/rustlib/src/rust/library");
+    fs.is_dir(&lib).then(|| fs.canonicalize(&lib))
 }
 
 fn read_toml(fs: &dyn FileSystem, toml_path: &Path) -> Option<toml::Table> {
