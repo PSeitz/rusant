@@ -2984,3 +2984,303 @@ pub fn via_glob(r: &Ring) -> usize {
         find_pos_in(consumer_src, "<T as SubCollect>::collect", "collect"),
     );
 }
+
+#[test]
+fn prop_all_queries_never_panic_on_generated_and_truncated_syntax() {
+    use crate::query::{incoming_calls, outgoing_calls, prepare_call_hierarchy};
+    use ra_ap_syntax::{AstNode, SyntaxKind};
+
+    let mut rng: u64 = 0x5EED_CAFE_1234_9876;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let expr_pool = [
+        "<S as Tr>::item(&s)",
+        "<T as Sub>::item(t)",
+        "<<S as Tr>::Assoc as Tr>::item(&s)",
+        "::crate::S::new()",
+        "::core::option::Option::<S>::Some(s)",
+        "Self::Assoc::new()",
+        "S::<u32>::new()",
+        "r#type(&s)",
+        "foo!(\"é\", s)",
+        "vec![s, S::new()]",
+        "(|x: &S| x.len())(&s)",
+        "match s { S { count } => count }",
+    ];
+    let use_pool = [
+        "use ::crate::{self, S as SAlias, Tr as TrAlias};",
+        "use crate::*;",
+        "use self::sub::r#match;",
+    ];
+    let broken_pool = [
+        "fn broken_ufcs<T: Tr>() { let _ = <T as Tr>::item; let _ = <T as >::; }",
+        "fn broken_macro() { let _ = foo!(\"é",
+        "fn broken_path() { let _ = ::; let _ = ::a::; }",
+        "fn broken_alias() { type L = S; let _ = L::new(",
+    ];
+
+    let start = std::time::Instant::now();
+    for seed in 0..30usize {
+        let mut src = String::from(
+            "pub mod sub { pub fn r#match() {} }\n\
+             pub trait Tr { type Assoc; fn item(&self) -> usize; }\n\
+             pub trait Sub: Tr {}\n\
+             pub struct S { pub count: usize }\n\
+             impl S { pub fn new() -> Self { Self { count: 0 } } pub fn len(&self) -> usize { self.count } }\n\
+             impl Tr for S { type Assoc = S; fn item(&self) -> usize { self.count } }\n\
+             impl Sub for S {}\n\
+             pub fn r#type(s: &S) -> usize { s.count }\n",
+        );
+        src.push_str(use_pool[(next_u64() as usize) % use_pool.len()]);
+        src.push('\n');
+        src.push_str("pub fn driver<T: Sub>(t: &T) {\n    let s = S::new();\n");
+        let n_exprs = 3 + ((next_u64() as usize) % 4);
+        for _ in 0..n_exprs {
+            src.push_str("    let _ = ");
+            src.push_str(expr_pool[(next_u64() as usize) % expr_pool.len()]);
+            src.push_str(";\n");
+        }
+        src.push_str("}\n");
+        if seed % 2 == 0 {
+            src.push_str(broken_pool[(next_u64() as usize) % broken_pool.len()]);
+            src.push('\n');
+        }
+        // Randomly truncate a subset of cases on a valid UTF-8 boundary to simulate mid-edit buffers.
+        if seed % 3 == 2 {
+            let mut cut = (src.len() / 2) + ((next_u64() as usize) % (src.len() / 2).max(1));
+            while cut > 0 && !src.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            src.truncate(cut);
+        }
+
+        let mut tf = TestFixture::single_file_isolated(&src);
+        let lib_p = tf.path.clone();
+        let idx = &mut tf.index;
+        let sf = crate::parse::parse_source_file(&src);
+        let li = crate::parse::LineIndex::new(&src);
+
+        // Always run file-wide inlay hints.
+        let full_span = li.span(&src, sf.syntax().text_range());
+        let _ = inlay_hints(idx, &lib_p, full_span);
+
+        // Sweep every identifier / `Self` / `self` token through all cursor-based LSP queries.
+        let mut positions: Vec<Position> = sf
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(|el| el.into_token())
+            .filter(|t| {
+                matches!(
+                    t.kind(),
+                    SyntaxKind::IDENT | SyntaxKind::SELF_TYPE_KW | SyntaxKind::SELF_KW
+                )
+            })
+            .map(|t| li.position(&src, u32::from(t.text_range().start())))
+            .collect();
+        positions.dedup();
+
+        for (i, pos) in positions.into_iter().enumerate() {
+            let _ = definition(idx, &lib_p, pos);
+            let _ = hover(idx, &lib_p, pos);
+            // Sample heavier cross-file queries deterministically so 30 seeds finish quickly.
+            if (i + seed) % 5 == 0 {
+                let _ = references(
+                    idx,
+                    &lib_p,
+                    pos,
+                    ReferenceOptions {
+                        include_declaration: true,
+                        exclude_tests: true,
+                    },
+                );
+                let _ = rename(idx, &lib_p, pos, "renamed_ident");
+                for item in prepare_call_hierarchy(idx, &lib_p, pos) {
+                    let _ = incoming_calls(idx, &item.path, item.selection_span.start, true);
+                    let _ = outgoing_calls(idx, &item.path, item.selection_span.start);
+                }
+            }
+        }
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(15),
+        "30 fuzzed syntax files took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn prop_narrow_member_references_matches_full_scan() {
+    let mut rng: u64 = 0xA11C_E500_BEEF_4242;
+    let mut next = |bound: usize| -> usize {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng as usize) % bound
+    };
+
+    let opts = ReferenceOptions {
+        include_declaration: true,
+        exclude_tests: true,
+    };
+
+    let root = PathBuf::from("/ws");
+    let lib_path = PathBuf::from("/ws/src/lib.rs");
+    let prod_path = PathBuf::from("/ws/src/prod.rs");
+    let cons_path = PathBuf::from("/ws/src/cons.rs");
+    let glob_path = PathBuf::from("/ws/src/glob_mod.rs");
+    let glob_src = "use crate::*;\npub fn via_glob(t: &Target) -> usize { t.work() + t.val }\n";
+
+    let mut base_files = vec![
+        (lib_path.clone(), String::new()),
+        (prod_path.clone(), String::new()),
+        (cons_path.clone(), String::new()),
+        (glob_path.clone(), glob_src.to_string()),
+    ];
+    for i in 0..10 {
+        base_files.push((
+            PathBuf::from(format!("/ws/src/n{i}.rs")),
+            format!(
+                "pub struct Noise{i} {{ pub val: usize }}\n\
+                 impl Noise{i} {{\n\
+                     pub fn new() -> Self {{ Self {{ val: 0 }} }}\n\
+                     pub fn len(&self) -> usize {{ self.val }}\n\
+                     pub fn work(&self) -> usize {{ self.val }}\n\
+                 }}\n\
+                 pub fn nf{i}() -> usize {{ let x = Noise{i}::new(); x.len() + x.val + x.work() }}\n"
+            ),
+        ));
+    }
+    let mut idx = memory_index(root, base_files);
+
+    for seed in 0..25usize {
+        let use_alias = next(2) == 1;
+        let use_deref = next(2) == 1;
+        let use_tuple_wrap = next(2) == 1;
+        let use_ext_trait = next(2) == 1;
+        let use_super_trait = next(2) == 1;
+        let use_local_alias = next(2) == 1;
+        let use_dyn_producer = next(2) == 1;
+
+        let mut lib_src = String::from(
+            "pub mod prod;\npub mod cons;\npub mod glob_mod;\n\
+             pub mod n0; pub mod n1; pub mod n2; pub mod n3; pub mod n4;\n\
+             pub mod n5; pub mod n6; pub mod n7; pub mod n8; pub mod n9;\n\
+             pub struct Target { pub val: usize }\n\
+             impl Target {\n\
+                 pub fn new() -> Self { Self { val: 1 } }\n\
+                 pub fn len(&self) -> usize { self.val }\n\
+             }\n\
+             pub trait Worker { fn work(&self) -> usize; }\n\
+             impl Worker for Target { fn work(&self) -> usize { self.val } }\n",
+        );
+        if use_super_trait {
+            lib_src.push_str("pub trait SubWorker: Worker {}\nimpl SubWorker for Target {}\n");
+        }
+        if use_ext_trait {
+            lib_src.push_str(
+                "pub trait TargetExt { fn into_target(self) -> Target; }\n\
+                 impl TargetExt for usize { fn into_target(self) -> Target { Target { val: self } } }\n",
+            );
+        }
+
+        let mut prod_src = String::from("use crate::{Target, Worker};\n");
+        if use_alias {
+            prod_src.push_str("pub type TargetAlias = Target;\n");
+        }
+        prod_src.push_str("pub struct Holder { pub field: Target }\n");
+        prod_src.push_str("pub fn make_target() -> Target { Target::new() }\n");
+        if use_deref {
+            prod_src.push_str(
+                "pub struct DerefBox(Target);\n\
+                 impl std::ops::Deref for DerefBox {\n\
+                     type Target = Target;\n\
+                     fn deref(&self) -> &Self::Target { &self.0 }\n\
+                 }\n\
+                 pub fn make_deref() -> DerefBox { DerefBox(Target::new()) }\n",
+            );
+        }
+        if use_tuple_wrap {
+            prod_src.push_str(
+                "pub struct TupleBox(pub Target);\n\
+                 pub fn make_tuple() -> TupleBox { TupleBox(Target::new()) }\n",
+            );
+        }
+        if use_dyn_producer {
+            prod_src.push_str("pub fn make_dyn() -> Box<dyn Worker> { Box::new(Target::new()) }\n");
+        }
+        if use_local_alias {
+            prod_src
+                .push_str("pub fn via_local() -> Target { type LocalT = Target; LocalT::new() }\n");
+        }
+
+        // Consumer avoids naming `Target` or `Worker` directly wherever possible.
+        let mut cons_src = String::from("use crate::prod::{Holder, make_target};\n");
+        if use_alias {
+            cons_src.push_str("use crate::prod::TargetAlias;\n");
+        }
+        if use_deref {
+            cons_src.push_str("use crate::prod::make_deref;\n");
+        }
+        if use_tuple_wrap {
+            cons_src.push_str("use crate::prod::make_tuple;\n");
+        }
+        if use_dyn_producer {
+            cons_src.push_str("use crate::prod::make_dyn;\n");
+        }
+        if use_ext_trait {
+            cons_src.push_str("use crate::TargetExt;\n");
+        }
+        if use_super_trait {
+            cons_src.push_str("use crate::SubWorker;\n");
+            cons_src.push_str("pub fn run<T: SubWorker>(h: Holder, sub: &T) -> usize {\n");
+        } else {
+            cons_src.push_str("pub fn run(h: Holder) -> usize {\n");
+        }
+        cons_src.push_str("    let mut acc = make_target().len() + h.field.len() + h.field.val;\n");
+        if use_alias {
+            cons_src.push_str("    acc += TargetAlias::new().len();\n");
+        }
+        if use_deref {
+            cons_src.push_str("    acc += make_deref().len();\n");
+        }
+        if use_tuple_wrap {
+            cons_src.push_str("    acc += make_tuple().0.len();\n");
+        }
+        if use_dyn_producer {
+            cons_src.push_str("    acc += make_dyn().work();\n");
+        }
+        if use_ext_trait {
+            cons_src.push_str("    acc += 3usize.into_target().len();\n");
+        }
+        if use_super_trait {
+            cons_src.push_str("    acc += sub.work() + <T as SubWorker>::work(sub);\n");
+        }
+        cons_src.push_str("    acc\n}\n");
+
+        idx.set_file_text(&lib_path, lib_src.clone());
+        idx.set_file_text(&prod_path, prod_src);
+        idx.set_file_text(&cons_path, cons_src);
+        for (needle, tok) in [
+            ("pub fn new(", "new"),
+            ("pub fn len(", "len"),
+            ("pub val:", "val"),
+            ("fn work(&self)", "work"),
+        ] {
+            let pos = find_pos_in(&lib_src, needle, tok);
+            let narrowed = references(&mut idx, &lib_path, pos, opts);
+            let full = crate::query::references_unnarrowed(&mut idx, &lib_path, pos, opts);
+            assert_eq!(
+                narrowed,
+                full,
+                "seed {seed} mismatch on `{tok}` (narrowed={} vs full={})",
+                narrowed.len(),
+                full.len()
+            );
+        }
+    }
+}

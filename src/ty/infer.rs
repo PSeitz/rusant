@@ -839,9 +839,14 @@ impl<'a> BodyInferer<'a> {
             return Type::Unknown;
         };
         let raw = tt.syntax().text().to_string();
-        if raw.len() < 2 {
+        let Some(inner) = raw
+            .len()
+            .checked_sub(1)
+            .and_then(|end| raw.get(1..end))
+            .filter(|_| raw.ends_with([')', ']', '}']))
+        else {
             return Type::Unknown;
-        }
+        };
         let mname_nr = mc.path().and_then(|p| p.segment()?.name_ref());
         let mname = mname_nr.as_ref().map(|n| strip_raw_prefix(n.text()));
         let is_vec = mname == Some("vec");
@@ -849,8 +854,8 @@ impl<'a> BodyInferer<'a> {
         let saved = self.macro_range_offset;
         self.macro_range_offset =
             saved + u32::from(tt.syntax().text_range().start()) as i32 + 1 - prefix.len() as i32;
-        let snippet_ty = parse_expr_snippet(&format!("{prefix}{}{suffix}", &raw[1..raw.len() - 1]))
-            .and_then(|e| match e {
+        let snippet_ty =
+            parse_expr_snippet(&format!("{prefix}{inner}{suffix}")).and_then(|e| match e {
                 _ if is_vec => Some(match self.infer_expr(&e, None) {
                     Type::Array(el) => *el,
                     _ => self.new_var(),

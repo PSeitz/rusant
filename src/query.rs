@@ -716,7 +716,17 @@ pub fn references(
     pos: Position,
     opts: ReferenceOptions,
 ) -> Vec<Location> {
-    find_references(index, path, pos, opts, true)
+    find_references(index, path, pos, opts, true, true)
+}
+
+#[cfg(test)]
+fn references_unnarrowed(
+    index: &mut WorkspaceIndex,
+    path: &Path,
+    pos: Position,
+    opts: ReferenceOptions,
+) -> Vec<Location> {
+    find_references(index, path, pos, opts, true, false)
 }
 
 fn find_references(
@@ -725,6 +735,7 @@ fn find_references(
     pos: Position,
     opts: ReferenceOptions,
     include_aliases: bool,
+    narrow: bool,
 ) -> Vec<Location> {
     let Some((src, cur_fid, li, token)) = load_cursor(index, path, pos) else {
         return Vec::new();
@@ -795,7 +806,8 @@ fn find_references(
         })
         .collect();
     let mut assoc_qualifiers: Option<FxHashSet<SmolStr>> = None;
-    if let Some(tgt) = target.as_ref()
+    if narrow
+        && let Some(tgt) = target.as_ref()
         && candidates.len() > 8
         && let Some((allowed, quals)) = narrow_member_candidates(index, tgt, &candidates)
     {
@@ -1441,6 +1453,7 @@ pub fn rename(
             exclude_tests: false,
         },
         false,
+        true,
     ) {
         if let Some(ref expected) = alias_binding {
             let Some((_, fid, _, tok)) = load_cursor(index, &loc.path, loc.span.start) else {
