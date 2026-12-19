@@ -590,6 +590,7 @@ pub struct Solver<'a> {
     pub table: UnifyTable,
     resolving_associated_type_traits: FxHashSet<DefRef>,
     in_scope_traits_cache: Option<(ModId, Vec<DefRef>)>,
+    trait_search_depth: u32,
     trait_search_budget: u32,
 }
 
@@ -600,6 +601,7 @@ impl<'a> Solver<'a> {
             table: UnifyTable::default(),
             resolving_associated_type_traits: FxHashSet::default(),
             in_scope_traits_cache: None,
+            trait_search_depth: 0,
             trait_search_budget: 256,
         }
     }
@@ -1289,13 +1291,28 @@ impl<'a> Solver<'a> {
         trait_args: &[Type],
         depth: u8,
     ) -> Option<MatchedImpl> {
-        if depth == 0 {
+        // Track nesting on Solver directly so indirect recursion via type_from_syntax or
+        // associated_type_on cannot reset the depth cap or refill the step budget.
+        if self.trait_search_depth == 0 {
             self.trait_search_budget = 256;
         }
-        if depth > 6 || self.trait_search_budget == 0 {
+        if depth > 6 || self.trait_search_depth > 6 || self.trait_search_budget == 0 {
             return None;
         }
         self.trait_search_budget -= 1;
+        self.trait_search_depth += 1;
+        let res = self.find_trait_impl_inner(self_type, trait_def, trait_args, depth);
+        self.trait_search_depth -= 1;
+        res
+    }
+
+    fn find_trait_impl_inner(
+        &mut self,
+        self_type: &Type,
+        trait_def: DefRef,
+        trait_args: &[Type],
+        depth: u8,
+    ) -> Option<MatchedImpl> {
         let self_type = self.table.follow_bindings(self_type);
         if self_type.is_unresolved() {
             return None;

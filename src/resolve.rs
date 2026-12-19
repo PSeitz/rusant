@@ -154,19 +154,31 @@ pub fn in_scope_traits(
     traits
 }
 
+type LookupKey = (ModId, SmolStr, Namespace, bool);
+
 struct Resolver<'a> {
     index: &'a mut WorkspaceIndex,
-    /// `false` = currently on recursion stack, `true` = confirmed empty without hitting depth/cycle limit.
-    lookup_state: FxHashMap<(ModId, SmolStr, Namespace, bool), bool>,
-    hit_limit: bool,
+    /// Keys currently active on the recursion stack.
+    in_progress: FxHashSet<LookupKey>,
+    /// Minimum depth at which a key returned empty (0 = proved empty at all depths).
+    failed_depth: FxHashMap<LookupKey, u8>,
+    /// Keys cached in `failed_depth` while an active ancestor cycle was hit; evicted if an ancestor succeeds.
+    cycle_tainted: Vec<LookupKey>,
+    hit_depth_limit: bool,
+    hit_cycle: bool,
+    lookup_budget: u32,
 }
 
 impl<'a> Resolver<'a> {
     fn new(index: &'a mut WorkspaceIndex) -> Self {
         Self {
             index,
-            lookup_state: FxHashMap::default(),
-            hit_limit: false,
+            in_progress: FxHashSet::default(),
+            failed_depth: FxHashMap::default(),
+            cycle_tainted: Vec::new(),
+            hit_depth_limit: false,
+            hit_cycle: false,
+            lookup_budget: 1024,
         }
     }
 
@@ -180,7 +192,7 @@ impl<'a> Resolver<'a> {
         depth: u8,
     ) -> Vec<ResolvedItem> {
         if segments.is_empty() || depth > 16 {
-            self.hit_limit |= depth > 16;
+            self.hit_depth_limit |= depth > 16;
             return Vec::new();
         }
 
@@ -335,24 +347,41 @@ impl<'a> Resolver<'a> {
             dedup_items(&mut out);
             return out;
         }
-        if depth > 16 {
-            self.hit_limit = true;
+        if depth > 16 || self.lookup_budget == 0 {
+            self.hit_depth_limit = true;
             return Vec::new();
         }
         let key = (mod_id.clone(), SmolStr::new(name), ns, pub_only);
-        if let Some(&failed) = self.lookup_state.get(&key) {
-            self.hit_limit |= !failed;
+        if self.in_progress.contains(&key) {
+            self.hit_cycle = true;
             return Vec::new();
         }
-        self.lookup_state.insert(key.clone(), false);
-        let saved_limit = std::mem::replace(&mut self.hit_limit, false);
+        if self.failed_depth.get(&key).is_some_and(|&d| d <= depth) {
+            return Vec::new();
+        }
+        self.lookup_budget -= 1;
+        self.in_progress.insert(key.clone());
+        let saved_depth_limit = std::mem::replace(&mut self.hit_depth_limit, false);
+        let saved_cycle = std::mem::replace(&mut self.hit_cycle, false);
         let out = self.search_module(mod_id, name, ns, pub_only, depth);
-        let child_limit = self.hit_limit;
-        self.hit_limit = saved_limit || child_limit;
-        if out.is_empty() && !child_limit {
-            self.lookup_state.insert(key, true);
-        } else {
-            self.lookup_state.remove(&key);
+        let child_depth_limit = self.hit_depth_limit;
+        let child_cycle = self.hit_cycle;
+        self.hit_depth_limit = saved_depth_limit || child_depth_limit;
+        self.hit_cycle = saved_cycle || child_cycle;
+        self.in_progress.remove(&key);
+        if out.is_empty() {
+            let recorded_depth = if child_depth_limit { depth } else { 0 };
+            self.failed_depth
+                .entry(key.clone())
+                .and_modify(|d| *d = (*d).min(recorded_depth))
+                .or_insert(recorded_depth);
+            if child_cycle {
+                self.cycle_tainted.push(key);
+            }
+        } else if !self.cycle_tainted.is_empty() {
+            for tainted in self.cycle_tainted.drain(..) {
+                self.failed_depth.remove(&tainted);
+            }
         }
         out
     }

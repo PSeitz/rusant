@@ -1973,6 +1973,19 @@ struct TestFixture {
 }
 
 impl TestFixture {
+    fn single_file_isolated(src: &str) -> Self {
+        let root = PathBuf::from("/ws");
+        let path = PathBuf::from("/ws/src/lib.rs");
+        let fs = MemoryFileSystem::new(&root);
+        fs.write(path.clone(), src.to_string());
+        let index = WorkspaceIndex::scan_with_fs(&root, Arc::new(fs));
+        Self {
+            index,
+            path,
+            src: src.to_string(),
+        }
+    }
+
     fn single_file(src: &str) -> Self {
         let path = PathBuf::from("/ws/src/lib.rs");
         let index = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
@@ -2485,4 +2498,316 @@ fn test_leaf() {
     // Trait method declaration without default body has no outgoing calls.
     let trait_step_pos = find_pos_in(&f.src, "fn step(&self);", "step");
     assert!(super::outgoing_calls(&mut f.index, &f.path, trait_step_pos).is_empty());
+}
+
+#[test]
+fn cyclic_glob_imports_terminate_without_exponential_blowup() {
+    // 8 modules each glob-importing 3 others in a dense cycle (3^16 > 43M paths without memoization).
+    let mut src = String::from("pub mod target { pub fn real_fn() -> u32 { 42 } }\n");
+    for i in 0..8 {
+        let a = (i + 1) % 8;
+        let b = (i + 2) % 8;
+        let c = (i + 3) % 8;
+        src.push_str(&format!(
+            "pub mod m{i} {{\n    pub use super::m{a}::*;\n    pub use super::m{b}::*;\n    pub use super::m{c}::*;\n"
+        ));
+        if i == 7 {
+            src.push_str("    pub use super::target::*;\n");
+        }
+        src.push_str("}\n");
+    }
+    src.push_str(
+        r#"
+use m0::*;
+pub fn caller() {
+    let _x = nonexistent_symbol();
+    let _y = real_fn();
+}
+"#,
+    );
+
+    let mut f = TestFixture::single_file_isolated(&src);
+    let start = std::time::Instant::now();
+    // Missing symbol through dense cyclic globs must fail fast, not spin for 3^16 steps.
+    assert!(
+        super::definition(
+            &mut f.index,
+            &f.path,
+            find_pos_in(&f.src, "nonexistent_symbol()", "nonexistent_symbol"),
+        )
+        .is_empty()
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "cyclic glob lookup took too long: {:?}",
+        start.elapsed()
+    );
+
+    // Real symbol reachable through the same cyclic glob graph still resolves cleanly.
+    assert_eq!(
+        f.def_in("let _y = real_fn()", "real_fn"),
+        find_pos_in(&f.src, "pub fn real_fn", "real_fn")
+    );
+}
+
+#[test]
+fn cyclic_blanket_trait_impls_terminate_and_preserve_specificity() {
+    let mut f = TestFixture::single_file_isolated(
+        r#"
+pub struct Good;
+pub struct NoImpl;
+pub struct GoodHit { pub ok: u32 }
+pub struct FallbackHit { pub bad: u32 }
+pub struct Wrap<T>(pub T);
+pub struct Boxed<T>(pub T);
+
+pub trait A {
+    type Item;
+    fn a_item(&self) -> Self::Item;
+}
+
+pub trait B {
+    type Out;
+    fn b_out(&self) -> Self::Out;
+}
+
+pub trait C {
+    fn c_call(&self) -> u32;
+}
+
+// Mutually recursive and multi-blanket impls that would branch exponentially on failing lookups.
+impl<T: A> B for T {
+    type Out = T::Item;
+    fn b_out(&self) -> Self::Out { loop {} }
+}
+impl<T: B> A for T {
+    type Item = T::Out;
+    fn a_item(&self) -> Self::Item { loop {} }
+}
+impl<T: A> A for &T {
+    type Item = T::Item;
+    fn a_item(&self) -> Self::Item { loop {} }
+}
+impl<T: A> A for &mut T {
+    type Item = T::Item;
+    fn a_item(&self) -> Self::Item { loop {} }
+}
+impl<T: A> A for Wrap<T> {
+    type Item = T::Item;
+    fn a_item(&self) -> Self::Item { loop {} }
+}
+impl<T: B> A for Boxed<T> {
+    type Item = T::Out;
+    fn a_item(&self) -> Self::Item { loop {} }
+}
+impl<T: A> C for T where T::Item: C {
+    fn c_call(&self) -> u32 { 0 }
+}
+
+// Concrete impl declared AFTER all blanket impls must still win.
+impl A for Good {
+    type Item = GoodHit;
+    fn a_item(&self) -> Self::Item { GoodHit { ok: 1 } }
+}
+
+pub fn check(g: Wrap<&Good>, missing: NoImpl, wrapped_missing: Wrap<&Boxed<NoImpl>>) {
+    let hit = g.a_item();
+    let _v1 = hit.ok;
+    let via_b = g.b_out();
+    let _v2 = via_b.ok;
+    let _m1 = missing.a_item();
+    let _m2 = missing.c_call();
+    let _m3 = wrapped_missing.a_item();
+    let _m4 = wrapped_missing.b_out();
+}
+"#,
+    );
+
+    let start = std::time::Instant::now();
+    let full = Span {
+        start: Position { line: 0, col: 0 },
+        end: Position { line: 1000, col: 0 },
+    };
+    // Failing lookups on cyclic blanket impls must terminate quickly instead of spinning.
+    let _ = super::inlay_hints(&mut f.index, &f.path, full);
+    for (line, tok) in [
+        ("let _m1 = missing.a_item()", "a_item"),
+        ("let _m2 = missing.c_call()", "c_call"),
+        ("let _m3 = wrapped_missing.a_item()", "a_item"),
+        ("let _m4 = wrapped_missing.b_out()", "b_out"),
+    ] {
+        let _ = super::hover(&mut f.index, &f.path, find_pos_in(&f.src, line, tok));
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "cyclic blanket trait lookup took too long: {:?}",
+        start.elapsed()
+    );
+
+    // Concrete impl still wins over blanket impls declared before it, including through Wrap<&Good> and B.
+    let ok_def = find_pos_in(&f.src, "pub ok: u32", "ok");
+    assert_eq!(f.def_in("let _v1 = hit.ok", "ok"), ok_def);
+    assert_eq!(f.def_in("let _v2 = via_b.ok", "ok"), ok_def);
+}
+
+#[test]
+fn prop_random_trait_impl_graphs_terminate_and_ignore_order() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn range(&mut self, upper: usize) -> usize {
+            (self.next() as usize) % upper
+        }
+        fn shuffle<T>(&mut self, slice: &mut [T]) {
+            for i in (1..slice.len()).rev() {
+                let j = self.range(i + 1);
+                slice.swap(i, j);
+            }
+        }
+    }
+
+    let trait_names = ["Tr0", "Tr1", "Tr2"];
+    let mut rng = Rng(0x5EED_CAFE_1234_5678);
+    let total_start = std::time::Instant::now();
+
+    for case in 0..40 {
+        let num_traits = 2 + rng.range(2); // 2..=3 traits
+        let mut impls: Vec<String> = Vec::new();
+
+        // Always include one concrete impl for Tr0 so we can assert specificity + order independence.
+        impls.push(
+            "impl Tr0 for Concrete {\n    type Out = ConcreteHit;\n    fn get(&self) -> Self::Out { ConcreteHit }\n}"
+                .to_string(),
+        );
+
+        // Generate 6..=12 random generic/blanket/cyclic impls with optional recursive & assoc bounds.
+        let num_impls = 6 + rng.range(7);
+        for _ in 0..num_impls {
+            let tr = trait_names[rng.range(num_traits)];
+            let bound_tr = trait_names[rng.range(num_traits)];
+            let self_kind = rng.range(5);
+            let target = match self_kind {
+                0 => "T",
+                1 => "&T",
+                2 => "&mut T",
+                3 => "Wrap<T>",
+                _ => "Wrap<&T>",
+            };
+            let use_bound = rng.range(4) != 0;
+            let use_assoc_where = use_bound && rng.range(3) == 0;
+            let out_ty = match rng.range(3) {
+                0 if use_bound => "T::Out".to_string(),
+                1 => "WrapHit".to_string(),
+                _ => "BlanketHit".to_string(),
+            };
+            let generic = if use_bound {
+                format!("<T: {bound_tr}>")
+            } else {
+                "<T>".to_string()
+            };
+            let where_clause = if use_assoc_where {
+                let assoc_tr = trait_names[rng.range(num_traits)];
+                format!(" where T::Out: {assoc_tr}")
+            } else {
+                String::new()
+            };
+            impls.push(format!(
+                "impl{generic} {tr} for {target}{where_clause} {{\n    type Out = {out_ty};\n    fn get(&self) -> Self::Out {{ loop {{}} }}\n}}"
+            ));
+        }
+
+        let build_src = |ordered_impls: &[String]| -> String {
+            let mut src = String::from(
+                "pub struct Concrete;\npub struct Missing;\npub struct ConcreteHit;\npub struct WrapHit;\npub struct BlanketHit;\npub struct Wrap<T>(pub T);\n",
+            );
+            for tr in &trait_names[..num_traits] {
+                src.push_str(&format!(
+                    "pub trait {tr} {{\n    type Out;\n    fn get(&self) -> Self::Out;\n}}\n"
+                ));
+            }
+            for imp in ordered_impls {
+                src.push_str(imp);
+                src.push('\n');
+            }
+            src.push_str(
+                r#"
+pub fn probe(c: Concrete, w: Wrap<Concrete>, m: Missing, wm: Wrap<&Missing>) {
+    let c_out: <Concrete as Tr0>::Out = Tr0::get(&c);
+    let w_out = <Wrap<Concrete> as Tr0>::get(&w);
+    let m_out = <Missing as Tr0>::get(&m);
+    let wm_out = <Wrap<&Missing> as Tr0>::get(&wm);
+    let _ = (c_out, w_out, m_out, wm_out);
+}
+"#,
+            );
+            src
+        };
+
+        let mut order_a = impls.clone();
+        rng.shuffle(&mut order_a);
+        let mut order_b = impls;
+        rng.shuffle(&mut order_b);
+
+        let src_a = build_src(&order_a);
+        let src_b = build_src(&order_b);
+
+        let case_start = std::time::Instant::now();
+        let mut fa = TestFixture::single_file_isolated(&src_a);
+        let mut fb = TestFixture::single_file_isolated(&src_b);
+        let full = Span {
+            start: Position { line: 0, col: 0 },
+            end: Position { line: 1000, col: 0 },
+        };
+
+        // 1. Concrete impl always wins over every blanket/generic impl in both orderings.
+        let hover_a = super::hover(
+            &mut fa.index,
+            &fa.path,
+            find_pos_in(&fa.src, "let c_out:", "c_out"),
+        )
+        .map(|h| h.markdown)
+        .unwrap_or_default();
+        let hover_b = super::hover(
+            &mut fb.index,
+            &fb.path,
+            find_pos_in(&fb.src, "let c_out:", "c_out"),
+        )
+        .map(|h| h.markdown)
+        .unwrap_or_default();
+        assert!(
+            hover_a.contains("ConcreteHit") && hover_b.contains("ConcreteHit"),
+            "case {case}: concrete impl did not win.\nhover_a={hover_a:?}\nhover_b={hover_b:?}\nsrc_a:\n{src_a}"
+        );
+        assert_eq!(
+            hover_a, hover_b,
+            "case {case}: Concrete hover depended on impl order.\nsrc_a:\n{src_a}\nsrc_b:\n{src_b}"
+        );
+
+        // 2. Failing lookups and inlay hints terminate rapidly without panicking.
+        let _ = super::inlay_hints(&mut fa.index, &fa.path, full);
+        let _ = super::inlay_hints(&mut fb.index, &fb.path, full);
+        let _ = super::hover(
+            &mut fa.index,
+            &fa.path,
+            find_pos_in(&fa.src, "let wm_out =", "wm_out"),
+        );
+        assert!(
+            case_start.elapsed() < std::time::Duration::from_secs(2),
+            "case {case}: random trait graph took too long ({:?}):\n{src_a}",
+            case_start.elapsed()
+        );
+    }
+
+    assert!(
+        total_start.elapsed() < std::time::Duration::from_secs(10),
+        "40 random trait graphs took too long: {:?}",
+        total_start.elapsed()
+    );
 }
