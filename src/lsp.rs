@@ -47,6 +47,7 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         "workspaceSymbolProvider": true,
         "hoverProvider": true,
         "inlayHintProvider": true,
+        "callHierarchyProvider": true,
         "renameProvider": { "prepareProvider": true },
     }))?;
     if let Some(opts) = init.get("initializationOptions") {
@@ -297,6 +298,45 @@ fn handle_request(index: &mut WorkspaceIndex, config: &ServerConfig, req: Reques
                     c.span.map(range_json),
                 )
             })),
+        "textDocument/prepareCallHierarchy" => {
+            let items: Vec<_> = request_file_position(&p)
+                .map(|(path, pos)| query::prepare_call_hierarchy(index, &path, pos))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(call_hierarchy_item_json)
+                .collect();
+            Ok(if items.is_empty() {
+                Value::Null
+            } else {
+                Value::Array(items)
+            })
+        }
+        "callHierarchy/incomingCalls" => Ok(Value::Array(
+            call_hierarchy_item_position(&p)
+                .map(|(path, pos)| query::incoming_calls(index, &path, pos, config.exclude_tests))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|call| {
+                    Some(json!({
+                        "from": call_hierarchy_item_json(call.from)?,
+                        "fromRanges": call.from_ranges.into_iter().map(range_json).collect::<Vec<_>>(),
+                    }))
+                })
+                .collect(),
+        )),
+        "callHierarchy/outgoingCalls" => Ok(Value::Array(
+            call_hierarchy_item_position(&p)
+                .map(|(path, pos)| query::outgoing_calls(index, &path, pos))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|call| {
+                    Some(json!({
+                        "to": call_hierarchy_item_json(call.to)?,
+                        "fromRanges": call.from_ranges.into_iter().map(range_json).collect::<Vec<_>>(),
+                    }))
+                })
+                .collect(),
+        )),
         "textDocument/inlayHint" => Ok(Value::Array(
             request_file_path(&p)
                 .zip(p.get("range").and_then(|r| {
@@ -445,7 +485,25 @@ fn symbol_kind(kind: DefKind) -> u32 {
 }
 
 fn request_file_path(p: &Value) -> Option<PathBuf> {
-    uri_to_path(p.pointer("/textDocument/uri")?.as_str()?)
+    ["/textDocument/uri", "/item/uri"]
+        .into_iter()
+        .find_map(|ptr| uri_to_path(p.pointer(ptr)?.as_str()?))
+}
+fn call_hierarchy_item_position(p: &Value) -> Option<(PathBuf, Position)> {
+    Some((
+        uri_to_path(p.pointer("/item/uri")?.as_str()?)?,
+        parse_position(p.pointer("/item/selectionRange/start")?)?,
+    ))
+}
+fn call_hierarchy_item_json(item: query::CallHierarchyItem) -> Option<Value> {
+    let base = json!({
+        "name": item.name,
+        "kind": symbol_kind(item.kind),
+        "uri": path_to_uri(&item.path)?,
+        "range": range_json(item.span),
+        "selectionRange": range_json(item.selection_span),
+    });
+    Some(insert_if_some(base, "detail", item.detail.map(Into::into)))
 }
 fn parse_position(v: &Value) -> Option<Position> {
     Some(Position {

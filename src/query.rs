@@ -44,6 +44,28 @@ pub struct InlayHint {
     pub padding_left: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallHierarchyItem {
+    pub name: String,
+    pub kind: DefKind,
+    pub detail: Option<String>,
+    pub path: PathBuf,
+    pub span: Span,
+    pub selection_span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallHierarchyIncomingCall {
+    pub from: CallHierarchyItem,
+    pub from_ranges: Vec<Span>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallHierarchyOutgoingCall {
+    pub to: CallHierarchyItem,
+    pub from_ranges: Vec<Span>,
+}
+
 type BodyTypeCache = FxHashMap<TextRange, Option<BodyTypes>>;
 
 fn load_file(
@@ -1429,6 +1451,268 @@ fn format_inlay_type(index: &WorkspaceIndex, ty: &Type) -> Option<String> {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s,
     })
+}
+
+fn is_callable_kind(kind: DefKind) -> bool {
+    matches!(kind, DefKind::Function | DefKind::Method | DefKind::Macro)
+}
+
+fn call_hierarchy_item(index: &WorkspaceIndex, dref: DefRef) -> CallHierarchyItem {
+    let def = index.get_def(dref);
+    let path = index.get_file(dref.file_id).path.clone();
+    let span = index.file_text(&path).map_or(def.name_span, |src| {
+        LineIndex::new(&src).span(&src, def.range)
+    });
+    let detail = match (index.def_container(dref), index.def_trait_name(dref)) {
+        (Some(c), Some(t)) => Some(format!("<{c} as {t}>")),
+        (Some(c), None) => Some(c),
+        (None, Some(t)) => Some(format!("impl {t}")),
+        (None, None) => None,
+    };
+    CallHierarchyItem {
+        name: def.name.to_string(),
+        kind: def.kind,
+        detail,
+        path,
+        span,
+        selection_span: def.name_span,
+    }
+}
+
+fn callable_defs_at(index: &mut WorkspaceIndex, path: &Path, pos: Position) -> Vec<DefRef> {
+    if let Some((_, _, _, _, CursorTarget::Items { items, .. })) =
+        resolve_cursor_at(index, path, pos)
+    {
+        let mut defs = Vec::new();
+        for item in items {
+            if let Some(dref) = item.as_def()
+                && is_callable_kind(index.get_def(dref).kind)
+                && !defs.contains(&dref)
+            {
+                defs.push(dref);
+            }
+        }
+        if !defs.is_empty() {
+            return defs;
+        }
+    }
+    let Some((src, fid, sf, li)) = load_file(index, path) else {
+        return Vec::new();
+    };
+    let Some(off) = li.byte_offset(&src, pos) else {
+        return Vec::new();
+    };
+    let tok = sf
+        .syntax()
+        .token_at_offset(TextSize::from(off))
+        .right_biased();
+    let Some(fn_node) = tok.and_then(|t| t.parent_ancestors().find_map(ast::Fn::cast)) else {
+        return Vec::new();
+    };
+    index
+        .def_at_range(fid, fn_node.syntax().text_range(), None)
+        .into_iter()
+        .collect()
+}
+
+pub fn prepare_call_hierarchy(
+    index: &mut WorkspaceIndex,
+    path: &Path,
+    pos: Position,
+) -> Vec<CallHierarchyItem> {
+    callable_defs_at(index, path, pos)
+        .into_iter()
+        .map(|dref| call_hierarchy_item(index, dref))
+        .collect()
+}
+
+pub fn incoming_calls(
+    index: &mut WorkspaceIndex,
+    path: &Path,
+    pos: Position,
+    exclude_tests: bool,
+) -> Vec<CallHierarchyIncomingCall> {
+    let refs = references(
+        index,
+        path,
+        pos,
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests,
+        },
+    );
+    let mut file_cache: FxHashMap<PathBuf, Option<(String, FileId, SourceFile, LineIndex)>> =
+        FxHashMap::default();
+    let mut grouped: Vec<(DefRef, Vec<Span>)> = Vec::new();
+    let mut pos_by_caller: FxHashMap<DefRef, usize> = FxHashMap::default();
+
+    for loc in refs {
+        let loaded = file_cache
+            .entry(loc.path.clone())
+            .or_insert_with(|| load_file(index, &loc.path));
+        let Some((src, fid, sf, li)) = loaded.as_ref() else {
+            continue;
+        };
+        let Some(off) = li.byte_offset(src, loc.span.start) else {
+            continue;
+        };
+        let Some(tok) = identifier_token_at(sf.syntax(), off) else {
+            continue;
+        };
+        if tok
+            .parent_ancestors()
+            .any(|a| a.kind() == SyntaxKind::USE_TREE)
+        {
+            continue;
+        }
+        let Some(fn_node) = tok.parent_ancestors().find_map(ast::Fn::cast) else {
+            continue;
+        };
+        if !fn_node
+            .body()
+            .is_some_and(|b| b.syntax().text_range().contains_range(tok.text_range()))
+        {
+            continue;
+        }
+        let Some(caller_def) = index.def_at_range(*fid, fn_node.syntax().text_range(), None) else {
+            continue;
+        };
+        let idx = *pos_by_caller.entry(caller_def).or_insert_with(|| {
+            grouped.push((caller_def, Vec::new()));
+            grouped.len() - 1
+        });
+        let ranges = &mut grouped[idx].1;
+        if !ranges.contains(&loc.span) {
+            ranges.push(loc.span);
+        }
+    }
+
+    grouped
+        .into_iter()
+        .map(|(caller_def, mut from_ranges)| {
+            from_ranges.sort_by_key(|s| s.start);
+            CallHierarchyIncomingCall {
+                from: call_hierarchy_item(index, caller_def),
+                from_ranges,
+            }
+        })
+        .collect()
+}
+
+pub fn outgoing_calls(
+    index: &mut WorkspaceIndex,
+    path: &Path,
+    pos: Position,
+) -> Vec<CallHierarchyOutgoingCall> {
+    let Some(&dref) = callable_defs_at(index, path, pos).first() else {
+        return Vec::new();
+    };
+    let fid = dref.file_id;
+    let fpath = index.get_file(fid).path.clone();
+    let Some(src) = index.file_text(&fpath) else {
+        return Vec::new();
+    };
+    let sf = index.file_syntax_with_text(fid, &src);
+    let li = LineIndex::new(&src);
+    let def_range = index.get_def(dref).range;
+    let Some(fn_node) = sf
+        .syntax()
+        .covering_element(def_range)
+        .ancestors()
+        .find_map(ast::Fn::cast)
+    else {
+        return Vec::new();
+    };
+    let Some(body) = fn_node.body() else {
+        return Vec::new();
+    };
+
+    let mut body_cache = BodyTypeCache::default();
+    let mut grouped: Vec<(DefRef, Vec<Span>)> = Vec::new();
+    let mut pos_by_callee: FxHashMap<DefRef, usize> = FxHashMap::default();
+    let mut record = |callee: DefRef, range: TextRange| {
+        let span = li.span(&src, range);
+        let idx = *pos_by_callee.entry(callee).or_insert_with(|| {
+            grouped.push((callee, Vec::new()));
+            grouped.len() - 1
+        });
+        let ranges = &mut grouped[idx].1;
+        if !ranges.contains(&span) {
+            ranges.push(span);
+        }
+    };
+
+    let mut walk = body.syntax().preorder();
+    while let Some(event) = walk.next() {
+        let WalkEvent::Enter(node) = event else {
+            continue;
+        };
+        if node.kind() != SyntaxKind::MACRO_CALL && ast::Item::can_cast(node.kind()) {
+            walk.skip_subtree();
+            continue;
+        }
+        let tok = match node.kind() {
+            SyntaxKind::METHOD_CALL_EXPR => {
+                ast::MethodCallExpr::cast(node.clone()).and_then(|mc| mc.name_ref()?.ident_token())
+            }
+            SyntaxKind::PATH_EXPR => ast::PathExpr::cast(node.clone())
+                .and_then(|pe| pe.path()?.segment()?.name_ref()?.ident_token()),
+            SyntaxKind::MACRO_CALL => {
+                if let Some(mc) = ast::MacroCall::cast(node.clone()) {
+                    if let Some(tt) = mc.token_tree()
+                        && let Some(infer) = infer_body_cached(index, fid, &node, &mut body_cache)
+                    {
+                        let tt_range = tt.syntax().text_range();
+                        let mut nested: Vec<_> = infer
+                            .resolutions
+                            .iter()
+                            .filter_map(|(&r, item)| {
+                                let callee = item.as_def()?;
+                                (tt_range.contains_range(r)
+                                    && is_callable_kind(index.get_def(callee).kind))
+                                .then_some((r, callee))
+                            })
+                            .collect();
+                        nested.sort_by_key(|(r, _)| r.start());
+                        for (r, callee) in nested {
+                            record(callee, r);
+                        }
+                    }
+                    mc.path()
+                        .and_then(|p| p.segment()?.name_ref()?.ident_token())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(tok) = tok else {
+            continue;
+        };
+        if let Some(CursorTarget::Items { items, .. }) =
+            resolve_cursor(index, fid, &tok, &mut body_cache)
+        {
+            for item in items {
+                if let Some(callee) = item.as_def()
+                    && is_callable_kind(index.get_def(callee).kind)
+                {
+                    record(callee, tok.text_range());
+                    break;
+                }
+            }
+        }
+    }
+
+    grouped
+        .into_iter()
+        .map(|(callee, mut from_ranges)| {
+            from_ranges.sort_by_key(|s| s.start);
+            CallHierarchyOutgoingCall {
+                to: call_hierarchy_item(index, callee),
+                from_ranges,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -2312,3 +2312,177 @@ pub fn demo(s: Store, b: Bucket) {
     );
     assert!(f.hover_in("let p = first_item", "p").contains("Payload"));
 }
+
+#[test]
+fn call_hierarchy_prepare_incoming_and_outgoing() {
+    let mut f = TestFixture::single_file(
+        r#"
+macro_rules! wrap_call {
+    ($e:expr) => { $e };
+}
+
+pub struct Worker;
+
+pub trait Runner {
+    fn step(&self);
+}
+
+impl Worker {
+    pub fn run(&self) {
+        self.step();
+    }
+}
+
+impl Runner for Worker {
+    fn step(&self) {
+        leaf();
+    }
+}
+
+pub fn leaf() -> u32 {
+    1
+}
+
+pub fn apply(cb: fn() -> u32) -> u32 {
+    cb()
+}
+
+pub fn caller_multi(w: &Worker) -> u32 {
+    use crate::leaf as renamed_leaf;
+    let a = leaf();
+    let b = renamed_leaf();
+    let c = apply(leaf);
+    let d = wrap_call!(leaf());
+    w.run();
+    a + b + c + d
+}
+
+pub fn generic_runner<R: Runner>(r: &R) {
+    r.step();
+}
+
+pub fn outer_with_nested() {
+    fn inner() {
+        leaf();
+    }
+    inner();
+}
+
+pub fn recurse(n: u32) -> u32 {
+    if n == 0 { 0 } else { recurse(n - 1) }
+}
+
+#[test]
+fn test_leaf() {
+    leaf();
+}
+"#,
+    );
+
+    // 1. prepareCallHierarchy on definition, call site, non-callable, and body fallback
+    let prep_leaf = super::prepare_call_hierarchy(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "pub fn leaf", "leaf"),
+    );
+    assert_eq!(prep_leaf.len(), 1);
+    assert_eq!(prep_leaf[0].name, "leaf");
+    assert_eq!(prep_leaf[0].kind, crate::parse::DefKind::Function);
+
+    let prep_from_call = super::prepare_call_hierarchy(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "let a = leaf()", "leaf"),
+    );
+    assert_eq!(prep_from_call, prep_leaf);
+
+    let prep_step = super::prepare_call_hierarchy(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "fn step(&self) {", "step"),
+    );
+    assert_eq!(prep_step.len(), 1);
+    assert_eq!(prep_step[0].detail.as_deref(), Some("<Worker as Runner>"));
+
+    // Non-callable top-level struct produces no call hierarchy item.
+    assert!(
+        super::prepare_call_hierarchy(
+            &mut f.index,
+            &f.path,
+            find_pos_in(&f.src, "pub struct Worker", "Worker"),
+        )
+        .is_empty()
+    );
+
+    // Non-callable local inside a function falls back to the enclosing function.
+    let prep_fallback = super::prepare_call_hierarchy(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "let a = leaf()", "a"),
+    );
+    assert_eq!(prep_fallback.len(), 1);
+    assert_eq!(prep_fallback[0].name, "caller_multi");
+
+    // 2. incomingCalls for `leaf` (exclude_tests = true):
+    //    - `step` (1 call), `caller_multi` (4 calls: leaf(), renamed_leaf(), apply(leaf), wrap_call!(leaf()),
+    //      NOT counting `use crate::leaf as renamed_leaf`), `inner` (1 call, NOT attributed to outer_with_nested).
+    let leaf_pos = prep_leaf[0].selection_span.start;
+    let inc_no_tests = super::incoming_calls(&mut f.index, &f.path, leaf_pos, true);
+    let inc_summary: Vec<(&str, usize)> = inc_no_tests
+        .iter()
+        .map(|c| (c.from.name.as_str(), c.from_ranges.len()))
+        .collect();
+    assert_eq!(
+        inc_summary,
+        vec![("step", 1), ("caller_multi", 4), ("inner", 1)],
+        "unexpected incoming calls without tests: {inc_summary:?}"
+    );
+
+    // Including tests adds `test_leaf`.
+    let inc_with_tests = super::incoming_calls(&mut f.index, &f.path, leaf_pos, false);
+    assert!(inc_with_tests.iter().any(|c| c.from.name == "test_leaf"));
+
+    // Trait / impl method incomingCalls finds both concrete (`Worker::run`) and generic (`generic_runner`).
+    let step_inc = super::incoming_calls(
+        &mut f.index,
+        &f.path,
+        prep_step[0].selection_span.start,
+        true,
+    );
+    let step_callers: Vec<&str> = step_inc.iter().map(|c| c.from.name.as_str()).collect();
+    assert_eq!(step_callers, vec!["run", "generic_runner"]);
+
+    // Self-recursive function appears as its own incoming and outgoing caller.
+    let recurse_pos = find_pos_in(&f.src, "pub fn recurse", "recurse");
+    let rec_in = super::incoming_calls(&mut f.index, &f.path, recurse_pos, true);
+    assert_eq!(rec_in.len(), 1);
+    assert_eq!(rec_in[0].from.name, "recurse");
+    assert_eq!(rec_in[0].from_ranges.len(), 1);
+    let rec_out = super::outgoing_calls(&mut f.index, &f.path, recurse_pos);
+    assert_eq!(rec_out.len(), 1);
+    assert_eq!(rec_out[0].to.name, "recurse");
+
+    // 3. outgoingCalls for `caller_multi`:
+    //    `leaf` (4 call sites incl. alias, callback, macro arg), `apply` (1), `wrap_call` (1), `run` (1).
+    let caller_pos = find_pos_in(&f.src, "pub fn caller_multi", "caller_multi");
+    let out = super::outgoing_calls(&mut f.index, &f.path, caller_pos);
+    let out_summary: Vec<(&str, usize)> = out
+        .iter()
+        .map(|c| (c.to.name.as_str(), c.from_ranges.len()))
+        .collect();
+    assert_eq!(
+        out_summary,
+        vec![("leaf", 4), ("apply", 1), ("wrap_call", 1), ("run", 1)],
+        "unexpected outgoing calls: {out_summary:?}"
+    );
+
+    // Nested `fn inner` calls do not leak into `outer_with_nested`'s outgoing calls.
+    let outer_pos = find_pos_in(&f.src, "pub fn outer_with_nested", "outer_with_nested");
+    let outer_out = super::outgoing_calls(&mut f.index, &f.path, outer_pos);
+    let outer_callees: Vec<&str> = outer_out.iter().map(|c| c.to.name.as_str()).collect();
+    assert_eq!(outer_callees, vec!["inner"]);
+
+    // Trait method declaration without default body has no outgoing calls.
+    let trait_step_pos = find_pos_in(&f.src, "fn step(&self);", "step");
+    assert!(super::outgoing_calls(&mut f.index, &f.path, trait_step_pos).is_empty());
+}

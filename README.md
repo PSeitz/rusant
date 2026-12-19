@@ -37,6 +37,7 @@ Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) on Apple M4 Max
 - `textDocument/rename` and `textDocument/prepareRename`
 - `textDocument/hover` (`K`)
 - `textDocument/inlayHint` (inferred binding, closure parameter, and method-chain types)
+- `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, and `callHierarchy/outgoingCalls`
 - `textDocument/documentSymbol`
 - `workspace/symbol`
 
