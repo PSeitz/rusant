@@ -2985,302 +2985,580 @@ pub fn via_glob(r: &Ring) -> usize {
     );
 }
 
-#[test]
-fn prop_all_queries_never_panic_on_generated_and_truncated_syntax() {
-    use crate::query::{incoming_calls, outgoing_calls, prepare_call_hierarchy};
-    use ra_ap_syntax::{AstNode, SyntaxKind};
+/// Minimal deterministic PRNG for reproducible property tests.
+struct PropRng(u64);
 
-    let mut rng: u64 = 0x5EED_CAFE_1234_9876;
-    let mut next_u64 = || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng
-    };
+impl PropRng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+    fn coin(&mut self, num: usize, den: usize) -> bool {
+        self.usize(den) < num
+    }
+    fn pick<'a, T>(&mut self, slice: &'a [T]) -> &'a T {
+        &slice[self.usize(slice.len())]
+    }
+}
 
-    let expr_pool = [
-        "<S as Tr>::item(&s)",
-        "<T as Sub>::item(t)",
-        "<<S as Tr>::Assoc as Tr>::item(&s)",
-        "::crate::S::new()",
-        "::core::option::Option::<S>::Some(s)",
-        "Self::Assoc::new()",
-        "S::<u32>::new()",
-        "r#type(&s)",
-        "foo!(\"é\", s)",
-        "vec![s, S::new()]",
-        "(|x: &S| x.len())(&s)",
-        "match s { S { count } => count }",
-    ];
-    let use_pool = [
-        "use ::crate::{self, S as SAlias, Tr as TrAlias};",
-        "use crate::*;",
-        "use self::sub::r#match;",
-    ];
-    let broken_pool = [
-        "fn broken_ufcs<T: Tr>() { let _ = <T as Tr>::item; let _ = <T as >::; }",
-        "fn broken_macro() { let _ = foo!(\"é",
-        "fn broken_path() { let _ = ::; let _ = ::a::; }",
-        "fn broken_alias() { type L = S; let _ = L::new(",
-    ];
+/// Compositional random multi-file Rust workspace generator for general LSP property tests.
+/// Produces arbitrary combinations of modules, `use` trees/globs/aliases, structs/enums/type aliases,
+/// traits/supertraits/impls/`Deref`, and recursive expressions/statements.
+fn gen_random_workspace(rng: &mut PropRng, n_mods: usize) -> Vec<(PathBuf, String)> {
+    const TYPE_NAMES: &[&str] = &["Alpha", "Beta", "Gamma", "Delta"];
+    const TRAIT_NAMES: &[&str] = &["TraitA", "TraitB", "TraitC"];
+    const METHOD_NAMES: &[&str] = &["new", "len", "get", "work", "into_inner"];
+    const FIELD_NAMES: &[&str] = &["val", "inner", "count", "item"];
 
-    let start = std::time::Instant::now();
-    for seed in 0..30usize {
-        let mut src = String::from(
-            "pub mod sub { pub fn r#match() {} }\n\
-             pub trait Tr { type Assoc; fn item(&self) -> usize; }\n\
-             pub trait Sub: Tr {}\n\
-             pub struct S { pub count: usize }\n\
-             impl S { pub fn new() -> Self { Self { count: 0 } } pub fn len(&self) -> usize { self.count } }\n\
-             impl Tr for S { type Assoc = S; fn item(&self) -> usize { self.count } }\n\
-             impl Sub for S {}\n\
-             pub fn r#type(s: &S) -> usize { s.count }\n",
-        );
-        src.push_str(use_pool[(next_u64() as usize) % use_pool.len()]);
-        src.push('\n');
-        src.push_str("pub fn driver<T: Sub>(t: &T) {\n    let s = S::new();\n");
-        let n_exprs = 3 + ((next_u64() as usize) % 4);
-        for _ in 0..n_exprs {
-            src.push_str("    let _ = ");
-            src.push_str(expr_pool[(next_u64() as usize) % expr_pool.len()]);
-            src.push_str(";\n");
-        }
-        src.push_str("}\n");
-        if seed % 2 == 0 {
-            src.push_str(broken_pool[(next_u64() as usize) % broken_pool.len()]);
-            src.push('\n');
-        }
-        // Randomly truncate a subset of cases on a valid UTF-8 boundary to simulate mid-edit buffers.
-        if seed % 3 == 2 {
-            let mut cut = (src.len() / 2) + ((next_u64() as usize) % (src.len() / 2).max(1));
-            while cut > 0 && !src.is_char_boundary(cut) {
-                cut -= 1;
+    let mut files = Vec::with_capacity(n_mods + 1);
+    let mut lib_src = String::new();
+    for m in 0..n_mods {
+        lib_src.push_str(&format!("pub mod m{m};\n"));
+    }
+
+    // Track items declared in earlier modules so later modules can import, wrap, alias, or call them.
+    struct DeclType {
+        mod_idx: usize,
+        name: String,
+        assoc_methods: Vec<String>,
+    }
+    struct DeclTrait {
+        mod_idx: usize,
+        name: String,
+        methods: Vec<String>,
+    }
+    struct DeclFn {
+        mod_idx: usize,
+        name: String,
+    }
+
+    let mut types: Vec<DeclType> = Vec::new();
+    let mut traits: Vec<DeclTrait> = Vec::new();
+    let mut fns: Vec<DeclFn> = Vec::new();
+
+    fn gen_expr(
+        rng: &mut PropRng,
+        depth: usize,
+        locals: &[String],
+        types: &[DeclType],
+        traits: &[DeclTrait],
+        fns: &[DeclFn],
+    ) -> String {
+        if depth == 0 {
+            if !locals.is_empty() && rng.coin(2, 3) {
+                return rng.pick(locals).clone();
             }
-            src.truncate(cut);
-        }
-
-        let mut tf = TestFixture::single_file_isolated(&src);
-        let lib_p = tf.path.clone();
-        let idx = &mut tf.index;
-        let sf = crate::parse::parse_source_file(&src);
-        let li = crate::parse::LineIndex::new(&src);
-
-        // Always run file-wide inlay hints.
-        let full_span = li.span(&src, sf.syntax().text_range());
-        let _ = inlay_hints(idx, &lib_p, full_span);
-
-        // Sweep every identifier / `Self` / `self` token through all cursor-based LSP queries.
-        let mut positions: Vec<Position> = sf
-            .syntax()
-            .descendants_with_tokens()
-            .filter_map(|el| el.into_token())
-            .filter(|t| {
-                matches!(
-                    t.kind(),
-                    SyntaxKind::IDENT | SyntaxKind::SELF_TYPE_KW | SyntaxKind::SELF_KW
-                )
-            })
-            .map(|t| li.position(&src, u32::from(t.text_range().start())))
-            .collect();
-        positions.dedup();
-
-        for (i, pos) in positions.into_iter().enumerate() {
-            let _ = definition(idx, &lib_p, pos);
-            let _ = hover(idx, &lib_p, pos);
-            // Sample heavier cross-file queries deterministically so 30 seeds finish quickly.
-            if (i + seed) % 5 == 0 {
-                let _ = references(
-                    idx,
-                    &lib_p,
-                    pos,
-                    ReferenceOptions {
-                        include_declaration: true,
-                        exclude_tests: true,
-                    },
-                );
-                let _ = rename(idx, &lib_p, pos, "renamed_ident");
-                for item in prepare_call_hierarchy(idx, &lib_p, pos) {
-                    let _ = incoming_calls(idx, &item.path, item.selection_span.start, true);
-                    let _ = outgoing_calls(idx, &item.path, item.selection_span.start);
+            if !types.is_empty() && rng.coin(1, 2) {
+                let t = rng.pick(types);
+                if let Some(m) = t.assoc_methods.first() {
+                    return if rng.coin(1, 4) {
+                        format!("::crate::m{}::{}::{m}()", t.mod_idx, t.name)
+                    } else {
+                        format!("{}::{m}()", t.name)
+                    };
                 }
             }
+            if !fns.is_empty() && rng.coin(1, 2) {
+                let f = rng.pick(fns);
+                return format!("{}()", f.name);
+            }
+            return format!("{}usize", rng.usize(10));
+        }
+        match rng.usize(10) {
+            0 if !locals.is_empty() => {
+                let recv = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                let m = *rng.pick(METHOD_NAMES);
+                format!("({recv}).{m}()")
+            }
+            1 if !locals.is_empty() => {
+                let recv = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                let f = *rng.pick(FIELD_NAMES);
+                format!("({recv}).{f}")
+            }
+            2 if !types.is_empty() && !traits.is_empty() => {
+                let t = rng.pick(types);
+                let tr = rng.pick(traits);
+                let m = tr.methods.first().map_or("work", String::as_str);
+                let arg = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                format!("<{} as {}>::{m}(&{arg})", t.name, tr.name)
+            }
+            3 => {
+                let cond = rng.coin(1, 2);
+                let a = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                let b = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                format!("if {cond} {{ {a} }} else {{ {b} }}")
+            }
+            4 => {
+                let body = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                let arg = gen_expr(rng, 0, locals, types, traits, fns);
+                format!("(|x| {{ let _ = x; {body} }})({arg})")
+            }
+            5 => {
+                let scrut = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                let arm = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                format!("match {scrut} {{ _ => {arm} }}")
+            }
+            6 => {
+                let inner = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                format!("vec![{inner}]")
+            }
+            7 => {
+                let inner = gen_expr(rng, depth - 1, locals, types, traits, fns);
+                format!("{{ let tmp = {inner}; tmp }}")
+            }
+            8 if !types.is_empty() => {
+                let t = rng.pick(types);
+                let m = *rng.pick(METHOD_NAMES);
+                format!("{}::<usize>::{m}()", t.name)
+            }
+            _ => gen_expr(rng, 0, locals, types, traits, fns),
         }
     }
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(15),
-        "30 fuzzed syntax files took too long: {:?}",
-        start.elapsed()
-    );
+
+    for m in 0..n_mods {
+        let mut src = String::new();
+        // Random imports from earlier modules (direct, aliased, glob, leading `::`, nested).
+        for prev in 0..m {
+            match rng.usize(5) {
+                0 => src.push_str(&format!("use crate::m{prev}::*;\n")),
+                1 => src.push_str(&format!("use super::m{prev}::*;\n")),
+                2 => {
+                    if let Some(t) = types.iter().find(|t| t.mod_idx == prev) {
+                        if rng.coin(1, 2) {
+                            src.push_str(&format!(
+                                "use crate::m{prev}::{} as Alias_{m}_{prev};\n",
+                                t.name
+                            ));
+                        } else {
+                            src.push_str(&format!("use ::crate::m{prev}::{{{}}};\n", t.name));
+                        }
+                    }
+                }
+                3 => {
+                    if let Some(f) = fns.iter().find(|f| f.mod_idx == prev) {
+                        src.push_str(&format!("use crate::m{prev}::{};\n", f.name));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Optionally declare a trait (possibly with a supertrait from an earlier module).
+        if rng.coin(1, 2) {
+            let tr_name = format!("{}_{m}", rng.pick(TRAIT_NAMES));
+            let super_clause = if !traits.is_empty() && rng.coin(1, 2) {
+                let base = rng.pick(&traits);
+                format!(": crate::m{}::{}", base.mod_idx, base.name)
+            } else {
+                String::new()
+            };
+            let mname = (*rng.pick(METHOD_NAMES)).to_string();
+            let ret_ty = if !types.is_empty() && rng.coin(1, 3) {
+                let t = rng.pick(&types);
+                format!("crate::m{}::{}", t.mod_idx, t.name)
+            } else {
+                "usize".to_string()
+            };
+            src.push_str(&format!(
+                "pub trait {tr_name}{super_clause} {{\n    type Assoc;\n    fn {mname}(&self) -> {ret_ty};\n}}\n"
+            ));
+            traits.push(DeclTrait {
+                mod_idx: m,
+                name: tr_name,
+                methods: vec![mname],
+            });
+        }
+
+        // Declare a struct (record or tuple) with fields possibly referencing earlier types.
+        let ty_name = format!("{}_{m}", rng.pick(TYPE_NAMES));
+        let is_tuple = rng.coin(1, 3);
+        let field_name = (*rng.pick(FIELD_NAMES)).to_string();
+        let field_ty = if !types.is_empty() && rng.coin(1, 2) {
+            let t = rng.pick(&types);
+            format!("crate::m{}::{}", t.mod_idx, t.name)
+        } else {
+            "usize".to_string()
+        };
+        if is_tuple {
+            src.push_str(&format!("pub struct {ty_name}(pub {field_ty});\n"));
+        } else {
+            src.push_str(&format!(
+                "pub struct {ty_name} {{ pub {field_name}: {field_ty}, pub extra: usize }}\n"
+            ));
+        }
+
+        // Inherent impl with `new` + a `&self` method.
+        let self_m = (*rng.pick(&METHOD_NAMES[1..])).to_string();
+        let init_val = if field_ty == "usize" {
+            "0usize".to_string()
+        } else {
+            format!("{field_ty}::new()")
+        };
+        let ctor_body = if is_tuple {
+            format!("Self({init_val})")
+        } else {
+            format!("Self {{ {field_name}: {init_val}, extra: 1 }}")
+        };
+        let self_body = if is_tuple { "0" } else { "self.extra" };
+        src.push_str(&format!(
+            "impl {ty_name} {{\n    pub fn new() -> Self {{ {ctor_body} }}\n    pub fn {self_m}(&self) -> usize {{ {self_body} }}\n}}\n"
+        ));
+
+        // Optionally impl `Deref` to an earlier type.
+        if !types.is_empty() && !is_tuple && field_ty != "usize" && rng.coin(1, 3) {
+            src.push_str(&format!(
+                "impl std::ops::Deref for {ty_name} {{\n    type Target = {field_ty};\n    fn deref(&self) -> &Self::Target {{ &self.{field_name} }}\n}}\n"
+            ));
+        }
+
+        // Optionally impl an existing trait for this struct.
+        if !traits.is_empty() && rng.coin(2, 3) {
+            let tr = rng.pick(&traits);
+            let tr_m = &tr.methods[0];
+            src.push_str(&format!(
+                "impl crate::m{}::{} for {ty_name} {{\n    type Assoc = Self;\n    fn {tr_m}(&self) -> usize {{ 1 }}\n}}\n",
+                tr.mod_idx, tr.name
+            ));
+        }
+
+        // Optionally declare a pub or private type alias to an earlier type.
+        if !types.is_empty() && rng.coin(1, 2) {
+            let t = rng.pick(&types);
+            let vis = if rng.coin(1, 2) { "pub " } else { "" };
+            src.push_str(&format!(
+                "{vis}type TyAlias_{m} = crate::m{}::{};\n",
+                t.mod_idx, t.name
+            ));
+        }
+
+        // Declare a producer function returning this or an earlier type, plus a driver with recursive exprs.
+        let prod_fn = format!("make_{m}");
+        let ret_t = if !types.is_empty() && rng.coin(1, 2) {
+            let t = rng.pick(&types);
+            format!("crate::m{}::{}", t.mod_idx, t.name)
+        } else {
+            ty_name.clone()
+        };
+        src.push_str(&format!(
+            "pub fn {prod_fn}() -> {ret_t} {{ {ret_t}::new() }}\n"
+        ));
+        fns.push(DeclFn {
+            mod_idx: m,
+            name: prod_fn,
+        });
+
+        let mut locals = vec!["v0".to_string(), "v1".to_string()];
+        src.push_str(&format!(
+            "pub fn driver_{m}(v0: {ty_name}) -> usize {{\n    let v1 = {ret_t}::new();\n"
+        ));
+        if rng.coin(1, 3) {
+            src.push_str(&format!(
+                "    type LocalAlias = {ty_name};\n    let _ = LocalAlias::new();\n"
+            ));
+        }
+        let n_stmts = 2 + rng.usize(4);
+        for s_idx in 0..n_stmts {
+            let expr = gen_expr(rng, 2, &locals, &types, &traits, &fns);
+            let bind = format!("x{s_idx}");
+            src.push_str(&format!("    let {bind} = {expr};\n"));
+            locals.push(bind);
+        }
+        src.push_str(&format!("    let _ = v0.{self_m}();\n    0\n}}\n"));
+
+        types.push(DeclType {
+            mod_idx: m,
+            name: ty_name,
+            assoc_methods: vec!["new".to_string()],
+        });
+
+        files.push((PathBuf::from(format!("/ws/src/m{m}.rs")), src));
+    }
+
+    files.insert(0, (PathBuf::from("/ws/src/lib.rs"), lib_src));
+    files
+}
+
+fn token_positions(src: &str) -> Vec<Position> {
+    use ra_ap_syntax::{AstNode, SyntaxKind};
+    let sf = crate::parse::parse_source_file(src);
+    let li = crate::parse::LineIndex::new(src);
+    let mut positions: Vec<Position> = sf
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|el| el.into_token())
+        .filter(|t| {
+            matches!(
+                t.kind(),
+                SyntaxKind::IDENT | SyntaxKind::SELF_TYPE_KW | SyntaxKind::SELF_KW
+            )
+        })
+        .map(|t| li.position(src, u32::from(t.text_range().start())))
+        .collect();
+    positions.dedup();
+    positions
+}
+
+fn randomly_corrupt(rng: &mut PropRng, src: &str) -> String {
+    let mut out = src.to_string();
+    match rng.usize(4) {
+        0 => {
+            // Truncate at a random char boundary (simulates mid-edit EOF).
+            let mut cut = rng.usize(out.len().max(1));
+            while cut > 0 && !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+        }
+        1 => {
+            // Insert multi-byte UTF-8 / incomplete delimiter at a random char boundary.
+            let mut at = rng.usize(out.len().max(1));
+            while at > 0 && !out.is_char_boundary(at) {
+                at -= 1;
+            }
+            let junk = *rng.pick(&["<T as >::", "::", "foo!(\"é", "Self::", "impl { ", "use ::"]);
+            out.insert_str(at, junk);
+        }
+        2 => {
+            // Delete a random slice between two char boundaries.
+            let mut a = rng.usize(out.len().max(1));
+            let mut b = rng.usize(out.len().max(1));
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            while a > 0 && !out.is_char_boundary(a) {
+                a -= 1;
+            }
+            while b > a && !out.is_char_boundary(b) {
+                b -= 1;
+            }
+            out.replace_range(a..b, "");
+        }
+        _ => {
+            // Replace a random token with malformed syntax.
+            out.push_str("\nfn wip<T>() { let _ = <T as >::x; let _ = bar!(\"é");
+        }
+    }
+    out
 }
 
 #[test]
-fn prop_narrow_member_references_matches_full_scan() {
-    let mut rng: u64 = 0xA11C_E500_BEEF_4242;
-    let mut next = |bound: usize| -> usize {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        (rng as usize) % bound
-    };
+fn prop_random_workspaces_satisfy_general_lsp_invariants() {
+    use crate::query::{incoming_calls, outgoing_calls, prepare_call_hierarchy};
+    use ra_ap_syntax::AstNode;
 
     let opts = ReferenceOptions {
         include_declaration: true,
         exclude_tests: true,
     };
+    let start = std::time::Instant::now();
+    let mut seed0_rng = PropRng::new(0x51A7_0001u64);
+    let initial_files = gen_random_workspace(&mut seed0_rng, 10);
+    let mut idx = memory_index(PathBuf::from("/ws"), initial_files);
 
-    let root = PathBuf::from("/ws");
-    let lib_path = PathBuf::from("/ws/src/lib.rs");
-    let prod_path = PathBuf::from("/ws/src/prod.rs");
-    let cons_path = PathBuf::from("/ws/src/cons.rs");
-    let glob_path = PathBuf::from("/ws/src/glob_mod.rs");
-    let glob_src = "use crate::*;\npub fn via_glob(t: &Target) -> usize { t.work() + t.val }\n";
+    for seed in 0..5u64 {
+        let mut rng = PropRng::new(0x51A7_0001u64.wrapping_add(seed * 9973));
+        // 10 modules so candidate file counts exceed narrowing thresholds naturally.
+        let files = gen_random_workspace(&mut rng, 10);
+        if seed > 0 {
+            for (p, s) in &files {
+                idx.set_file_text(p, s.clone());
+            }
+        }
 
-    let mut base_files = vec![
-        (lib_path.clone(), String::new()),
-        (prod_path.clone(), String::new()),
-        (cons_path.clone(), String::new()),
-        (glob_path.clone(), glob_src.to_string()),
-    ];
-    for i in 0..10 {
-        base_files.push((
-            PathBuf::from(format!("/ws/src/n{i}.rs")),
-            format!(
-                "pub struct Noise{i} {{ pub val: usize }}\n\
-                 impl Noise{i} {{\n\
-                     pub fn new() -> Self {{ Self {{ val: 0 }} }}\n\
-                     pub fn len(&self) -> usize {{ self.val }}\n\
-                     pub fn work(&self) -> usize {{ self.val }}\n\
-                 }}\n\
-                 pub fn nf{i}() -> usize {{ let x = Noise{i}::new(); x.len() + x.val + x.work() }}\n"
-            ),
-        ));
-    }
-    let mut idx = memory_index(root, base_files);
+        // Invariants 1-4 across sampled files & tokens:
+        // - no query panics,
+        // - narrowed `references` == un-narrowed `references`,
+        // - `references` reflexivity (every named workspace `definition` finds itself),
+        // - `rename` & call hierarchy never panic.
+        for (path, src) in &files {
+            let sf = crate::parse::parse_source_file(src);
+            let li = crate::parse::LineIndex::new(src);
+            let _ = inlay_hints(&mut idx, path, li.span(src, sf.syntax().text_range()));
 
-    for seed in 0..25usize {
-        let use_alias = next(2) == 1;
-        let use_deref = next(2) == 1;
-        let use_tuple_wrap = next(2) == 1;
-        let use_ext_trait = next(2) == 1;
-        let use_super_trait = next(2) == 1;
-        let use_local_alias = next(2) == 1;
-        let use_dyn_producer = next(2) == 1;
+            let positions = token_positions(src);
+            let step = (positions.len() / 6).max(1);
+            for pos in positions.into_iter().step_by(step) {
+                let defs = definition(&mut idx, path, pos);
+                let _ = hover(&mut idx, path, pos);
 
-        let mut lib_src = String::from(
-            "pub mod prod;\npub mod cons;\npub mod glob_mod;\n\
-             pub mod n0; pub mod n1; pub mod n2; pub mod n3; pub mod n4;\n\
-             pub mod n5; pub mod n6; pub mod n7; pub mod n8; pub mod n9;\n\
-             pub struct Target { pub val: usize }\n\
-             impl Target {\n\
-                 pub fn new() -> Self { Self { val: 1 } }\n\
-                 pub fn len(&self) -> usize { self.val }\n\
-             }\n\
-             pub trait Worker { fn work(&self) -> usize; }\n\
-             impl Worker for Target { fn work(&self) -> usize { self.val } }\n",
+                let narrowed = references(&mut idx, path, pos, opts);
+                let full = crate::query::references_unnarrowed(&mut idx, path, pos, opts);
+                assert_eq!(
+                    narrowed,
+                    full,
+                    "seed {seed}: narrowing mismatch at {}:{}:{}",
+                    path.display(),
+                    pos.line + 1,
+                    pos.col
+                );
+
+                // Reflexivity: for every named workspace definition (non-empty span, excluding
+                // file-root module jumps at 0:0), `references(..., include_declaration: true)`
+                // must include the declaration itself.
+                for d in &defs {
+                    if d.path.starts_with("/ws/") && d.span.start != d.span.end {
+                        let d_refs = references(&mut idx, &d.path, d.span.start, opts);
+                        assert!(
+                            d_refs.iter().any(|r| r.path == d.path && r.span == d.span),
+                            "seed {seed}: definition at {}:{}:{} not found in its own references: {d_refs:?}",
+                            d.path.display(),
+                            d.span.start.line + 1,
+                            d.span.start.col
+                        );
+                    }
+                }
+
+                let _ = rename(&mut idx, path, pos, "renamed_sym");
+                for item in prepare_call_hierarchy(&mut idx, path, pos) {
+                    let _ = incoming_calls(&mut idx, &item.path, item.selection_span.start, true);
+                    let _ = outgoing_calls(&mut idx, &item.path, item.selection_span.start);
+                }
+            }
+        }
+
+        // Invariant 5: live corruption/truncation never panics any query, and on the final seed
+        // verify the incrementally updated index matches a freshly scanned WorkspaceIndex.
+        let edit_i = 1 + rng.usize(files.len() - 1);
+        let (edit_path, orig_src) = files[edit_i].clone();
+        let mutated = randomly_corrupt(&mut rng, &orig_src);
+
+        idx.set_file_text(&edit_path, mutated.clone());
+        let mut fresh_idx = (seed == 4).then(|| {
+            let mut fresh_files = files.clone();
+            fresh_files[edit_i].1 = mutated.clone();
+            memory_index(PathBuf::from("/ws"), fresh_files)
+        });
+
+        let sf = crate::parse::parse_source_file(&mutated);
+        let li = crate::parse::LineIndex::new(&mutated);
+        let _ = inlay_hints(
+            &mut idx,
+            &edit_path,
+            li.span(&mutated, sf.syntax().text_range()),
         );
-        if use_super_trait {
-            lib_src.push_str("pub trait SubWorker: Worker {}\nimpl SubWorker for Target {}\n");
-        }
-        if use_ext_trait {
-            lib_src.push_str(
-                "pub trait TargetExt { fn into_target(self) -> Target; }\n\
-                 impl TargetExt for usize { fn into_target(self) -> Target { Target { val: self } } }\n",
-            );
-        }
 
-        let mut prod_src = String::from("use crate::{Target, Worker};\n");
-        if use_alias {
-            prod_src.push_str("pub type TargetAlias = Target;\n");
+        let mut_positions = token_positions(&mutated);
+        let step = (mut_positions.len() / 6).max(1);
+        for pos in mut_positions.into_iter().step_by(step) {
+            let def_inc = definition(&mut idx, &edit_path, pos);
+            let refs_inc = references(&mut idx, &edit_path, pos, opts);
+            let _ = hover(&mut idx, &edit_path, pos);
+            if let Some(fidx) = fresh_idx.as_mut() {
+                assert_eq!(
+                    def_inc,
+                    definition(fidx, &edit_path, pos),
+                    "seed {seed}: incremental definition diverged from fresh index at {}:{}:{}",
+                    edit_path.display(),
+                    pos.line + 1,
+                    pos.col
+                );
+                assert_eq!(
+                    refs_inc,
+                    references(fidx, &edit_path, pos, opts),
+                    "seed {seed}: incremental references diverged from fresh index at {}:{}:{}",
+                    edit_path.display(),
+                    pos.line + 1,
+                    pos.col
+                );
+            }
         }
-        prod_src.push_str("pub struct Holder { pub field: Target }\n");
-        prod_src.push_str("pub fn make_target() -> Target { Target::new() }\n");
-        if use_deref {
-            prod_src.push_str(
-                "pub struct DerefBox(Target);\n\
-                 impl std::ops::Deref for DerefBox {\n\
-                     type Target = Target;\n\
-                     fn deref(&self) -> &Self::Target { &self.0 }\n\
-                 }\n\
-                 pub fn make_deref() -> DerefBox { DerefBox(Target::new()) }\n",
-            );
-        }
-        if use_tuple_wrap {
-            prod_src.push_str(
-                "pub struct TupleBox(pub Target);\n\
-                 pub fn make_tuple() -> TupleBox { TupleBox(Target::new()) }\n",
-            );
-        }
-        if use_dyn_producer {
-            prod_src.push_str("pub fn make_dyn() -> Box<dyn Worker> { Box::new(Target::new()) }\n");
-        }
-        if use_local_alias {
-            prod_src
-                .push_str("pub fn via_local() -> Target { type LocalT = Target; LocalT::new() }\n");
-        }
+    }
 
-        // Consumer avoids naming `Target` or `Worker` directly wherever possible.
-        let mut cons_src = String::from("use crate::prod::{Holder, make_target};\n");
-        if use_alias {
-            cons_src.push_str("use crate::prod::TargetAlias;\n");
-        }
-        if use_deref {
-            cons_src.push_str("use crate::prod::make_deref;\n");
-        }
-        if use_tuple_wrap {
-            cons_src.push_str("use crate::prod::make_tuple;\n");
-        }
-        if use_dyn_producer {
-            cons_src.push_str("use crate::prod::make_dyn;\n");
-        }
-        if use_ext_trait {
-            cons_src.push_str("use crate::TargetExt;\n");
-        }
-        if use_super_trait {
-            cons_src.push_str("use crate::SubWorker;\n");
-            cons_src.push_str("pub fn run<T: SubWorker>(h: Holder, sub: &T) -> usize {\n");
-        } else {
-            cons_src.push_str("pub fn run(h: Holder) -> usize {\n");
-        }
-        cons_src.push_str("    let mut acc = make_target().len() + h.field.len() + h.field.val;\n");
-        if use_alias {
-            cons_src.push_str("    acc += TargetAlias::new().len();\n");
-        }
-        if use_deref {
-            cons_src.push_str("    acc += make_deref().len();\n");
-        }
-        if use_tuple_wrap {
-            cons_src.push_str("    acc += make_tuple().0.len();\n");
-        }
-        if use_dyn_producer {
-            cons_src.push_str("    acc += make_dyn().work();\n");
-        }
-        if use_ext_trait {
-            cons_src.push_str("    acc += 3usize.into_target().len();\n");
-        }
-        if use_super_trait {
-            cons_src.push_str("    acc += sub.work() + <T as SubWorker>::work(sub);\n");
-        }
-        cons_src.push_str("    acc\n}\n");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(45),
+        "general workspace prop tests took too long: {:?}",
+        start.elapsed()
+    );
+}
 
-        idx.set_file_text(&lib_path, lib_src.clone());
-        idx.set_file_text(&prod_path, prod_src);
-        idx.set_file_text(&cons_path, cons_src);
-        for (needle, tok) in [
-            ("pub fn new(", "new"),
-            ("pub fn len(", "len"),
-            ("pub val:", "val"),
-            ("fn work(&self)", "work"),
-        ] {
-            let pos = find_pos_in(&lib_src, needle, tok);
-            let narrowed = references(&mut idx, &lib_path, pos, opts);
-            let full = crate::query::references_unnarrowed(&mut idx, &lib_path, pos, opts);
+#[test]
+fn prop_self_hosted_corpus_queries_and_corruptions_never_panic() {
+    use crate::query::{incoming_calls, outgoing_calls, prepare_call_hierarchy};
+
+    // Load rusant's own production source files into an in-memory workspace (real Rust syntax corpus).
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rel_files = [
+        "src/main.rs",
+        "src/fs.rs",
+        "src/deps.rs",
+        "src/parse.rs",
+        "src/index.rs",
+        "src/resolve.rs",
+        "src/lsp.rs",
+        "src/ty/mod.rs",
+        "src/ty/infer.rs",
+        "src/query.rs",
+    ];
+    let mut files = Vec::new();
+    for rel in rel_files {
+        let content = std::fs::read_to_string(manifest_dir.join(rel)).expect("read own src");
+        files.push((PathBuf::from("/self").join(rel), content));
+    }
+    let mut idx = memory_index(PathBuf::from("/self"), files.clone());
+    let mut rng = PropRng::new(0xC0DE_B00C_9999);
+    let opts = ReferenceOptions {
+        include_declaration: true,
+        exclude_tests: true,
+    };
+
+    // Sweep sampled positions across real production files for panics & narrowing equivalence.
+    for (path, src) in &files {
+        let positions = token_positions(src);
+        let samples = 3.min(positions.len());
+        for _ in 0..samples {
+            let pos = *rng.pick(&positions);
+            let _ = definition(&mut idx, path, pos);
+            let _ = hover(&mut idx, path, pos);
+            let narrowed = references(&mut idx, path, pos, opts);
+            let full = crate::query::references_unnarrowed(&mut idx, path, pos, opts);
             assert_eq!(
                 narrowed,
                 full,
-                "seed {seed} mismatch on `{tok}` (narrowed={} vs full={})",
-                narrowed.len(),
-                full.len()
+                "self-hosted narrowing mismatch at {}:{}:{}",
+                path.display(),
+                pos.line + 1,
+                pos.col
             );
+            for item in prepare_call_hierarchy(&mut idx, path, pos) {
+                let _ = incoming_calls(&mut idx, &item.path, item.selection_span.start, true);
+                let _ = outgoing_calls(&mut idx, &item.path, item.selection_span.start);
+            }
         }
+    }
+
+    // Apply random corruptions/truncations to copies of real files and ensure zero panics.
+    for _ in 0..5 {
+        let (path, orig) = rng.pick(&files).clone();
+        let broken = randomly_corrupt(&mut rng, &orig);
+        idx.set_file_text(&path, broken.clone());
+        let positions = token_positions(&broken);
+        if let Some(&pos) = (!positions.is_empty()).then(|| rng.pick(&positions)) {
+            let win = Span {
+                start: Position {
+                    line: pos.line.saturating_sub(15),
+                    col: 0,
+                },
+                end: Position {
+                    line: pos.line + 15,
+                    col: 0,
+                },
+            };
+            let _ = inlay_hints(&mut idx, &path, win);
+        }
+        for _ in 0..5.min(positions.len()) {
+            let pos = *rng.pick(&positions);
+            let _ = definition(&mut idx, &path, pos);
+            let _ = hover(&mut idx, &path, pos);
+            let _ = references(&mut idx, &path, pos, opts);
+        }
+        idx.set_file_text(&path, orig);
     }
 }
