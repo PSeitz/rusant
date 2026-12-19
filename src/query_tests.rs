@@ -2838,8 +2838,16 @@ impl Ring {
 pub trait CustomCollect {
     fn collect(&self) -> usize;
 }
+pub trait SubCollect: CustomCollect {}
 impl CustomCollect for Ring {
     fn collect(&self) -> usize { self.count }
+}
+impl SubCollect for Ring {}
+pub trait RingExt {
+    fn into_ring(self) -> Ring;
+}
+impl RingExt for usize {
+    fn into_ring(self) -> Ring { Ring { count: self } }
 }
 "#;
     let producer_src = r#"
@@ -2858,18 +2866,27 @@ impl std::ops::Deref for DerefWrap {
 pub fn make_ring() -> Ring { Ring::new() }
 pub fn make_dyn() -> Box<dyn CustomCollect> { Box::new(Ring::new()) }
 pub fn make_wrap() -> DerefWrap { DerefWrap(Ring::new()) }
+pub fn via_local_alias() -> Ring {
+    type LocalRing = Ring;
+    LocalRing::new()
+}
 "#;
-    // Consumer NEVER mentions `Ring` or `CustomCollect` directly; reaches them via producers & Deref.
+    // Consumer NEVER mentions `Ring` or `CustomCollect` directly; reaches them via producers,
+    // Deref, trait method decl `RingExt::into_ring`, and supertrait `SubCollect`.
     let consumer_src = r#"
+use crate::{RingExt, SubCollect};
 use crate::producer::{Holder, make_dyn, make_ring, make_wrap};
 
-pub fn use_all(h: Holder) -> usize {
+pub fn use_all<T: SubCollect>(h: Holder, sub: &T) -> usize {
     let a = make_ring().len();
     let b = h.inner.len();
     let c = make_wrap().len();
-    let d = h.inner.count;
-    let e = make_dyn().collect();
-    a + b + c + d + e
+    let d = 7usize.into_ring().len();
+    let e = h.inner.count;
+    let f = make_dyn().collect();
+    let g = sub.collect();
+    let k = <T as SubCollect>::collect(sub);
+    a + b + c + d + e + f + g + k
 }
 "#;
     let glob_src = r#"
@@ -2902,7 +2919,7 @@ pub fn via_glob(r: &Ring) -> usize {
         exclude_tests: true,
     };
 
-    // 1. Inherent `self` method `Ring::len` found across producer, fn-return, pub field, and Deref wrapper.
+    // 1. Inherent `self` method `Ring::len` found across producer, fn-return, pub field, Deref, and trait method decl.
     let len_refs = references(
         &mut idx,
         &lib_path,
@@ -2911,12 +2928,12 @@ pub fn via_glob(r: &Ring) -> usize {
     );
     assert_eq!(
         len_refs.len(),
-        3,
-        "expected 3 Ring::len calls in consumer (make_ring, h.inner, make_wrap), got: {len_refs:?}"
+        4,
+        "expected 4 Ring::len calls in consumer (make_ring, h.inner, make_wrap, into_ring), got: {len_refs:?}"
     );
     assert!(len_refs.iter().all(|l| l.path == consumer_path));
 
-    // 2. Inherent associated fn `Ring::new` found in producer.rs without false hits in noise files.
+    // 2. Inherent associated fn `Ring::new` found in producer.rs including private `type LocalRing = Ring`.
     let new_refs = references(
         &mut idx,
         &lib_path,
@@ -2925,8 +2942,8 @@ pub fn via_glob(r: &Ring) -> usize {
     );
     assert_eq!(
         new_refs.len(),
-        3,
-        "expected 3 Ring::new calls in producer, got: {new_refs:?}"
+        4,
+        "expected 4 Ring::new calls in producer (incl. LocalRing::new), got: {new_refs:?}"
     );
     assert!(new_refs.iter().all(|l| l.path == producer_path));
 
@@ -2942,20 +2959,28 @@ pub fn via_glob(r: &Ring) -> usize {
         "expected h.inner.count in consumer.rs, got: {field_refs:?}"
     );
 
-    // 4. Non-prelude trait method `CustomCollect::collect` found via BOTH glob import and `Box<dyn CustomCollect>`.
+    // 4. Non-prelude trait method `CustomCollect::collect` found via glob, `Box<dyn Trait>`,
+    // supertrait `T: SubCollect`, and UFCS `<T as SubCollect>::collect` (regression for cursor_idx panic).
     let col_refs = references(
         &mut idx,
         &lib_path,
         find_pos_in(lib_src, "fn collect(&self) -> usize;", "collect"),
         opts,
     );
-    let col_paths: Vec<PathBuf> = col_refs.iter().map(|l| l.path.clone()).collect();
+    let consumer_col_hits = col_refs.iter().filter(|l| l.path == consumer_path).count();
     assert!(
-        col_paths.contains(&consumer_path),
-        "missing dyn trait call in consumer: {col_paths:?}"
+        consumer_col_hits >= 2,
+        "expected dyn + supertrait collect calls in consumer, got: {col_refs:?}"
     );
     assert!(
-        col_paths.contains(&glob_path),
-        "missing glob-imported trait call: {col_paths:?}"
+        col_refs.iter().any(|l| l.path == glob_path),
+        "missing glob-imported trait call: {col_refs:?}"
+    );
+
+    // Direct goto-definition on `<T as SubCollect>::collect` must not panic on TYPE_ANCHOR path segments.
+    let _ = definition(
+        &mut idx,
+        &consumer_path,
+        find_pos_in(consumer_src, "<T as SubCollect>::collect", "collect"),
     );
 }

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use ra_ap_syntax::ast::{self, HasName, HasVisibility};
+use ra_ap_syntax::ast::{self, HasGenericParams, HasName, HasTypeBounds, HasVisibility};
 use ra_ap_syntax::{
     AstNode, NodeOrToken, SmolStr, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken, TextRange,
     TextSize, WalkEvent,
@@ -428,6 +428,7 @@ fn resolve_cursor(
     }
     let cursor_idx = full_path
         .segments()
+        .filter(|s| s.name_ref().is_some())
         .position(|s| s.syntax().text_range().contains_range(tr))
         .unwrap_or(segs.len() - 1);
     let is_last = cursor_idx + 1 == segs.len();
@@ -945,6 +946,7 @@ fn collect_exposed_producers(
     include_private: bool,
     new_types: &mut Vec<SmolStr>,
     new_idents: &mut Vec<SmolStr>,
+    local_aliases: &mut Vec<SmolStr>,
 ) {
     let name_str = |n: ast::Name| SmolStr::new(strip_raw_prefix(n.text()));
     let mentions = |n: &SyntaxNode| syntax_mentions_any(n, active_types);
@@ -956,7 +958,21 @@ fn collect_exposed_producers(
                 .and_then(|p| p.parent())
                 .and_then(ast::Impl::cast)
         };
+        let parent_trait = || {
+            node.parent()
+                .and_then(|p| p.parent())
+                .and_then(ast::Trait::cast)
+        };
         match node.kind() {
+            SyntaxKind::TRAIT => {
+                // Supertrait: `pub trait Sub: Base` exposes `Base`'s methods wherever `Sub` is in scope.
+                let tr = ast::Trait::cast(node).unwrap();
+                let mentions_super = tr.type_bound_list().is_some_and(|b| mentions(b.syntax()))
+                    || tr.where_clause().is_some_and(|w| mentions(w.syntax()));
+                if mentions_super && visible(tr.visibility()) {
+                    new_types.extend(tr.name().map(name_str));
+                }
+            }
             SyntaxKind::TYPE_ALIAS => {
                 let ta = ast::TypeAlias::cast(node.clone()).unwrap();
                 if ta.ty().is_some_and(|t| mentions(t.syntax())) {
@@ -969,6 +985,8 @@ fn collect_exposed_producers(
                         new_types.extend(ta.name().map(name_str));
                     } else if visible(ta.visibility()) {
                         new_types.extend(ta.name().map(name_str));
+                    } else {
+                        local_aliases.extend(ta.name().map(name_str));
                     }
                 }
             }
@@ -976,8 +994,9 @@ fn collect_exposed_producers(
             SyntaxKind::FN => {
                 let f = ast::Fn::cast(node.clone()).unwrap();
                 let imp = parent_impl();
-                let in_trait = imp.as_ref().is_some_and(|i| i.trait_().is_some());
-                if !visible(f.visibility()) && !in_trait {
+                let in_trait_impl = imp.as_ref().is_some_and(|i| i.trait_().is_some());
+                let in_visible_trait = parent_trait().is_some_and(|t| visible(t.visibility()));
+                if !visible(f.visibility()) && !in_trait_impl && !in_visible_trait {
                     continue;
                 }
                 let self_on_tracked = imp
@@ -1005,7 +1024,7 @@ fn collect_exposed_producers(
                         })
                     });
                 if exposes {
-                    if in_trait
+                    if in_trait_impl
                         && let Some(name) = imp
                             .and_then(|i| i.self_ty())
                             .and_then(|t| head_type_name(&t))
@@ -1170,6 +1189,15 @@ fn narrow_member_candidates(
         return None;
     }
 
+    // External crates are not indexed in IdentifierIndex, so we cannot trace
+    // cross-file value producers inside them.
+    if propagate_values
+        && target_trait.is_none()
+        && drefs.iter().any(|r| index.get_file(r.file_id).is_external)
+    {
+        return None;
+    }
+
     if seed_types.is_empty() {
         return None;
     }
@@ -1214,6 +1242,7 @@ fn narrow_member_candidates(
     let mut queue: Vec<FileId> = allowed_files.iter().copied().collect();
     let mut inspected: FxHashSet<FileId> = FxHashSet::default();
     let mut exposed_idents: FxHashSet<SmolStr> = FxHashSet::default();
+    let mut local_aliases: Vec<SmolStr> = Vec::new();
 
     while let Some(fid) = queue.pop() {
         if !inspected.insert(fid) {
@@ -1250,6 +1279,7 @@ fn narrow_member_candidates(
             has_external_children,
             &mut new_types,
             &mut new_idents,
+            &mut local_aliases,
         );
 
         if !new_types.is_empty() {
@@ -1278,7 +1308,10 @@ fn narrow_member_candidates(
         }
     }
 
-    let assoc_quals = (!propagate_values && target_trait.is_none()).then_some(active_types);
+    let assoc_quals = (!propagate_values && target_trait.is_none()).then(|| {
+        active_types.extend(local_aliases);
+        active_types
+    });
     (allowed_files.len() <= MAX_NARROWED_FILES).then_some((allowed_files, assoc_quals))
 }
 
