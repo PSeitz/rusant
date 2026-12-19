@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use serde_json::{Map, Value, json};
 
-use crate::index::{DefRef, FileId, WorkspaceIndex, canonicalize_or_keep, resolve_workspace_root};
+use crate::fs::{FileSystem, OsFileSystem};
+use crate::index::{DefRef, FileId, WorkspaceIndex, resolve_workspace_root};
 use crate::parse::{DefKind, DefOwner, LineIndex, Position, Span};
 use crate::query;
 
@@ -145,7 +146,7 @@ struct Workspaces {
 
 impl Workspaces {
     fn add_root(&mut self, root: &Path) -> usize {
-        let resolved = resolve_workspace_root(&canonicalize_or_keep(root));
+        let resolved = resolve_workspace_root(&OsFileSystem, &OsFileSystem.canonicalize(root));
         self.workspaces
             .iter()
             .position(|w| w.root == resolved)
@@ -166,14 +167,14 @@ impl Workspaces {
     }
 
     fn find_workspace_for_file(&mut self, path: &Path) -> Option<&mut WorkspaceIndex> {
-        let idx = self.find_existing(&canonicalize_or_keep(path))?;
+        let idx = self.find_existing(&OsFileSystem.canonicalize(path))?;
         Some(&mut self.workspaces[idx])
     }
 
     fn workspace_for_file(&mut self, path: Option<&Path>) -> &mut WorkspaceIndex {
         let idx = match path {
             Some(path) => {
-                let canon = canonicalize_or_keep(path);
+                let canon = OsFileSystem.canonicalize(path);
                 let (active, len) = (self.active, self.workspaces.len());
                 self.find_existing(&canon)
                     .or_else(|| {

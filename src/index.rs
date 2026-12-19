@@ -1,7 +1,6 @@
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use ignore::WalkBuilder;
 use ra_ap_syntax::ast::{self, HasName};
 use ra_ap_syntax::{AstNode, NodeOrToken, SmolStr, SourceFile, SyntaxNode, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -9,6 +8,7 @@ use tantivy_common::read_u32_vint;
 use tantivy_stacker::{ArenaHashMap, ExpUnrolledLinkedList, MemoryArena};
 
 use crate::deps::{ExternalCrateCatalog, manifest_has_workspace};
+use crate::fs::{FileSystem, OsFileSystem};
 use crate::parse::{
     Def, DefKind, DefOwner, FileIndexData, FileSummary, ImplBlock, ImplTarget, ModuleDeclaration,
     UseImport, parse_file, parse_source_file, strip_raw_prefix,
@@ -184,9 +184,9 @@ impl IdentifierIndex {
     }
 }
 
-#[derive(Default)]
 pub struct WorkspaceIndex {
     pub root: PathBuf,
+    fs: Arc<dyn FileSystem>,
     pub crates: Vec<Crate>,
     pub files: Vec<IndexedFile>,
     pub path_to_id: FxHashMap<PathBuf, FileId>,
@@ -205,16 +205,44 @@ pub struct WorkspaceIndex {
     pub core_traits: Option<FxHashMap<&'static str, DefRef>>,
 }
 
+impl Default for WorkspaceIndex {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::new(),
+            fs: Arc::new(OsFileSystem),
+            crates: Vec::new(),
+            files: Vec::new(),
+            path_to_id: FxHashMap::default(),
+            modules: FxHashMap::default(),
+            deferred_modules: FxHashMap::default(),
+            test_modules: FxHashMap::default(),
+            identifier_index: IdentifierIndex::default(),
+            aliases: FxHashMap::default(),
+            impls_by_target: FxHashMap::default(),
+            associated_type_bounds_by_trait: FxHashMap::default(),
+            open_buffers: FxHashMap::default(),
+            external_catalog: ExternalCrateCatalog::default(),
+            tried_external_crates: FxHashSet::default(),
+            syntax_cache: Vec::new(),
+            core_traits: None,
+        }
+    }
+}
+
 impl WorkspaceIndex {
     pub fn scan(root: &Path) -> Self {
-        let root = resolve_workspace_root(&canonicalize_or_keep(root));
+        Self::scan_with_fs(root, Arc::new(OsFileSystem))
+    }
+
+    pub fn scan_with_fs(root: &Path, fs: Arc<dyn FileSystem>) -> Self {
+        let root = resolve_workspace_root(fs.as_ref(), &fs.canonicalize(root));
         let (mut rs_paths, mut cargo_tomls) = (Vec::new(), Vec::new());
 
-        for path in walk_files(&root, true, |e| {
-            !matches!(
-                e.file_name().to_str().unwrap_or(""),
+        for path in fs.walk_files(&root, true, |fs, dir| {
+            matches!(
+                dir.file_name().and_then(|n| n.to_str()).unwrap_or(""),
                 "target" | ".git" | "node_modules"
-            ) && !(e.file_type().is_some_and(|ft| ft.is_dir()) && e.path().join(".git").exists())
+            ) || fs.exists(&dir.join(".git"))
         }) {
             if path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
                 cargo_tomls.push(path);
@@ -229,12 +257,12 @@ impl WorkspaceIndex {
                     .iter()
                     .filter_map(|p| Some(p.parent()?.join("Cargo.lock"))),
             )
-            .filter(|p| p.is_file())
+            .filter(|p| fs.is_file(p))
             .collect();
         cargo_locks.sort();
         cargo_locks.dedup();
 
-        let mut external_catalog = ExternalCrateCatalog::build(&cargo_locks);
+        let mut external_catalog = ExternalCrateCatalog::build(&cargo_locks, Arc::clone(&fs));
         let mut crates = Vec::new();
         for p in &cargo_tomls {
             let Some(root_dir) = p.parent().map(Path::to_path_buf) else {
@@ -257,18 +285,15 @@ impl WorkspaceIndex {
                 });
             };
             push_crate(name.clone(), src_dir.clone(), None);
-            if src_dir.join("lib.rs").is_file() && main_rs.is_file() {
+            if fs.is_file(&src_dir.join("lib.rs")) && fs.is_file(&main_rs) {
                 push_crate(name, main_rs.clone(), Some(main_rs));
             }
             for rel_dir in ["src/bin", "tests", "examples", "benches"] {
-                let Ok(entries) = fs::read_dir(root_dir.join(rel_dir)) else {
-                    continue;
-                };
-                for ep in entries.flatten().map(|e| e.path()) {
+                for ep in fs.list_dir(&root_dir.join(rel_dir)) {
                     let (root_file, t_src_dir) =
-                        if ep.is_file() && ep.extension().is_some_and(|e| e == "rs") {
+                        if fs.is_file(&ep) && ep.extension().is_some_and(|e| e == "rs") {
                             (ep.clone(), ep)
-                        } else if ep.join("main.rs").is_file() {
+                        } else if fs.is_file(&ep.join("main.rs")) {
                             (ep.join("main.rs"), ep)
                         } else {
                             continue;
@@ -293,6 +318,7 @@ impl WorkspaceIndex {
 
         let mut index = WorkspaceIndex {
             root,
+            fs,
             crates,
             external_catalog,
             ..Default::default()
@@ -302,8 +328,9 @@ impl WorkspaceIndex {
     }
 
     fn index_files(&mut self, rs_paths: Vec<PathBuf>, crate_id: Option<usize>, is_external: bool) {
+        let fs = Arc::clone(&self.fs);
         let pending: Vec<_> = parallel_filter_map(rs_paths, |p| {
-            let text = fs::read_to_string(&p).ok()?;
+            let text = fs.read_to_string(&p).ok()?;
             Some((p, parse_file(&text)))
         })
         .into_iter()
@@ -335,7 +362,7 @@ impl WorkspaceIndex {
             if self.path_to_id.contains_key(&path) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(&path) else {
+            let Ok(text) = self.fs.read_to_string(&path) else {
                 continue;
             };
             let (summary, index_data) = parse_file(&text);
@@ -355,7 +382,7 @@ impl WorkspaceIndex {
         if self.deferred_modules.is_empty() || self.path_to_id.contains_key(path) {
             return;
         }
-        let canon = canonicalize_or_keep(path);
+        let canon = self.fs.canonicalize(path);
         while !self.path_to_id.contains_key(&canon) {
             let Some(mid) = self
                 .deferred_modules
@@ -390,28 +417,30 @@ impl WorkspaceIndex {
         {
             return None;
         }
-        let crate_dir = canonicalize_or_keep(&self.external_catalog.crate_dir(crate_ident)?);
+        let crate_dir = self
+            .fs
+            .canonicalize(&self.external_catalog.crate_dir(crate_ident)?);
         let (_, manifest_extern_crates) = self.external_catalog.register_manifest(&crate_dir);
         let src_dir = crate_dir.join("src");
-        let scan_root = if src_dir.is_dir() {
+        let scan_root = if self.fs.is_dir(&src_dir) {
             &src_dir
         } else {
             &crate_dir
         };
-        let rs_paths: Vec<PathBuf> = walk_files(scan_root, false, |e| {
-            let name = e.file_name().to_str().unwrap_or("");
-            if e.file_type().is_some_and(|ft| ft.is_dir()) {
-                !matches!(
-                    name,
+        let rs_paths: Vec<PathBuf> = self
+            .fs
+            .walk_files(scan_root, false, |_, dir| {
+                matches!(
+                    dir.file_name().and_then(|n| n.to_str()).unwrap_or(""),
                     "target" | ".git" | "tests" | "benches" | "examples" | "fuzz"
                 )
-            } else {
-                name.ends_with(".rs")
-            }
-        })
-        .into_iter()
-        .filter(|p| !self.path_to_id.contains_key(p))
-        .collect();
+            })
+            .into_iter()
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && !self.path_to_id.contains_key(p)
+            })
+            .collect();
 
         let crate_id = self.crates.len();
         self.crates.push(Crate {
@@ -426,27 +455,6 @@ impl WorkspaceIndex {
             self.core_traits = None;
         }
         Some(crate_id)
-    }
-
-    #[cfg(test)]
-    pub fn from_memory_files(root: PathBuf, files: Vec<(PathBuf, String)>) -> Self {
-        let mut index = WorkspaceIndex {
-            root,
-            ..Default::default()
-        };
-        let pending: Vec<_> = files
-            .into_iter()
-            .map(|(path, src)| {
-                let (summary, index_data) = parse_file(&src);
-                index.open_buffers.insert(path.clone(), src);
-                (
-                    index.insert_file(path, summary, None, None, false),
-                    index_data,
-                )
-            })
-            .collect();
-        index.register_files(pending);
-        index
     }
 
     pub fn get_file(&self, id: FileId) -> &IndexedFile {
@@ -776,43 +784,43 @@ impl WorkspaceIndex {
     pub fn file_id(&self, path: &Path) -> Option<FileId> {
         self.path_to_id
             .get(path)
-            .or_else(|| self.path_to_id.get(&canonicalize_or_keep(path)))
+            .or_else(|| self.path_to_id.get(&self.fs.canonicalize(path)))
             .copied()
     }
 
     pub fn file_text(&self, path: &Path) -> Option<String> {
         self.open_buffers
             .get(path)
-            .or_else(|| self.open_buffers.get(&canonicalize_or_keep(path)))
+            .or_else(|| self.open_buffers.get(&self.fs.canonicalize(path)))
             .cloned()
-            .or_else(|| fs::read_to_string(path).ok())
+            .or_else(|| self.fs.read_to_string(path).ok())
     }
 
     pub fn set_file_text(&mut self, path: &Path, text: String) -> FileId {
-        let canon = canonicalize_or_keep(path);
+        let canon = self.fs.canonicalize(path);
         self.open_buffers.insert(canon.clone(), text.clone());
         self.reindex_file(&canon, &text)
     }
 
     pub fn close_file(&mut self, path: &Path) {
-        self.open_buffers.remove(&canonicalize_or_keep(path));
+        self.open_buffers.remove(&self.fs.canonicalize(path));
         self.reload_from_disk(path);
     }
 
     pub fn reload_from_disk(&mut self, path: &Path) {
-        let canon = canonicalize_or_keep(path);
+        let canon = self.fs.canonicalize(path);
         if self.open_buffers.contains_key(&canon) {
             return;
         }
-        match fs::read_to_string(&canon) {
+        match self.fs.read_to_string(&canon) {
             Ok(t) => _ = self.reindex_file(&canon, &t),
-            Err(_) if !canon.exists() => self.remove_file(&canon),
+            Err(_) if !self.fs.exists(&canon) => self.remove_file(&canon),
             Err(_) => {}
         }
     }
 
     pub fn remove_file(&mut self, path: &Path) {
-        let canon = canonicalize_or_keep(path);
+        let canon = self.fs.canonicalize(path);
         let Some(fid) = self.path_to_id.remove(&canon) else {
             return;
         };
@@ -1011,6 +1019,7 @@ impl WorkspaceIndex {
                 continue;
             }
             let Some(target_path) = resolve_mod_file(
+                self.fs.as_ref(),
                 &file.path,
                 file.mod_path.is_empty(),
                 file.summary.mod_path(md.mod_idx),
@@ -1020,7 +1029,7 @@ impl WorkspaceIndex {
             };
             let (target_mod, defer) = if let Some(&tfid) = self.path_to_id.get(&target_path) {
                 (self.files[tfid.0 as usize].inline_module(0), false)
-            } else if target_path.is_file() {
+            } else if self.fs.is_file(&target_path) {
                 (child.clone(), true)
             } else {
                 continue;
@@ -1042,24 +1051,6 @@ impl WorkspaceIndex {
     pub fn crate_name(&self, crate_id: Option<usize>) -> Option<&str> {
         crate_id.and_then(|id| self.crates.get(id).map(|c| c.name.as_str()))
     }
-}
-
-fn walk_files(
-    root: &Path,
-    respect_ignore: bool,
-    filter: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
-) -> Vec<PathBuf> {
-    WalkBuilder::new(root)
-        .hidden(respect_ignore)
-        .git_ignore(respect_ignore)
-        .git_global(respect_ignore)
-        .git_exclude(respect_ignore)
-        .filter_entry(move |e| e.depth() == 0 || filter(e))
-        .build()
-        .flatten()
-        .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
-        .map(|e| e.into_path())
-        .collect()
 }
 
 fn ensure_module_chain<'a>(
@@ -1141,40 +1132,28 @@ fn is_module_root_stem(stem: &str) -> bool {
     matches!(stem, "mod" | "lib" | "main")
 }
 
-pub(crate) fn resolve_workspace_root(root: &Path) -> PathBuf {
+pub(crate) fn resolve_workspace_root(fs: &dyn FileSystem, root: &Path) -> PathBuf {
     let parts: Vec<_> = root.components().collect();
     if let Some(pos) = parts
         .windows(2)
         .rposition(|w| w[0].as_os_str() == "library" && w[1].as_os_str() == "stdarch")
     {
         let core = parts[..=pos].iter().collect::<PathBuf>().join("core");
-        if core.join("Cargo.toml").is_file() {
+        if fs.is_file(&core.join("Cargo.toml")) {
             return core;
         }
     }
-    if !manifest_has_workspace(&root.join("Cargo.toml")) {
+    if !manifest_has_workspace(fs, &root.join("Cargo.toml")) {
         for dir in root.ancestors().skip(1) {
-            if manifest_has_workspace(&dir.join("Cargo.toml")) {
+            if manifest_has_workspace(fs, &dir.join("Cargo.toml")) {
                 return dir.to_path_buf();
             }
-            if dir.join(".git").exists() {
+            if fs.exists(&dir.join(".git")) {
                 break;
             }
         }
     }
     root.to_path_buf()
-}
-
-pub fn canonicalize_or_keep(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| {
-        path.ancestors()
-            .skip(1)
-            .find_map(|anc| {
-                let rel = path.strip_prefix(anc).ok()?;
-                Some(fs::canonicalize(anc).ok()?.join(rel))
-            })
-            .unwrap_or_else(|| path.to_path_buf())
-    })
 }
 
 fn file_module_path(path: &Path, krate: Option<&Crate>, root: &Path) -> Vec<SmolStr> {
@@ -1217,6 +1196,7 @@ fn retain_nonempty<K, V>(map: &mut FxHashMap<K, Vec<V>>, mut keep: impl FnMut(&V
 }
 
 fn resolve_mod_file(
+    fs: &dyn FileSystem,
     file_path: &Path,
     is_crate_root: bool,
     inline_mod_path: &[SmolStr],
@@ -1232,15 +1212,15 @@ fn resolve_mod_file(
     if let Some(attr) = md.path_attr.as_deref() {
         let nested = (!inline_mod_path.is_empty()).then(|| base.join(attr));
         let chosen = nested
-            .filter(|p| p.is_file())
+            .filter(|p| fs.is_file(p))
             .unwrap_or_else(|| dir.join(attr));
-        return Some(canonicalize_or_keep(&chosen));
+        return Some(fs.canonicalize(&chosen));
     }
     [
         base.join(format!("{}.rs", md.name)),
         base.join(md.name.as_str()).join("mod.rs"),
     ]
     .into_iter()
-    .find(|p| p.is_file())
-    .map(|p| canonicalize_or_keep(&p))
+    .find(|p| fs.is_file(p))
+    .map(|p| fs.canonicalize(&p))
 }

@@ -1,11 +1,21 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::fs::MemoryFileSystem;
 use crate::index::WorkspaceIndex;
 use crate::parse::{LineIndex, Position, Span};
 use crate::query::{
     ReferenceOptions, RenameEdit, definition, hover, implementation, inlay_hints, prepare_rename,
     references, rename, type_definition, workspace_symbols,
 };
+
+fn memory_index(root: PathBuf, files: Vec<(PathBuf, String)>) -> WorkspaceIndex {
+    let fs = MemoryFileSystem::with_os_fallback(&root);
+    for (path, src) in files {
+        fs.write(path, src);
+    }
+    WorkspaceIndex::scan_with_fs(&root, Arc::new(fs))
+}
 
 fn find_pos(src: &str, needle: &str) -> Position {
     let idx = src.find(needle).expect("needle not found");
@@ -34,10 +44,7 @@ pub fn run_x86(buf: &[u8]) -> usize {
     avx2_scan(buf)
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(path.clone(), src.to_string())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
     let pos = find_pos_in(src, "avx2_scan(buf)", "avx2_scan");
     let locs = definition(&mut idx, &path, pos);
     assert_eq!(locs.len(), 1);
@@ -112,7 +119,7 @@ pub async fn fetch_via_constructor() -> Result<Vec<u8>, ()> {
     Ok(s.get("d"))
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
+    let mut idx = memory_index(
         PathBuf::from("/ws"),
         vec![
             (storage_path.clone(), storage_src.to_string()),
@@ -208,7 +215,7 @@ pub fn test_wip(e: &Engine) {
     let unfinished =
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
+    let mut idx = memory_index(
         PathBuf::from("/ws"),
         vec![(path.clone(), broken_src.to_string())],
     );
@@ -238,10 +245,7 @@ pub fn needle() {
     needle();
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(path.clone(), src.to_string())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
     let pos = find_pos_in(src, "pub fn needle", "needle");
     let refs = references(
         &mut idx,
@@ -267,7 +271,7 @@ pub fn demo(x: AliasType) {
     let x = x.ping();
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
+    let mut idx = memory_index(
         PathBuf::from("/ws"),
         vec![
             (a_path.clone(), a_src.to_string()),
@@ -310,7 +314,7 @@ fn check(e: Error) -> u32 {
     e.code()
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
+    let mut idx = memory_index(
         PathBuf::from("/ws"),
         vec![
             (a_path.clone(), a_src.to_string()),
@@ -361,7 +365,7 @@ fn use_wrapper(w: Wrapper<Leaf>) -> usize {
     a + b + leaf.leaf_op()
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
+    let mut idx = memory_index(
         PathBuf::from("/ws"),
         vec![
             (inner_path.clone(), inner_src.to_string()),
@@ -427,10 +431,7 @@ pub fn test_all(xs: Vec<Foo>, opt: Option<(Foo, Bar)>) {
     cloned.baz();
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(path.clone(), src.to_string())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
 
     let bar_baz = find_pos(src, "baz(&self)");
     let foo_make = find_pos(src, "make_bar(&self)");
@@ -506,7 +507,7 @@ pub fn ok(s: &str) -> usize { s.shout() }
     let b_src = r#"
 pub fn nope(s: &str) -> usize { s.shout() }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
+    let mut idx = memory_index(
         PathBuf::from("/ws"),
         vec![
             (ext_path.clone(), ext_src.to_string()),
@@ -569,10 +570,7 @@ pub fn run(msg: Msg<Item>, pair: Pair<Item, Vec<Item>>) {
     made.mark();
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(path.clone(), src.to_string())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
     let item_mark = find_pos(src, "mark(&self)");
 
     for ctx in [
@@ -622,7 +620,7 @@ fn caller_b() {
     helper();
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
+    let mut idx = memory_index(
         PathBuf::from("/ws"),
         vec![
             (bin_a.clone(), src_a.to_string()),
@@ -708,10 +706,7 @@ pub fn check(tag: u8, o: Other) {
     }
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(path.clone(), src.to_string())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
 
     // 1. `MAGIC` in `match` arm: `gd` jumps to `const MAGIC`, `gr` on `const MAGIC` finds the arm.
     let magic_def = find_pos(src, "MAGIC: u8");
@@ -792,10 +787,7 @@ pub fn demo(c: MacroCursor<Payload>, r: Record) {
     b.inspect();
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(path.clone(), src.to_string())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
 
     let inspect_def = find_pos(src, "inspect(&self)");
 
@@ -864,7 +856,7 @@ fn from_integration_test() {
     crate::work();
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
+    let mut idx = memory_index(
         PathBuf::from("/ws"),
         vec![
             (lib_path.clone(), lib_src.to_string()),
@@ -975,10 +967,7 @@ mod tests {
     }
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(path.clone(), src.to_string())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
 
     // 1. Rename field `Foo::bar` -> `count` preserves shorthand in both expr and pat.
     let field_pos = find_pos_in(src, "pub bar: i32", "bar");
@@ -1090,10 +1079,7 @@ pub fn demo(items: Vec<Item>, opt: Option<Item>) -> u64 {
     0
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(path.clone(), src.to_string())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
     let full = Span {
         start: Position { line: 0, col: 0 },
         end: Position { line: 200, col: 0 },
@@ -1182,7 +1168,7 @@ fn unrelated(_: FinalAlias) {}
     let lib_p = root.join("src/lib.rs");
     let user_p = root.join("src/user.rs");
     let other_p = root.join("src/other.rs");
-    let mut idx = WorkspaceIndex::from_memory_files(
+    let mut idx = memory_index(
         root,
         vec![
             (lib_p.clone(), lib_rs.to_string()),
@@ -1324,10 +1310,7 @@ pub mod unrelated_alias {
     pub fn keep(_: LocalFoo) {}
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(lib_p.clone(), lib_rs.into())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(lib_p.clone(), lib_rs.into())]);
 
     // 1. Methods from both `impl MyFoo` (use alias) and `impl TypeFoo` (type alias) resolve.
     let d1 = definition(&mut idx, &lib_p, find_pos(lib_rs, "from_use_alias()"));
@@ -1487,10 +1470,7 @@ pub fn sibling_fn() {
     let _: LocalBox;
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(lib_p.clone(), lib_rs.into())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(lib_p.clone(), lib_rs.into())]);
 
     // 1. `use` inside `impl` method resolves both value and extension trait method.
     let h_val = definition(&mut idx, &lib_p, find_pos_in(lib_rs, "h.val()", "val"));
@@ -1603,10 +1583,7 @@ pub mod outsider {
     pub use crate::priv_mod::*;
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(lib_p.clone(), lib_rs.into())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(lib_p.clone(), lib_rs.into())]);
 
     // 1. `use crate::dual::Dual;` resolves BOTH `trait Dual` (Type) and `macro_rules! Dual` (Macro).
     let dual_defs = definition(
@@ -1631,47 +1608,38 @@ pub mod outsider {
     assert_eq!(inside_def[0].span.start, find_pos(lib_rs, "Secret;"));
 }
 
-struct TempWorkspace {
+struct MemoryWorkspace {
     root: PathBuf,
+    fs: MemoryFileSystem,
 }
 
-impl TempWorkspace {
-    fn new(tag: &str) -> Self {
-        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("rusant-{tag}-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        Self { root }
+impl MemoryWorkspace {
+    fn new(root: &str) -> Self {
+        let root = PathBuf::from(root);
+        let fs = MemoryFileSystem::new(&root);
+        Self { root, fs }
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {
-        let p = self.root.join(rel);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(&p, content).unwrap();
-        crate::index::canonicalize_or_keep(&p)
+        self.fs.write(self.root.join(rel), content)
     }
 
     fn remove(&self, rel: &str) {
-        std::fs::remove_file(self.root.join(rel)).unwrap();
+        self.fs.remove(self.root.join(rel));
+    }
+
+    fn symlink(&self, link: &str, target: &str) {
+        self.fs.symlink(link, target);
     }
 
     fn scan(&self) -> WorkspaceIndex {
-        WorkspaceIndex::scan(&self.root)
-    }
-}
-
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        WorkspaceIndex::scan_with_fs(&self.root, Arc::new(self.fs.clone()))
     }
 }
 
 #[test]
 fn file_deletion_cfg_test_removal_path_attr_and_multi_target_crates() {
-    let ws = TempWorkspace::new("multi-target");
+    let ws = MemoryWorkspace::new("/ws");
     ws.write(
         "Cargo.toml",
         "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -1825,8 +1793,7 @@ pub mod entry {
 "#,
     );
     let lib_p = PathBuf::from("/ws/src/lib.rs");
-    let mut idx =
-        WorkspaceIndex::from_memory_files(PathBuf::from("/ws"), vec![(lib_p.clone(), src.clone())]);
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(lib_p.clone(), src.clone())]);
 
     let defs = definition(&mut idx, &lib_p, find_pos(&src, "Target {"));
     assert_eq!(
@@ -1876,10 +1843,7 @@ pub fn call_ping(e: impl_mod::Elem) -> u32 {
     e.produce().ping()
 }
 "#;
-    let mut idx = WorkspaceIndex::from_memory_files(
-        PathBuf::from("/ws"),
-        vec![(lib_p.clone(), lib_rs.into())],
-    );
+    let mut idx = memory_index(PathBuf::from("/ws"), vec![(lib_p.clone(), lib_rs.into())]);
 
     let ping_def = definition(&mut idx, &lib_p, find_pos(lib_rs, "ping()\n"));
     assert_eq!(ping_def.len(), 1, "{ping_def:?}");
@@ -1888,7 +1852,7 @@ pub fn call_ping(e: impl_mod::Elem) -> u32 {
 
 #[test]
 fn extern_crate_alias_removed_on_live_edit_stops_resolving() {
-    let ws = TempWorkspace::new("extern-crate");
+    let ws = MemoryWorkspace::new("/ws");
     ws.write(
         "Cargo.toml",
         "[workspace]\nmembers = [\"dep_lib\", \"app\"]\nresolver = \"2\"\n",
@@ -1929,7 +1893,7 @@ pub fn make() -> aliased_dep::Widget {
 
 #[test]
 fn unsaved_file_through_symlink_and_all_cargo_targets() {
-    let ws = TempWorkspace::new("symlink-targets");
+    let ws = MemoryWorkspace::new("/ws");
     ws.write(
         "Cargo.toml",
         "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -1967,43 +1931,37 @@ fn unsaved_file_through_symlink_and_all_cargo_targets() {
 
     // Opening an unsaved file via a symlinked directory path and later saving it on disk
     // must map to the exact same FileId with zero duplicate references.
-    #[cfg(unix)]
-    {
-        let link_ws = TempWorkspace::new("symlink-alias");
-        let link_root = link_ws.root.join("linked");
-        std::os::unix::fs::symlink(&ws.root, &link_root).unwrap();
+    ws.symlink("/linked", "/ws");
+    let unsaved_via_link = PathBuf::from("/linked/src/new_unsaved.rs");
+    let unsaved_src = "use crate::LibItem;\npub fn fresh() -> LibItem { LibItem }\n";
+    idx.set_file_text(&unsaved_via_link, unsaved_src.into());
+    let fid_before = idx
+        .file_id(&unsaved_via_link)
+        .expect("unsaved file indexed");
 
-        let unsaved_via_link = link_root.join("src/new_unsaved.rs");
-        let unsaved_src = "use crate::LibItem;\npub fn fresh() -> LibItem { LibItem }\n";
-        idx.set_file_text(&unsaved_via_link, unsaved_src.into());
-        let fid_before = idx
-            .file_id(&unsaved_via_link)
-            .expect("unsaved file indexed");
+    // Now write the file to the virtual filesystem under the real path and close/reload the buffer.
+    let real_saved_p = ws.write("src/new_unsaved.rs", unsaved_src);
+    idx.close_file(&unsaved_via_link);
+    idx.reload_from_disk(&real_saved_p);
 
-        // Now write the file to disk under the real path and close/reload the buffer.
-        let real_saved_p = ws.write("src/new_unsaved.rs", unsaved_src);
-        idx.close_file(&unsaved_via_link);
-        idx.reload_from_disk(&real_saved_p);
-
-        assert_eq!(
-            idx.file_id(&real_saved_p),
-            Some(fid_before),
-            "unsaved symlink path and saved canonical path must share one FileId"
-        );
-        let refs = references(
-            &mut idx,
-            &lib_p,
-            find_pos(lib_rs, "LibItem;"),
-            ReferenceOptions {
-                include_declaration: false,
-                exclude_tests: false,
-            },
-        );
-        let new_file_hits: Vec<_> = refs.iter().filter(|l| l.path == real_saved_p).collect();
-        assert_eq!(
-            new_file_hits.len(),
-            3,
-            "expected exactly 3 references in new_unsaved.rs (no duplicate FileId): {new_file_hits:?}"
-        );
-    }
+    assert_eq!(
+        idx.file_id(&real_saved_p),
+        Some(fid_before),
+        "unsaved symlink path and saved canonical path must share one FileId"
+    );
+    let refs = references(
+        &mut idx,
+        &lib_p,
+        find_pos(lib_rs, "LibItem;"),
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests: false,
+        },
+    );
+    let new_file_hits: Vec<_> = refs.iter().filter(|l| l.path == real_saved_p).collect();
+    assert_eq!(
+        new_file_hits.len(),
+        3,
+        "expected exactly 3 references in new_unsaved.rs (no duplicate FileId): {new_file_hits:?}"
+    );
 }

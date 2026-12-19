@@ -1,4 +1,5 @@
 mod deps;
+mod fs;
 mod index;
 mod lsp;
 mod parse;

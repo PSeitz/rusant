@@ -1,11 +1,11 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use ra_ap_syntax::SmolStr;
 use rustc_hash::FxHashMap;
 
-use crate::index::canonicalize_or_keep;
+use crate::fs::{FileSystem, OsFileSystem};
 
 #[derive(Debug, Clone)]
 pub enum CrateSource {
@@ -14,27 +14,40 @@ pub enum CrateSource {
     Path(PathBuf),
 }
 
-#[derive(Default)]
 pub struct ExternalCrateCatalog {
+    fs: Arc<dyn FileSystem>,
     sources: FxHashMap<SmolStr, Vec<CrateSource>>,
     crate_to_package: FxHashMap<SmolStr, String>,
     cargo_home: Option<PathBuf>,
     sysroot_library: Option<Option<PathBuf>>,
 }
 
+impl Default for ExternalCrateCatalog {
+    fn default() -> Self {
+        Self {
+            fs: Arc::new(OsFileSystem),
+            sources: FxHashMap::default(),
+            crate_to_package: FxHashMap::default(),
+            cargo_home: None,
+            sysroot_library: None,
+        }
+    }
+}
+
 impl ExternalCrateCatalog {
-    pub fn build(cargo_locks: &[PathBuf]) -> Self {
+    pub fn build(cargo_locks: &[PathBuf], fs: Arc<dyn FileSystem>) -> Self {
         let cargo_home = std::env::var("CARGO_HOME")
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(std::env::var("HOME").ok()?).join(".cargo")));
         let mut catalog = Self {
+            fs,
             cargo_home,
             ..Default::default()
         };
         for lock in cargo_locks {
-            if let Some(tbl) = read_toml(lock) {
+            if let Some(tbl) = read_toml(catalog.fs.as_ref(), lock) {
                 catalog.parse_cargo_lock(&tbl);
             }
         }
@@ -61,22 +74,24 @@ impl ExternalCrateCatalog {
             .ancestors()
             .skip(1)
             .map(|d| d.join("Cargo.toml"))
-            .find(|p| p.is_file())?;
-        let crate_ident = read_package_name(&manifest)?.replace('-', "_");
+            .find(|p| self.fs.is_file(p))?;
+        let crate_ident = read_package_name(self.fs.as_ref(), &manifest)?.replace('-', "_");
         if !self.has_crate(&crate_ident) {
             return None;
         }
-        let canon_dir = canonicalize_or_keep(&self.crate_dir(&crate_ident)?);
+        let dir = self.crate_dir(&crate_ident)?;
+        let canon_dir = self.fs.canonicalize(&dir);
         canon_file.starts_with(&canon_dir).then_some(crate_ident)
     }
 
     pub fn crate_dir(&mut self, crate_ident: &str) -> Option<PathBuf> {
         if matches!(crate_ident, "std" | "core" | "alloc") {
             let dir = self.sysroot_library_dir()?.join(crate_ident);
-            return dir.is_dir().then_some(dir);
+            return self.fs.is_dir(&dir).then_some(dir);
         }
         let cargo_home = self.cargo_home.as_deref();
         let pkg = self.crate_to_package.get(crate_ident).map(String::as_str);
+        let fs = self.fs.as_ref();
         if let Some(found) = self
             .sources
             .get(crate_ident)
@@ -84,19 +99,23 @@ impl ExternalCrateCatalog {
             .flatten()
             .rev()
             .find_map(|src| match src {
-                CrateSource::Path(p) => p.is_dir().then(|| p.clone()),
-                CrateSource::Registry(dir_name) => registry_src_dirs(cargo_home?)
+                CrateSource::Path(p) => fs.is_dir(p).then(|| p.clone()),
+                CrateSource::Registry(dir_name) => registry_src_dirs(fs, cargo_home?)
+                    .into_iter()
                     .map(|d| d.join(dir_name))
-                    .find(|p| p.is_dir()),
-                CrateSource::Git(repo, rev) => find_git_checkout_dir(cargo_home?, pkg?, repo, rev),
+                    .find(|p| fs.is_dir(p)),
+                CrateSource::Git(repo, rev) => {
+                    find_git_checkout_dir(fs, cargo_home?, pkg?, repo, rev)
+                }
             })
         {
             return Some(found);
         }
-        find_newest_registry_dir(cargo_home?, pkg?)
+        find_newest_registry_dir(fs, cargo_home?, pkg?)
     }
 
     fn sysroot_library_dir(&mut self) -> Option<PathBuf> {
+        let fs = Arc::clone(&self.fs);
         self.sysroot_library
             .get_or_insert_with(|| {
                 let out = Command::new("rustc")
@@ -106,7 +125,7 @@ impl ExternalCrateCatalog {
                     .filter(|o| o.status.success())?;
                 let lib = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
                     .join("lib/rustlib/src/rust/library");
-                lib.is_dir().then(|| canonicalize_or_keep(&lib))
+                fs.is_dir(&lib).then(|| fs.canonicalize(&lib))
             })
             .clone()
     }
@@ -159,7 +178,7 @@ impl ExternalCrateCatalog {
         crate_dir: &Path,
     ) -> (Option<String>, FxHashMap<SmolStr, SmolStr>) {
         let mut aliases = FxHashMap::default();
-        let Some(tbl) = read_toml(&crate_dir.join("Cargo.toml")) else {
+        let Some(tbl) = read_toml(self.fs.as_ref(), &crate_dir.join("Cargo.toml")) else {
             return (None, aliases);
         };
         let containers = [
@@ -195,8 +214,8 @@ impl ExternalCrateCatalog {
                 if let Some(resolved) = spec
                     .get("path")
                     .and_then(toml::Value::as_str)
-                    .map(|pv| crate_dir.join(pv))
-                    .filter(|p| p.is_dir())
+                    .map(|pv| self.fs.canonicalize(&crate_dir.join(pv)))
+                    .filter(|p| self.fs.is_dir(p))
                 {
                     self.sources
                         .entry(pkg_ident)
@@ -209,26 +228,22 @@ impl ExternalCrateCatalog {
     }
 }
 
-fn child_paths(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
+fn registry_src_dirs(fs: &dyn FileSystem, cargo_home: &Path) -> Vec<PathBuf> {
+    fs.list_dir(&cargo_home.join("registry/src"))
 }
 
-fn registry_src_dirs(cargo_home: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    child_paths(&cargo_home.join("registry/src"))
-}
-
-fn find_newest_registry_dir(cargo_home: &Path, pkg_name: &str) -> Option<PathBuf> {
+fn find_newest_registry_dir(
+    fs: &dyn FileSystem,
+    cargo_home: &Path,
+    pkg_name: &str,
+) -> Option<PathBuf> {
     let prefix = format!("{pkg_name}-");
-    registry_src_dirs(cargo_home)
-        .flat_map(|reg| child_paths(&reg))
+    registry_src_dirs(fs, cargo_home)
+        .into_iter()
+        .flat_map(|reg| fs.list_dir(&reg))
         .filter_map(|path| {
-            let rest = path
-                .is_dir()
+            let rest = fs
+                .is_dir(&path)
                 .then(|| path.file_name()?.to_str()?.strip_prefix(&prefix))??;
             let ver: Vec<u32> = rest.as_bytes().first()?.is_ascii_digit().then(|| {
                 rest.split(|c: char| !c.is_ascii_digit())
@@ -242,30 +257,35 @@ fn find_newest_registry_dir(cargo_home: &Path, pkg_name: &str) -> Option<PathBuf
 }
 
 fn find_git_checkout_dir(
+    fs: &dyn FileSystem,
     cargo_home: &Path,
     pkg_name: &str,
     repo_hint: &str,
     rev_prefix: &str,
 ) -> Option<PathBuf> {
     let prefix = format!("{repo_hint}-");
-    let rev_dir = child_paths(&cargo_home.join("git/checkouts"))
+    let rev_dir = fs
+        .list_dir(&cargo_home.join("git/checkouts"))
+        .into_iter()
         .filter(|co| {
             co.file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
         })
         .map(|co| co.join(rev_prefix))
-        .find(|d| d.is_dir())?;
-    let has_pkg = |d: &Path| read_package_name(&d.join("Cargo.toml")).as_deref() == Some(pkg_name);
+        .find(|d| fs.is_dir(d))?;
+    let has_pkg =
+        |d: &Path| read_package_name(fs, &d.join("Cargo.toml")).as_deref() == Some(pkg_name);
     if has_pkg(&rev_dir) {
         return Some(rev_dir);
     }
-    child_paths(&rev_dir)
-        .find(|p| p.is_dir() && has_pkg(p))
+    fs.list_dir(&rev_dir)
+        .into_iter()
+        .find(|p| fs.is_dir(p) && has_pkg(p))
         .or(Some(rev_dir))
 }
 
-fn read_toml(toml_path: &Path) -> Option<toml::Table> {
-    fs::read_to_string(toml_path).ok()?.parse().ok()
+fn read_toml(fs: &dyn FileSystem, toml_path: &Path) -> Option<toml::Table> {
+    fs.read_to_string(toml_path).ok()?.parse().ok()
 }
 
 fn package_name_from_toml(tbl: &toml::Table) -> Option<String> {
@@ -275,10 +295,10 @@ fn package_name_from_toml(tbl: &toml::Table) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn manifest_has_workspace(manifest: &Path) -> bool {
-    read_toml(manifest).is_some_and(|t| t.contains_key("workspace"))
+pub fn manifest_has_workspace(fs: &dyn FileSystem, manifest: &Path) -> bool {
+    read_toml(fs, manifest).is_some_and(|t| t.contains_key("workspace"))
 }
 
-fn read_package_name(toml_path: &Path) -> Option<String> {
-    package_name_from_toml(&read_toml(toml_path)?)
+fn read_package_name(fs: &dyn FileSystem, toml_path: &Path) -> Option<String> {
+    package_name_from_toml(&read_toml(fs, toml_path)?)
 }
