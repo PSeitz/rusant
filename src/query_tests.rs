@@ -1965,3 +1965,350 @@ fn unsaved_file_through_symlink_and_all_cargo_targets() {
         "expected exactly 3 references in new_unsaved.rs (no duplicate FileId): {new_file_hits:?}"
     );
 }
+
+struct TestFixture {
+    index: WorkspaceIndex,
+    path: PathBuf,
+    src: String,
+}
+
+impl TestFixture {
+    fn single_file(src: &str) -> Self {
+        let path = PathBuf::from("/ws/src/lib.rs");
+        let index = memory_index(PathBuf::from("/ws"), vec![(path.clone(), src.to_string())]);
+        Self {
+            index,
+            path,
+            src: src.to_string(),
+        }
+    }
+
+    fn hover_in(&mut self, context: &str, needle: &str) -> String {
+        let pos = find_pos_in(&self.src, context, needle);
+        hover(&mut self.index, &self.path, pos)
+            .unwrap_or_else(|| panic!("expected hover for `{needle}` in `{context}`"))
+            .markdown
+    }
+
+    fn def_in(&mut self, context: &str, needle: &str) -> Position {
+        let pos = find_pos_in(&self.src, context, needle);
+        let locs = definition(&mut self.index, &self.path, pos);
+        assert_eq!(
+            locs.len(),
+            1,
+            "expected 1 definition for `{needle}` in `{context}`, got {locs:?}"
+        );
+        locs[0].span.start
+    }
+}
+
+#[test]
+fn async_block_and_async_closure_resolve_future_output() {
+    let mut f = TestFixture::single_file(
+        r#"
+pub struct Item {
+    pub id: u32,
+}
+
+pub async fn demo(flag: bool) {
+    let a = async { Item { id: 1 } }.await;
+    let _x = a.id;
+
+    let b = async {
+        if flag {
+            return Item { id: 2 };
+        }
+        Item { id: 3 }
+    }
+    .await;
+    let _y = b.id;
+
+    let make = async |v: u32| Item { id: v };
+    let c = make(7).await;
+    let _z = c.id;
+}
+"#,
+    );
+    let id_def = find_pos(&f.src, "id: u32");
+    assert_eq!(f.def_in("let _x = a.id", "id"), id_def);
+    assert_eq!(f.def_in("let _y = b.id", "id"), id_def);
+    assert_eq!(f.def_in("let _z = c.id", "id"), id_def);
+    assert!(f.hover_in("let _x = a.id", "_x").contains("u32"));
+    assert!(f.hover_in("let _z = c.id", "_z").contains("u32"));
+}
+
+#[test]
+fn inherent_impl_bounds_disambiguate_methods() {
+    let mut f = TestFixture::single_file(
+        r#"
+pub trait Alpha {}
+pub trait Beta {}
+pub struct A;
+pub struct B;
+pub struct C;
+impl Alpha for A {}
+impl Beta for B {}
+
+pub struct Left;
+pub struct Right;
+pub struct Fallback;
+pub struct Wrap<T>(pub T);
+
+impl<T: Alpha> Wrap<T> {
+    pub fn pick(&self) -> Left { Left }
+}
+
+impl<T: Beta> Wrap<T> {
+    pub fn pick(&self) -> Right { Right }
+}
+
+pub trait FallbackExt {
+    fn pick(&self) -> Fallback;
+}
+impl FallbackExt for Wrap<C> {
+    fn pick(&self) -> Fallback { Fallback }
+}
+
+pub fn demo(wa: Wrap<A>, wb: Wrap<B>, wc: Wrap<C>) {
+    let l = wa.pick();
+    let r = wb.pick();
+    let fb = wc.pick();
+    let _ = (l, r, fb);
+}
+"#,
+    );
+    assert_eq!(
+        f.def_in("let l = wa.pick()", "pick"),
+        find_pos(&f.src, "pick(&self) -> Left")
+    );
+    assert_eq!(
+        f.def_in("let r = wb.pick()", "pick"),
+        find_pos(&f.src, "pick(&self) -> Right")
+    );
+    assert_eq!(
+        f.def_in("let fb = wc.pick()", "pick"),
+        find_pos(&f.src, "pick(&self) -> Fallback { Fallback }")
+    );
+    assert!(f.hover_in("l = wa.pick()", "l").contains("Left"));
+    assert!(f.hover_in("r = wb.pick()", "r").contains("Right"));
+    assert!(f.hover_in("fb = wc.pick()", "fb").contains("Fallback"));
+}
+
+#[test]
+fn operator_overloading_resolves_custom_output_types() {
+    let mut f = TestFixture::single_file(
+        r#"
+use core::ops::{Add, Neg, Sub};
+
+pub struct Point;
+pub struct Delta {
+    pub mag: i32,
+}
+pub struct Inverted {
+    pub back: bool,
+}
+
+impl Sub<Point> for Point {
+    type Output = Delta;
+    fn sub(self, _rhs: Point) -> Delta { Delta { mag: 1 } }
+}
+
+impl Add<Delta> for Point {
+    type Output = Point;
+    fn add(self, _rhs: Delta) -> Point { Point }
+}
+
+impl Neg for Delta {
+    type Output = Inverted;
+    fn neg(self) -> Inverted { Inverted { back: true } }
+}
+
+pub fn demo(p1: Point, p2: Point) {
+    let d = p1 - p2;
+    let _m = d.mag;
+    let moved = Point + d;
+    let inv = -Delta { mag: 2 };
+    let _b = inv.back;
+    let shifted = 1u64 << 3u32;
+    let _ = (moved, shifted);
+}
+"#,
+    );
+    assert_eq!(
+        f.def_in("let _m = d.mag", "mag"),
+        find_pos(&f.src, "mag: i32")
+    );
+    assert_eq!(
+        f.def_in("let _b = inv.back", "back"),
+        find_pos(&f.src, "back: bool")
+    );
+    assert!(f.hover_in("let d = p1 - p2", "d").contains("Delta"));
+    assert!(
+        f.hover_in("let moved = Point + d", "moved")
+            .contains("Point")
+    );
+    assert!(f.hover_in("let inv = -Delta", "inv").contains("Inverted"));
+    assert!(f.hover_in("let shifted = 1u64", "shifted").contains("u64"));
+}
+
+#[test]
+fn trait_impl_specificity_prefers_concrete_over_generic_and_blanket() {
+    let mut f = TestFixture::single_file(
+        r#"
+pub trait Tag {
+    type Out;
+}
+
+pub struct Special;
+pub struct Other;
+pub struct Boxed<T>(pub T);
+
+pub struct GenericOut;
+pub struct WrapOut;
+pub struct SpecialOut;
+
+// Deliberately declare blanket and generic impls BEFORE the concrete impl.
+impl<T> Tag for T {
+    type Out = GenericOut;
+}
+impl<T> Tag for Boxed<T> {
+    type Out = WrapOut;
+}
+impl Tag for Boxed<Special> {
+    type Out = SpecialOut;
+}
+
+pub fn tag_out<T: Tag>(_v: T) -> T::Out {
+    loop {}
+}
+
+pub fn demo() {
+    let a = tag_out(Boxed(Special));
+    let b = tag_out(Boxed(Other));
+    let c = tag_out(Other);
+    let _ = (a, b, c);
+}
+"#,
+    );
+    let ha = f.hover_in("a = tag_out", "a");
+    let hb = f.hover_in("b = tag_out", "b");
+    let hc = f.hover_in("c = tag_out", "c");
+    assert!(ha.contains("SpecialOut"), "a hover: {ha}");
+    assert!(hb.contains("WrapOut"), "b hover: {hb}");
+    assert!(hc.contains("GenericOut"), "c hover: {hc}");
+}
+
+#[test]
+fn deref_and_array_to_slice_coercions_infer_generics() {
+    let mut f = TestFixture::single_file(
+        r#"
+use core::ops::Deref;
+
+pub struct Item {
+    pub tag: u16,
+}
+
+pub struct Holder<T>(pub T);
+
+impl<T> Deref for Holder<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
+pub fn first<T>(s: &[T]) -> &T {
+    &s[0]
+}
+
+pub fn borrow_ref<T>(x: &T) -> &T {
+    x
+}
+
+pub fn demo(v: Vec<Item>, arr: [Item; 2], h: Holder<Item>) {
+    let from_vec = first(&v);
+    let _t1 = from_vec.tag;
+    let from_arr = first(&arr);
+    let _t2 = from_arr.tag;
+    let from_holder: &Item = borrow_ref(&h);
+    let _t3 = from_holder.tag;
+}
+"#,
+    );
+    let tag_def = find_pos(&f.src, "tag: u16");
+    assert_eq!(f.def_in("let _t1 = from_vec.tag", "tag"), tag_def);
+    assert_eq!(f.def_in("let _t2 = from_arr.tag", "tag"), tag_def);
+    assert_eq!(f.def_in("let _t3 = from_holder.tag", "tag"), tag_def);
+    assert!(
+        f.hover_in("let from_vec = first", "from_vec")
+            .contains("&Item")
+    );
+    assert!(
+        f.hover_in("let from_arr = first", "from_arr")
+            .contains("&Item")
+    );
+}
+
+#[test]
+fn generic_associated_types_and_chained_associated_types() {
+    let mut f = TestFixture::single_file(
+        r#"
+pub struct Payload {
+    pub code: u8,
+}
+
+pub struct Wrapped<T> {
+    pub inner: T,
+}
+
+pub trait Lending {
+    type Item<U>;
+    fn get<U>(&self, v: U) -> Self::Item<U>;
+}
+
+pub struct Store;
+
+impl Lending for Store {
+    type Item<U> = Wrapped<U>;
+    fn get<U>(&self, v: U) -> Self::Item<U> {
+        Wrapped { inner: v }
+    }
+}
+
+pub trait MyIter {
+    type Item;
+}
+
+pub struct PayloadIter;
+impl MyIter for PayloadIter {
+    type Item = Payload;
+}
+
+pub trait Container {
+    type Iter: MyIter;
+}
+
+pub struct Bucket;
+impl Container for Bucket {
+    type Iter = PayloadIter;
+}
+
+pub fn first_item<C: Container>(_c: C) -> C::Iter::Item {
+    loop {}
+}
+
+pub fn demo(s: Store, b: Bucket) {
+    let w = s.get(Payload { code: 9 });
+    let _c1 = w.inner.code;
+    let p = first_item(b);
+    let _c2 = p.code;
+}
+"#,
+    );
+    let code_def = find_pos(&f.src, "code: u8");
+    assert_eq!(f.def_in("let _c1 = w.inner.code", "code"), code_def);
+    assert_eq!(f.def_in("let _c2 = p.code", "code"), code_def);
+    assert!(
+        f.hover_in("let w = s.get", "w")
+            .contains("Wrapped<Payload>")
+    );
+    assert!(f.hover_in("let p = first_item", "p").contains("Payload"));
+}

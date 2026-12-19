@@ -176,6 +176,39 @@ impl<'a> BodyInferer<'a> {
     fn unify(&mut self, a: &Type, b: &Type) {
         self.solver.table.unify(a, b);
     }
+    /// Unify `expected` and `actual`, falling back to deref / array-to-slice coercion
+    /// (`&String -> &str`, `&Vec<T> -> &[T]`, `&[T; N] -> &[T]`, `&SmartPtr<T> -> &T`, `&&T -> &T`).
+    fn coerce_unify(&mut self, expected: &Type, actual: &Type) {
+        if self.solver.table.unify(expected, actual) {
+            return;
+        }
+        let exp = self.solver.table.follow_bindings(expected);
+        let act = self.solver.table.follow_bindings(actual);
+        if let (
+            Type::Ref {
+                inner: exp_inner, ..
+            },
+            Type::Ref {
+                inner: act_inner, ..
+            },
+        ) = (exp, act)
+        {
+            for step in self.solver.autoderef_chain(&act_inner).into_iter().skip(1) {
+                if self.solver.table.unify(&exp_inner, &step) {
+                    return;
+                }
+            }
+        }
+    }
+    fn future_output(&mut self, ty: Option<&Type>) -> Option<Type> {
+        let out = self.solver.core_trait_associated_type(
+            self.resolve_expected(ty)?,
+            "Future",
+            Vec::new(),
+            "Output",
+        );
+        (!out.is_unknown()).then_some(out)
+    }
     fn bind_opt_pat(&mut self, pat: Option<ast::Pat>, ty: &Type) {
         if let Some(p) = pat {
             self.bind_pat(&p, ty);
@@ -573,7 +606,17 @@ impl<'a> BodyInferer<'a> {
     }
 
     fn infer_block(&mut self, block: &ast::BlockExpr, expected: Option<&Type>) -> Type {
-        self.with_local_scope(|this| {
+        let is_async = block.async_token().is_some();
+        let inner_expected = if is_async {
+            self.future_output(expected)
+        } else {
+            expected.cloned()
+        };
+        let saved_return = is_async.then(|| {
+            let next_ret = inner_expected.clone().unwrap_or_else(|| self.new_var());
+            std::mem::replace(&mut self.return_type, next_ret)
+        });
+        let last = self.with_local_scope(|this| {
             let mut last = Type::unit();
             if let Some(sl) = block.stmt_list() {
                 let bscope = block_scope_from_stmt_list(this.solver.index, this.file_id, &sl);
@@ -602,14 +645,23 @@ impl<'a> BodyInferer<'a> {
                     }
                 }
                 if let Some(tail) = sl.tail_expr() {
-                    last = this.infer_expr(&tail, expected);
+                    last = this.infer_expr(&tail, inner_expected.as_ref());
                 }
                 if pushed {
                     this.scope.local_scopes.pop();
                 }
             }
             last
-        })
+        });
+        if let Some(saved) = saved_return {
+            let async_ret = std::mem::replace(&mut self.return_type, saved);
+            self.coerce_unify(&async_ret, &last);
+            let output = self.resolve_type(&async_ret);
+            self.solver
+                .wrap_future(if output.is_unresolved() { last } else { output })
+        } else {
+            last
+        }
     }
 
     fn infer_opt_block(&mut self, block: Option<ast::BlockExpr>, expected: Option<&Type>) -> Type {
@@ -672,8 +724,30 @@ impl<'a> BodyInferer<'a> {
                             .core_trait_associated_type(other, "Deref", Vec::new(), "Target")
                     }
                 },
-                (Some(ast::UnaryOp::Not | ast::UnaryOp::Neg), Some(e)) => {
-                    self.infer_expr(&e, expected)
+                (Some(op @ (ast::UnaryOp::Not | ast::UnaryOp::Neg)), Some(e)) => {
+                    let t = self.infer_expr(&e, None);
+                    let resolved = self.solver.table.follow_bindings(&t);
+                    if matches!(resolved, Type::Primitive(_))
+                        || self.solver.table.is_int_var(&resolved)
+                        || self.solver.table.is_float_var(&resolved)
+                    {
+                        if let Some(exp) = expected {
+                            self.unify(exp, &t);
+                        }
+                        t
+                    } else {
+                        let trait_name = match op {
+                            ast::UnaryOp::Neg => "Neg",
+                            _ => "Not",
+                        };
+                        let out = self.solver.core_trait_associated_type(
+                            resolved,
+                            trait_name,
+                            Vec::new(),
+                            "Output",
+                        );
+                        if out.is_unknown() { t } else { out }
+                    }
                 }
                 (None, Some(e)) => self.infer_expr(&e, None),
             },
@@ -750,7 +824,7 @@ impl<'a> BodyInferer<'a> {
             _ => Type::Unknown,
         };
         if let Some(exp) = expected {
-            self.unify(&ty, exp);
+            self.coerce_unify(exp, &ty);
         }
         let resolve_type = self.resolve_type(&ty);
         self.result.types.insert(
@@ -889,7 +963,7 @@ impl<'a> BodyInferer<'a> {
             };
             let arg_ty = self.infer_expr(&arg_expr, exp_arg.as_ref());
             if let Some(pty) = exp_param {
-                self.unify(&pty, &arg_ty);
+                self.coerce_unify(&pty, &arg_ty);
             }
         }
         self.resolve_type(&sig.ret)
@@ -1011,18 +1085,74 @@ impl<'a> BodyInferer<'a> {
         }
         let is_cmp = matches!(op, Some(ast::BinaryOp::CmpOp(_)));
         let is_assign = matches!(op, Some(ast::BinaryOp::Assignment { .. }));
-        let lhs = self.infer_opt_expr(
-            be.lhs(),
-            (!is_cmp && !is_assign).then_some(expected).flatten(),
-        );
-        self.infer_opt_expr(be.rhs(), Some(&lhs));
-        if is_cmp {
-            bool_ty
-        } else if is_assign {
-            Type::unit()
-        } else {
-            lhs
+        if is_cmp || is_assign {
+            let lhs = self.infer_opt_expr(be.lhs(), None);
+            let rhs_exp = matches!(
+                op,
+                Some(ast::BinaryOp::Assignment {
+                    op: None
+                        | Some(
+                            ast::ArithOp::Add
+                                | ast::ArithOp::Sub
+                                | ast::ArithOp::Mul
+                                | ast::ArithOp::Div
+                                | ast::ArithOp::Rem
+                                | ast::ArithOp::BitAnd
+                                | ast::ArithOp::BitOr
+                                | ast::ArithOp::BitXor
+                        )
+                }) | Some(ast::BinaryOp::CmpOp(_))
+            )
+            .then_some(&lhs);
+            self.infer_opt_expr(be.rhs(), rhs_exp);
+            return if is_cmp { bool_ty } else { Type::unit() };
         }
+        let arith = match op {
+            Some(ast::BinaryOp::ArithOp(a)) => Some(a),
+            _ => None,
+        };
+        let is_shift = matches!(arith, Some(ast::ArithOp::Shl | ast::ArithOp::Shr));
+        let lhs = self.infer_opt_expr(be.lhs(), None);
+        let lhs_resolved = self.solver.table.follow_bindings(&lhs);
+        let is_numeric = matches!(lhs_resolved, Type::Primitive(_))
+            || self.solver.table.is_int_var(&lhs_resolved)
+            || self.solver.table.is_float_var(&lhs_resolved);
+        if is_numeric {
+            if let Some(exp) = expected {
+                self.unify(exp, &lhs);
+            }
+            self.infer_opt_expr(be.rhs(), (!is_shift).then_some(&lhs));
+            return lhs;
+        }
+        let rhs = self.infer_opt_expr(be.rhs(), None);
+        if let Some(a) = arith {
+            let trait_name = match a {
+                ast::ArithOp::Add => "Add",
+                ast::ArithOp::Sub => "Sub",
+                ast::ArithOp::Mul => "Mul",
+                ast::ArithOp::Div => "Div",
+                ast::ArithOp::Rem => "Rem",
+                ast::ArithOp::BitAnd => "BitAnd",
+                ast::ArithOp::BitOr => "BitOr",
+                ast::ArithOp::BitXor => "BitXor",
+                ast::ArithOp::Shl => "Shl",
+                ast::ArithOp::Shr => "Shr",
+            };
+            let rhs_resolved = self.resolve_type(&rhs);
+            let out = self.solver.core_trait_associated_type(
+                lhs_resolved,
+                trait_name,
+                vec![rhs_resolved],
+                "Output",
+            );
+            if !out.is_unknown() {
+                return out;
+            }
+        }
+        if !is_shift {
+            self.unify(&lhs, &rhs);
+        }
+        lhs
     }
 
     fn infer_if_expr(&mut self, ie: &ast::IfExpr, expected: Option<&Type>) -> Type {
@@ -1128,12 +1258,24 @@ impl<'a> BodyInferer<'a> {
                 .ret_type()
                 .and_then(|r| r.ty())
                 .map(|t| this.type_from_syntax(&t));
+            let is_async = ce.async_token().is_some();
+            let inner_exp_ret = if is_async {
+                this.future_output(exp_ret.as_ref())
+            } else {
+                exp_ret
+            };
             let body_ty = ce.body().map_or_else(Type::unit, |b| {
-                this.infer_expr(&b, explicit_ret.as_ref().or(exp_ret.as_ref()))
+                this.infer_expr(&b, explicit_ret.as_ref().or(inner_exp_ret.as_ref()))
             });
+            let ret = explicit_ret.unwrap_or(body_ty);
+            let ret = if is_async {
+                this.solver.wrap_future(ret)
+            } else {
+                ret
+            };
             Type::Fn {
                 params: param_tys,
-                ret: Box::new(explicit_ret.unwrap_or(body_ty)),
+                ret: Box::new(ret),
                 is_closure: true,
             }
         })

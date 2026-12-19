@@ -567,6 +567,18 @@ const CORE_TRAIT_PATHS: &[(&str, &[&str])] = &[
     ("FnOnce", &["ops", "FnOnce"]),
     ("FnMut", &["ops", "FnMut"]),
     ("Fn", &["ops", "Fn"]),
+    ("Add", &["ops", "Add"]),
+    ("Sub", &["ops", "Sub"]),
+    ("Mul", &["ops", "Mul"]),
+    ("Div", &["ops", "Div"]),
+    ("Rem", &["ops", "Rem"]),
+    ("BitAnd", &["ops", "BitAnd"]),
+    ("BitOr", &["ops", "BitOr"]),
+    ("BitXor", &["ops", "BitXor"]),
+    ("Shl", &["ops", "Shl"]),
+    ("Shr", &["ops", "Shr"]),
+    ("Neg", &["ops", "Neg"]),
+    ("Not", &["ops", "Not"]),
 ];
 
 pub fn resolve_core_item(index: &mut WorkspaceIndex, segs: &[&str]) -> Option<DefRef> {

@@ -40,7 +40,13 @@ impl ExternalCrateCatalog {
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from(std::env::var("HOME").ok()?).join(".cargo")));
+            .or_else(|| {
+                std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".cargo"))
+            });
         let mut catalog = Self {
             fs,
             cargo_home,
