@@ -630,7 +630,7 @@ impl WorkspaceIndex {
             .collect()
     }
 
-    fn cached_syntax(&mut self, file_id: FileId) -> Option<SourceFile> {
+    pub fn cached_syntax(&mut self, file_id: FileId) -> Option<SourceFile> {
         let pos = self
             .syntax_cache
             .iter()
@@ -646,7 +646,7 @@ impl WorkspaceIndex {
             return sf;
         }
         let sf = parse_source_file(text);
-        if self.syntax_cache.len() >= 64 {
+        if self.syntax_cache.len() >= 256 {
             self.syntax_cache.remove(0);
         }
         self.syntax_cache.push((file_id, sf.clone()));

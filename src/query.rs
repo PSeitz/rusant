@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use ra_ap_syntax::ast::{self, HasName};
+use ra_ap_syntax::ast::{self, HasArgList, HasName};
 use ra_ap_syntax::{
     AstNode, NodeOrToken, SmolStr, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken, TextRange,
     TextSize, WalkEvent,
@@ -805,7 +805,9 @@ fn find_references(
         let Some(ftext) = index.file_text(&fpath) else {
             continue;
         };
-        let sf = index.file_syntax_with_text(fid, &ftext);
+        let sf = index
+            .cached_syntax(fid)
+            .unwrap_or_else(|| crate::parse::parse_source_file(&ftext));
         let mut fline = None;
         let mut other_cache = BodyTypeCache::default();
         let bcache = if fid == cur_fid {
@@ -896,41 +898,79 @@ fn find_references(
 enum ReferenceSyntaxFilter {
     Any,
     Field,
-    Method { has_self: bool },
-    NonMember,
+    Method {
+        has_self: bool,
+        arg_count: Option<usize>,
+    },
+    NonMember {
+        fn_arg_count: Option<usize>,
+    },
+}
+
+fn uniform_param_count(index: &mut WorkspaceIndex, defs: &[DefRef]) -> Option<usize> {
+    let mut expected = None;
+    for &dref in defs {
+        let count = index
+            .def_node::<ast::Fn>(dref)?
+            .param_list()?
+            .params()
+            .count();
+        if let Some(prev) = expected {
+            if prev != count {
+                return None;
+            }
+        } else {
+            expected = Some(count);
+        }
+    }
+    expected
 }
 
 fn reference_syntax_filter(
-    index: &WorkspaceIndex,
+    index: &mut WorkspaceIndex,
     target: &FxHashSet<ResolvedItem>,
 ) -> ReferenceSyntaxFilter {
-    let defs: Vec<_> = target
-        .iter()
-        .filter_map(|it| Some(index.get_def(it.as_def()?)))
-        .collect();
+    let drefs: Vec<DefRef> = target.iter().filter_map(ResolvedItem::as_def).collect();
+    if drefs.is_empty() || drefs.len() != target.len() {
+        return ReferenceSyntaxFilter::Any;
+    }
+    let defs: Vec<_> = drefs.iter().map(|&r| index.get_def(r)).collect();
     let has_member = defs
         .iter()
         .any(|d| matches!(d.kind, DefKind::Field | DefKind::Method | DefKind::Variant));
-    if defs.is_empty() || defs.len() != target.len() {
-        ReferenceSyntaxFilter::Any
-    } else if defs.iter().all(|d| d.kind == DefKind::Field) {
+    if defs.iter().all(|d| d.kind == DefKind::Field) {
         ReferenceSyntaxFilter::Field
     } else if defs
         .iter()
         .all(|d| d.kind == DefKind::Method && d.has_self == defs[0].has_self)
     {
+        let has_self = defs[0].has_self;
         ReferenceSyntaxFilter::Method {
-            has_self: defs[0].has_self,
+            has_self,
+            arg_count: uniform_param_count(index, &drefs),
         }
     } else if !has_member
         && defs
             .iter()
             .all(|d| !matches!(d.kind, DefKind::Macro | DefKind::Module))
     {
-        ReferenceSyntaxFilter::NonMember
+        let fn_arg_count = defs
+            .iter()
+            .all(|d| d.kind == DefKind::Function)
+            .then(|| uniform_param_count(index, &drefs))
+            .flatten();
+        ReferenceSyntaxFilter::NonMember { fn_arg_count }
     } else {
         ReferenceSyntaxFilter::Any
     }
+}
+
+fn direct_call_arg_count(path: &ast::Path) -> Option<usize> {
+    let path_expr = ast::PathExpr::cast(path.syntax().parent()?)?;
+    let call = ast::CallExpr::cast(path_expr.syntax().parent()?)?;
+    (call.expr()?.syntax() == path_expr.syntax())
+        .then(|| call.arg_list().map(|al| al.args().count()))
+        .flatten()
 }
 
 fn token_matches_reference_syntax(tok: &SyntaxToken, filter: ReferenceSyntaxFilter) -> bool {
@@ -947,8 +987,15 @@ fn token_matches_reference_syntax(tok: &SyntaxToken, filter: ReferenceSyntaxFilt
                 gpk == Some(SyntaxKind::RECORD_FIELD)
                     || ast::RecordPatField::for_field_name(&name).is_some()
             }
-            ReferenceSyntaxFilter::Method { .. } => gpk == Some(SyntaxKind::FN),
-            ReferenceSyntaxFilter::NonMember => gpk != Some(SyntaxKind::RECORD_FIELD),
+            ReferenceSyntaxFilter::Method { arg_count, .. } => {
+                gpk == Some(SyntaxKind::FN)
+                    && arg_count.is_none_or(|n| {
+                        gp.and_then(ast::Fn::cast)
+                            .and_then(|f| f.param_list())
+                            .is_none_or(|pl| pl.params().count() == n)
+                    })
+            }
+            ReferenceSyntaxFilter::NonMember { .. } => gpk != Some(SyntaxKind::RECORD_FIELD),
             ReferenceSyntaxFilter::Any => true,
         };
     }
@@ -958,15 +1005,47 @@ fn token_matches_reference_syntax(tok: &SyntaxToken, filter: ReferenceSyntaxFilt
     match (filter, member_access_kind(&parent)) {
         (ReferenceSyntaxFilter::Field, Some(k)) => k != SyntaxKind::METHOD_CALL_EXPR,
         (ReferenceSyntaxFilter::Field, None) => ast::RecordExprField::for_field_name(&nr).is_some(),
-        (ReferenceSyntaxFilter::Method { has_self }, Some(SyntaxKind::METHOD_CALL_EXPR)) => {
+        (
+            ReferenceSyntaxFilter::Method {
+                has_self,
+                arg_count,
+            },
+            Some(SyntaxKind::METHOD_CALL_EXPR),
+        ) => {
             has_self
+                && arg_count.is_none_or(|n| {
+                    gp.and_then(ast::MethodCallExpr::cast)
+                        .and_then(|mc| mc.arg_list())
+                        .is_none_or(|al| al.args().count() == n)
+                })
         }
         (ReferenceSyntaxFilter::Method { .. }, Some(_)) => false,
-        (ReferenceSyntaxFilter::Method { .. }, None) => gp
+        (
+            ReferenceSyntaxFilter::Method {
+                has_self,
+                arg_count,
+            },
+            None,
+        ) => gp
             .filter(|s| s.kind() == SyntaxKind::PATH_SEGMENT)
             .and_then(|s| ast::Path::cast(s.parent()?))
-            .is_some_and(|fp| fp.parent_path().is_none() && fp.qualifier().is_some()),
-        (ReferenceSyntaxFilter::NonMember, m) => m.is_none(),
+            .is_some_and(|fp| {
+                fp.parent_path().is_none()
+                    && fp.qualifier().is_some()
+                    && arg_count.is_none_or(|n| {
+                        direct_call_arg_count(&fp).is_none_or(|c| c == n + usize::from(has_self))
+                    })
+            }),
+        (ReferenceSyntaxFilter::NonMember { fn_arg_count }, m) => {
+            m.is_none()
+                && fn_arg_count.is_none_or(|n| {
+                    gp.filter(|s| s.kind() == SyntaxKind::PATH_SEGMENT)
+                        .and_then(|s| ast::Path::cast(s.parent()?))
+                        .filter(|fp| fp.parent_path().is_none())
+                        .and_then(|fp| direct_call_arg_count(&fp))
+                        .is_none_or(|c| c == n)
+                })
+        }
         (ReferenceSyntaxFilter::Any, _) => true,
     }
 }
