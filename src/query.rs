@@ -11,9 +11,10 @@ use crate::index::{DefRef, FileId, ImplRef, ModId, WorkspaceIndex};
 use crate::parse::{
     DefKind, DefOwner, ImplTarget, LineIndex, Position, Span, extract_doc_comments, has_test_attr,
     is_valid_rust_identifier, item_header, node_is_test, path_segments, strip_raw_prefix,
+    type_params_of,
 };
 use crate::resolve::{
-    Namespace, ResolvedItem, block_scopes_at, resolve_path, resolve_use_path_from,
+    Namespace, ResolvedItem, block_scopes_at, in_scope_traits, resolve_path, resolve_use_path_from,
 };
 use crate::ty::{BodyTypes, Solver, Type, TypeScope, infer_body};
 
@@ -637,18 +638,127 @@ fn file_may_reference(
             if def.owner == DefOwner::Local {
                 return fid == dref.file_id;
             }
+            let tmod = index.def_mod_id(dref);
+            if !index.crate_can_reach(file.crate_id, tmod.crate_id) {
+                return false;
+            }
             if def.is_pub || def.kind == DefKind::Variant {
                 return true;
             }
-            let tmod = index.def_mod_id(dref);
             file.crate_id == tmod.crate_id
                 && (def.owner != DefOwner::Module
                     || def.kind == DefKind::Macro
                     || fid == dref.file_id
                     || index.is_descendant_module(&file.inline_module(0), &tmod))
         }
-        _ => true,
+        ResolvedItem::Module(ref mid) => index.crate_can_reach(file.crate_id, mid.crate_id),
+        ResolvedItem::Primitive(_) => true,
     })
+}
+
+/// For inherent associated functions without `self` (e.g. `Foo::new`), returns the set of
+/// type names (including `use`/`type` aliases) that can appear directly before `::method`.
+fn inherent_assoc_qualifiers(
+    index: &WorkspaceIndex,
+    target: &FxHashSet<ResolvedItem>,
+) -> Option<FxHashSet<SmolStr>> {
+    let mut seeds = Vec::new();
+    for item in target {
+        let dref = item.as_def()?;
+        let def = index.get_def(dref);
+        if def.kind != DefKind::Method || def.has_self {
+            return None;
+        }
+        let DefOwner::Impl(impl_idx) = def.owner else {
+            return None;
+        };
+        let imp = index.get_impl(ImplRef {
+            file_id: dref.file_id,
+            impl_idx,
+        });
+        if imp.trait_name.is_some() {
+            return None;
+        }
+        let ImplTarget::Named(name) = &imp.target else {
+            return None;
+        };
+        seeds.push(name.clone());
+    }
+    (!seeds.is_empty()).then(|| index.alias_names(&seeds, true).into_iter().collect())
+}
+
+fn qualifier_matches_inherent_type(qual: &ast::Path, allowed: &FxHashSet<SmolStr>) -> bool {
+    let Some(seg) = qual.segment() else {
+        return true;
+    };
+    if seg.type_anchor().is_some() || seg.self_type_token().is_some() {
+        return true;
+    }
+    let Some(nr) = seg.name_ref() else {
+        return true;
+    };
+    // Allow associated-type qualifiers like `T::Assoc::new` or `Self::Assoc::new`.
+    if let Some(prev_seg) = qual.qualifier().and_then(|q| q.segment())
+        && (prev_seg.type_anchor().is_some()
+            || prev_seg.self_type_token().is_some()
+            || prev_seg
+                .name_ref()
+                .and_then(|n| n.text().chars().next())
+                .is_some_and(char::is_uppercase))
+    {
+        return true;
+    }
+    allowed.contains(strip_raw_prefix(nr.text()))
+}
+
+/// If every target is a method of the same trait `T` and the trait method cannot be called on
+/// `dyn T` (by-value `self`, generic method, or no `self`), callers must have `T` in scope.
+fn required_method_trait(
+    index: &mut WorkspaceIndex,
+    target: &FxHashSet<ResolvedItem>,
+) -> Option<DefRef> {
+    let mut trait_def = None;
+    let mut trait_method = None;
+    for item in target {
+        let dref = item.as_def()?;
+        let def = index.get_def(dref);
+        if def.kind != DefKind::Method {
+            return None;
+        }
+        let owner_trait = match def.owner {
+            DefOwner::Def(_) => index
+                .parent_of(dref)
+                .filter(|&p| index.get_def(p).kind == DefKind::Trait)?,
+            DefOwner::Impl(impl_idx) => {
+                let iref = ImplRef {
+                    file_id: dref.file_id,
+                    impl_idx,
+                };
+                index.get_impl(iref).trait_name.as_ref()?;
+                impl_trait_def(&mut Solver::new(index), iref)?
+            }
+            DefOwner::Module | DefOwner::Local => return None,
+        };
+        if let Some(prev) = trait_def {
+            if prev != owner_trait {
+                return None;
+            }
+        } else {
+            trait_def = Some(owner_trait);
+        }
+        if index.parent_of(dref) == Some(owner_trait) {
+            trait_method = Some(dref);
+        }
+    }
+    let tdef = trait_def?;
+    let mdef = trait_method?;
+    let fn_node = index.def_node::<ast::Fn>(mdef)?;
+    let is_non_dyn = !type_params_of(&fn_node).is_empty()
+        || match fn_node.param_list().and_then(|pl| pl.self_param()) {
+            None => true,
+            Some(sp) => sp.amp_token().is_none() && sp.ty().is_none(),
+        };
+    is_non_dyn.then_some(tdef)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -763,6 +873,13 @@ fn find_references(
     let pre_filter = target.as_ref().map_or(ReferenceSyntaxFilter::Any, |t| {
         reference_syntax_filter(index, t)
     });
+    let required_trait = target
+        .as_ref()
+        .and_then(|t| required_method_trait(index, t));
+    let assoc_qualifiers = target
+        .as_ref()
+        .and_then(|t| inherent_assoc_qualifiers(index, t));
+    let mut mod_has_required_trait: FxHashMap<ModId, bool> = FxHashMap::default();
     let can_be_use_aliased = !matches!(
         pre_filter,
         ReferenceSyntaxFilter::Field | ReferenceSyntaxFilter::Method { .. }
@@ -838,6 +955,33 @@ fn find_references(
                 || !token_matches_reference_syntax(&tok, pre_filter)
             {
                 continue;
+            }
+            if let Some(allowed) = &assoc_qualifiers
+                && let Some(qual) = tok
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .filter(|s| s.kind() == SyntaxKind::PATH_SEGMENT)
+                    .and_then(|s| ast::Path::cast(s.parent()?))
+                    .and_then(|fp| fp.qualifier())
+                && !qualifier_matches_inherent_type(&qual, allowed)
+            {
+                continue;
+            }
+            if let Some(req_trait) = required_trait
+                && let Some(parent) = tok.parent()
+                && member_access_kind(&parent) == Some(SyntaxKind::METHOD_CALL_EXPR)
+            {
+                let mod_id = index.enclosing_mod_id(fid, &parent);
+                let in_mod = *mod_has_required_trait
+                    .entry(mod_id.clone())
+                    .or_insert_with(|| in_scope_traits(index, &mod_id, &[]).contains(&req_trait));
+                if !in_mod
+                    && block_scopes_at(index, fid, &parent)
+                        .iter()
+                        .all(|bs| bs.uses.is_empty())
+                {
+                    continue;
+                }
             }
             let matched = match &target {
                 None => {

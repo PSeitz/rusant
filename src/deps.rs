@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use ra_ap_syntax::SmolStr;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::fs::{FileSystem, OsFileSystem};
 
@@ -14,10 +14,18 @@ pub enum CrateSource {
     Path(PathBuf),
 }
 
+pub struct ManifestInfo {
+    pub package_name: Option<String>,
+    pub lib_name: Option<String>,
+    pub extern_aliases: FxHashMap<SmolStr, SmolStr>,
+    pub direct_deps: FxHashSet<SmolStr>,
+}
+
 pub struct ExternalCrateCatalog {
     fs: Arc<dyn FileSystem>,
     sources: FxHashMap<SmolStr, Vec<CrateSource>>,
     crate_to_package: FxHashMap<SmolStr, String>,
+    workspace_dep_packages: FxHashMap<SmolStr, SmolStr>,
     cargo_home: Option<PathBuf>,
     sysroot_library: Option<Option<PathBuf>>,
 }
@@ -28,6 +36,7 @@ impl Default for ExternalCrateCatalog {
             fs: Arc::new(OsFileSystem),
             sources: FxHashMap::default(),
             crate_to_package: FxHashMap::default(),
+            workspace_dep_packages: FxHashMap::default(),
             cargo_home: None,
             sysroot_library: None,
         }
@@ -174,58 +183,100 @@ impl ExternalCrateCatalog {
         }
     }
 
-    pub fn register_manifest(
-        &mut self,
-        crate_dir: &Path,
-    ) -> (Option<String>, FxHashMap<SmolStr, SmolStr>) {
-        let mut aliases = FxHashMap::default();
-        let Some(tbl) = read_toml(self.fs.as_ref(), &crate_dir.join("Cargo.toml")) else {
-            return (None, aliases);
+    pub fn register_manifest(&mut self, crate_dir: &Path) -> ManifestInfo {
+        let mut info = ManifestInfo {
+            package_name: None,
+            lib_name: None,
+            extern_aliases: FxHashMap::default(),
+            direct_deps: FxHashSet::default(),
         };
-        let containers = [
-            Some(&tbl),
-            tbl.get("workspace").and_then(toml::Value::as_table),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(
-            tbl.get("target")
-                .and_then(toml::Value::as_table)
-                .into_iter()
-                .flat_map(|t| t.values().filter_map(toml::Value::as_table)),
-        );
-        for c in containers {
-            for (key, spec) in ["dependencies", "dev-dependencies", "build-dependencies"]
-                .into_iter()
-                .filter_map(|s| c.get(s)?.as_table())
-                .flatten()
-            {
+        let Some(tbl) = read_toml(self.fs.as_ref(), &crate_dir.join("Cargo.toml")) else {
+            return info;
+        };
+        info.package_name = package_name_from_toml(&tbl);
+        info.lib_name = tbl
+            .get("lib")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string);
+
+        if let Some(ws_deps) = tbl
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .and_then(|w| w.get("dependencies"))
+            .and_then(toml::Value::as_table)
+        {
+            for (key, spec) in ws_deps {
                 let alias_ident = SmolStr::new(key.replace('-', "_"));
                 let pkg_name = spec
                     .get("package")
                     .and_then(toml::Value::as_str)
                     .unwrap_or(key);
                 let pkg_ident = SmolStr::new(pkg_name.replace('-', "_"));
-                if pkg_ident != alias_ident {
-                    aliases.insert(alias_ident.clone(), pkg_ident.clone());
-                }
-                self.crate_to_package
-                    .entry(pkg_ident.clone())
-                    .or_insert_with(|| pkg_name.to_string());
-                if let Some(resolved) = spec
-                    .get("path")
-                    .and_then(toml::Value::as_str)
-                    .map(|pv| self.fs.canonicalize(&crate_dir.join(pv)))
-                    .filter(|p| self.fs.is_dir(p))
-                {
-                    self.sources
-                        .entry(pkg_ident)
-                        .or_default()
-                        .push(CrateSource::Path(resolved));
-                }
+                self.workspace_dep_packages
+                    .insert(alias_ident, pkg_ident.clone());
+                self.register_dep_spec(crate_dir, pkg_name, pkg_ident, spec);
             }
         }
-        (package_name_from_toml(&tbl), aliases)
+
+        let pkg_containers = std::iter::once(&tbl).chain(
+            tbl.get("target")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(|t| t.values().filter_map(toml::Value::as_table)),
+        );
+        for c in pkg_containers {
+            for (key, spec) in ["dependencies", "dev-dependencies", "build-dependencies"]
+                .into_iter()
+                .filter_map(|s| c.get(s)?.as_table())
+                .flatten()
+            {
+                let alias_ident = SmolStr::new(key.replace('-', "_"));
+                let explicit_pkg = spec.get("package").and_then(toml::Value::as_str);
+                let pkg_ident = if let Some(pkg) = explicit_pkg {
+                    SmolStr::new(pkg.replace('-', "_"))
+                } else if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                    self.workspace_dep_packages
+                        .get(&alias_ident)
+                        .cloned()
+                        .unwrap_or_else(|| alias_ident.clone())
+                } else {
+                    alias_ident.clone()
+                };
+                if pkg_ident != alias_ident {
+                    info.extern_aliases
+                        .insert(alias_ident.clone(), pkg_ident.clone());
+                }
+                info.direct_deps.insert(pkg_ident.clone());
+                info.direct_deps.insert(alias_ident);
+                self.register_dep_spec(crate_dir, explicit_pkg.unwrap_or(key), pkg_ident, spec);
+            }
+        }
+        info
+    }
+
+    fn register_dep_spec(
+        &mut self,
+        crate_dir: &Path,
+        pkg_name: &str,
+        pkg_ident: SmolStr,
+        spec: &toml::Value,
+    ) {
+        self.crate_to_package
+            .entry(pkg_ident.clone())
+            .or_insert_with(|| pkg_name.to_string());
+        if let Some(resolved) = spec
+            .get("path")
+            .and_then(toml::Value::as_str)
+            .map(|pv| self.fs.canonicalize(&crate_dir.join(pv)))
+            .filter(|p| self.fs.is_dir(p))
+        {
+            self.sources
+                .entry(pkg_ident)
+                .or_default()
+                .push(CrateSource::Path(resolved));
+        }
     }
 }
 

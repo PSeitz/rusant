@@ -90,6 +90,9 @@ pub struct Crate {
     pub root_dir: PathBuf,
     pub src_dir: PathBuf,
     pub root_file: Option<PathBuf>,
+    pub deps: FxHashSet<SmolStr>,
+    pub has_manifest: bool,
+    pub is_external: bool,
     manifest_extern_crates: FxHashMap<SmolStr, SmolStr>,
     file_extern_crates: Vec<(FileId, SmolStr, SmolStr)>,
 }
@@ -263,30 +266,38 @@ impl WorkspaceIndex {
         cargo_locks.dedup();
 
         let mut external_catalog = ExternalCrateCatalog::build(&cargo_locks, Arc::clone(&fs));
+        cargo_tomls.sort_by_key(|p| p.components().count());
         let mut crates = Vec::new();
         for p in &cargo_tomls {
             let Some(root_dir) = p.parent().map(Path::to_path_buf) else {
                 continue;
             };
-            let (Some(pkg_name), externs) = external_catalog.register_manifest(&root_dir) else {
+            let manifest = external_catalog.register_manifest(&root_dir);
+            let Some(pkg_name) = manifest.package_name else {
                 continue;
             };
-            let name = SmolStr::new(pkg_name.replace('-', "_"));
+            let name = SmolStr::new(manifest.lib_name.unwrap_or(pkg_name).replace('-', "_"));
             let src_dir = root_dir.join("src");
             let main_rs = src_dir.join("main.rs");
-            let mut push_crate = |name, src_dir, root_file| {
+            let externs = manifest.extern_aliases;
+            let mut target_deps = manifest.direct_deps.clone();
+            target_deps.insert(name.clone());
+            let mut push_crate = |name, src_dir, root_file, deps| {
                 crates.push(Crate {
                     name,
                     root_dir: root_dir.clone(),
                     src_dir,
                     root_file,
+                    deps,
+                    has_manifest: true,
+                    is_external: false,
                     manifest_extern_crates: externs.clone(),
                     ..Default::default()
                 });
             };
-            push_crate(name.clone(), src_dir.clone(), None);
+            push_crate(name.clone(), src_dir.clone(), None, manifest.direct_deps);
             if fs.is_file(&src_dir.join("lib.rs")) && fs.is_file(&main_rs) {
-                push_crate(name, main_rs.clone(), Some(main_rs));
+                push_crate(name, main_rs.clone(), Some(main_rs), target_deps.clone());
             }
             for rel_dir in ["src/bin", "tests", "examples", "benches"] {
                 for ep in fs.list_dir(&root_dir.join(rel_dir)) {
@@ -303,6 +314,7 @@ impl WorkspaceIndex {
                             SmolStr::new(stem.replace('-', "_")),
                             t_src_dir,
                             Some(root_file),
+                            target_deps.clone(),
                         );
                     }
                 }
@@ -420,7 +432,7 @@ impl WorkspaceIndex {
         let crate_dir = self
             .fs
             .canonicalize(&self.external_catalog.crate_dir(crate_ident)?);
-        let (_, manifest_extern_crates) = self.external_catalog.register_manifest(&crate_dir);
+        let manifest = self.external_catalog.register_manifest(&crate_dir);
         let src_dir = crate_dir.join("src");
         let scan_root = if self.fs.is_dir(&src_dir) {
             &src_dir
@@ -447,7 +459,10 @@ impl WorkspaceIndex {
             name: SmolStr::new(crate_ident),
             root_dir: crate_dir,
             src_dir,
-            manifest_extern_crates,
+            deps: manifest.direct_deps,
+            has_manifest: true,
+            is_external: true,
+            manifest_extern_crates: manifest.extern_aliases,
             ..Default::default()
         });
         self.index_files(rs_paths, Some(crate_id), true);
@@ -1050,6 +1065,49 @@ impl WorkspaceIndex {
 
     pub fn crate_name(&self, crate_id: Option<usize>) -> Option<&str> {
         crate_id.and_then(|id| self.crates.get(id).map(|c| c.name.as_str()))
+    }
+
+    /// True if `from` can transitively reach `to` via Cargo dependencies.
+    /// External targets and crates without a manifest conservatively return true.
+    pub fn crate_can_reach(&self, from: Option<usize>, to: Option<usize>) -> bool {
+        if from == to {
+            return true;
+        }
+        let (Some(from_id), Some(to_id)) = (from, to) else {
+            return true;
+        };
+        if self.crates[to_id].is_external || !self.crates[from_id].has_manifest {
+            return true;
+        }
+        let target_name = &self.crates[to_id].name;
+        let mut visited = FxHashSet::default();
+        let mut stack = vec![from_id];
+        while let Some(cid) = stack.pop() {
+            if !visited.insert(cid) {
+                continue;
+            }
+            let c = &self.crates[cid];
+            let dep_names = c
+                .deps
+                .iter()
+                .chain(c.manifest_extern_crates.values())
+                .chain(c.file_extern_crates.iter().map(|(_, _, t)| t));
+            for dep in dep_names {
+                if dep == target_name {
+                    return true;
+                }
+                for (next_id, next_crate) in self.crates.iter().enumerate() {
+                    if !next_crate.is_external
+                        && next_crate.root_file.is_none()
+                        && &next_crate.name == dep
+                        && !visited.contains(&next_id)
+                    {
+                        stack.push(next_id);
+                    }
+                }
+            }
+        }
+        false
     }
 }
 

@@ -2811,3 +2811,131 @@ pub fn probe(c: Concrete, w: Wrap<Concrete>, m: Missing, wm: Wrap<&Missing>) {
         total_start.elapsed()
     );
 }
+
+#[test]
+fn crate_dependency_filtering_and_non_dyn_trait_scope_filtering() {
+    let root = PathBuf::from("/ws");
+    let a_lib = PathBuf::from("/ws/crate_a/src/lib.rs");
+    let b_lib = PathBuf::from("/ws/crate_b/src/lib.rs");
+    let c_lib = PathBuf::from("/ws/crate_c/src/lib.rs");
+    let u_lib = PathBuf::from("/ws/crate_u/src/lib.rs");
+
+    let a_src = r#"
+pub struct Widget;
+impl Widget {
+    pub fn len(&self) -> usize { 1 }
+}
+
+pub trait Finish {
+    fn finish(self) -> u32;
+}
+impl Finish for Widget {
+    fn finish(self) -> u32 { 7 }
+}
+"#;
+    let b_src = r#"
+use crate_a::{Finish, Widget};
+pub fn make_widget() -> Widget { Widget }
+pub fn use_in_b(w: Widget) -> (usize, u32) {
+    (w.len(), w.finish())
+}
+"#;
+    let c_src = r#"
+pub fn use_in_c() -> (usize, u32) {
+    let w = crate_b::make_widget();
+    let n = w.len();
+    // Function-local trait import must still be found by references.
+    use crate_a::Finish;
+    (n, w.finish())
+}
+"#;
+    let u_src = r#"
+pub struct Other;
+impl Other {
+    pub fn len(&self) -> usize { 0 }
+    pub fn finish(self) -> u32 { 0 }
+}
+pub fn unrelated(o: Other) -> (usize, u32) {
+    (o.len(), o.finish())
+}
+"#;
+
+    let fs = MemoryFileSystem::new(&root);
+    fs.write(
+        PathBuf::from("/ws/Cargo.toml"),
+        "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\", \"crate_u\"]\n",
+    );
+    fs.write(
+        PathBuf::from("/ws/crate_a/Cargo.toml"),
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n",
+    );
+    fs.write(
+        PathBuf::from("/ws/crate_b/Cargo.toml"),
+        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n",
+    );
+    fs.write(
+        PathBuf::from("/ws/crate_c/Cargo.toml"),
+        "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_b = { path = \"../crate_b\" }\n",
+    );
+    fs.write(
+        PathBuf::from("/ws/crate_u/Cargo.toml"),
+        "[package]\nname = \"crate_u\"\nversion = \"0.1.0\"\n",
+    );
+    fs.write(a_lib.clone(), a_src);
+    fs.write(b_lib.clone(), b_src);
+    fs.write(c_lib.clone(), c_src);
+    fs.write(u_lib.clone(), u_src);
+
+    let mut idx = WorkspaceIndex::scan_with_fs(&root, Arc::new(fs));
+
+    let cid = |p: &PathBuf| idx.get_file(idx.file_id(p).unwrap()).crate_id;
+    assert!(idx.crate_can_reach(cid(&b_lib), cid(&a_lib)));
+    assert!(idx.crate_can_reach(cid(&c_lib), cid(&a_lib)));
+    assert!(!idx.crate_can_reach(cid(&u_lib), cid(&a_lib)));
+
+    let len_refs = references(
+        &mut idx,
+        &a_lib,
+        find_pos_in(a_src, "pub fn len(&self)", "len"),
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests: true,
+        },
+    );
+    let len_paths: Vec<PathBuf> = len_refs.iter().map(|l| l.path.clone()).collect();
+    assert!(
+        len_paths.contains(&b_lib),
+        "missing direct dep ref: {len_paths:?}"
+    );
+    assert!(
+        len_paths.contains(&c_lib),
+        "missing transitive dep ref: {len_paths:?}"
+    );
+    assert!(
+        !len_paths.contains(&u_lib),
+        "unexpected unrelated crate ref: {len_paths:?}"
+    );
+
+    let fin_refs = references(
+        &mut idx,
+        &a_lib,
+        find_pos_in(a_src, "fn finish(self) -> u32;", "finish"),
+        ReferenceOptions {
+            include_declaration: false,
+            exclude_tests: true,
+        },
+    );
+    let fin_paths: Vec<PathBuf> = fin_refs.iter().map(|l| l.path.clone()).collect();
+    assert!(
+        fin_paths.contains(&b_lib),
+        "missing module-use trait ref: {fin_paths:?}"
+    );
+    assert!(
+        fin_paths.contains(&c_lib),
+        "missing block-use trait ref: {fin_paths:?}"
+    );
+    assert!(
+        !fin_paths.contains(&u_lib),
+        "unexpected unrelated crate ref: {fin_paths:?}"
+    );
+}
