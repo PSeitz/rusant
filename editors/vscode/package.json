@@ -47,7 +47,7 @@
         "rusant.path": {
           "type": "string",
           "default": "rusant",
-          "description": "Path to the rusant binary. Falls back to ~/.cargo/bin/rusant when set to \"rusant\"."
+          "description": "Path to the rusant binary. When set to \"rusant\", searches PATH and ~/.cargo/bin, then downloads the matching GitHub Release binary automatically."
         },
         "rusant.references.excludeTests": {
           "type": "boolean",
