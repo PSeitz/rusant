@@ -8,7 +8,9 @@ use crate::resolve::{
     Namespace, ResolvedItem, block_scope_from_stmt_list, block_scopes_at, resolve_core_item,
     resolve_path,
 };
-use crate::ty::{FnSignature, Solver, TraitBound, Type, TypeScope, core_fn_traits};
+use crate::ty::{
+    AssociatedFnLookup, FnSignature, Solver, TraitBound, Type, TypeScope, core_fn_traits,
+};
 
 #[derive(Debug, Default)]
 pub struct BodyTypes {
@@ -176,30 +178,8 @@ impl<'a> BodyInferer<'a> {
     fn unify(&mut self, a: &Type, b: &Type) {
         self.solver.table.unify(a, b);
     }
-    /// Unify `expected` and `actual`, falling back to deref / array-to-slice coercion
-    /// (`&String -> &str`, `&Vec<T> -> &[T]`, `&[T; N] -> &[T]`, `&SmartPtr<T> -> &T`, `&&T -> &T`).
-    fn coerce_unify(&mut self, expected: &Type, actual: &Type) -> bool {
-        if self.solver.table.unify(expected, actual) {
-            return true;
-        }
-        let exp = self.solver.table.follow_bindings(expected);
-        let act = self.solver.table.follow_bindings(actual);
-        if let (
-            Type::Ref {
-                inner: exp_inner, ..
-            },
-            Type::Ref {
-                inner: act_inner, ..
-            },
-        ) = (exp, act)
-        {
-            for step in self.solver.autoderef_chain(&act_inner).into_iter().skip(1) {
-                if self.solver.table.unify(&exp_inner, &step) {
-                    return true;
-                }
-            }
-        }
-        false
+    fn coerce_unify(&mut self, expected: &Type, actual: &Type) {
+        self.solver.coerce_unify(expected, actual);
     }
     fn future_output(&mut self, ty: Option<&Type>) -> Option<Type> {
         let out = self.solver.core_trait_associated_type(
@@ -546,18 +526,16 @@ impl<'a> BodyInferer<'a> {
         })
     }
 
-    fn resolve_value_path(&mut self, path: &ast::Path) -> Option<(DefRef, Option<FnSignature>)> {
-        self.resolve_value_path_candidates(path).into_iter().next()
-    }
-
-    fn resolve_value_path_candidates(
+    fn resolve_value_path(
         &mut self,
         path: &ast::Path,
-    ) -> Vec<(DefRef, Option<FnSignature>)> {
-        let (segs, tf) = (path_segments(path), self.path_type_args(path));
+        tf: &[Type],
+        call_hint: Option<(&[Option<Type>], Option<&Type>)>,
+    ) -> Option<Result<AssociatedFnLookup, DefRef>> {
+        let segs = path_segments(path);
         let tuple_ctor = |this: &mut Self, target: DefRef| {
             let owner = this.owning_type_def(target);
-            let (_, args) = this.solver.def_scope(owner, &tf, false, 0);
+            let (_, args) = this.solver.def_scope(owner, tf, false, 0);
             FnSignature {
                 params: this.tuple_field_types(owner, &args, target),
                 ret: Type::Named { def: owner, args },
@@ -571,18 +549,18 @@ impl<'a> BodyInferer<'a> {
                 if let Type::Named { def, .. } = recv.strip_refs()
                     && let Some(c) = self.solver.index.find_child(*def, last, None)
                 {
-                    return vec![(c, Some(tuple_ctor(self, c)))];
+                    return Some(Ok(AssociatedFnLookup::Resolved(c, tuple_ctor(self, c))));
                 }
-                let cands = self.solver.resolve_associated_fn_candidates(
+                if let Some(res) = self.solver.resolve_associated_fn(
                     &self.scope.mod_id,
                     &self.scope.local_scopes,
                     &recv,
                     last,
-                    &tf,
+                    tf,
                     false,
-                );
-                if !cands.is_empty() {
-                    return cands.into_iter().map(|(d, s)| (d, Some(s))).collect();
+                    call_hint,
+                ) {
+                    return Some(Ok(res));
                 }
             }
         }
@@ -599,19 +577,20 @@ impl<'a> BodyInferer<'a> {
         {
             match self.solver.index.get_def(dref).kind {
                 DefKind::Function | DefKind::Method => {
-                    return vec![(
-                        dref,
-                        Some(self.solver.fn_signature(dref, None, None, None, &tf)),
-                    )];
+                    let sig = self.solver.fn_signature(dref, None, None, None, tf);
+                    return Some(Ok(AssociatedFnLookup::Resolved(dref, sig)));
                 }
                 DefKind::Struct | DefKind::Variant => {
-                    return vec![(dref, Some(tuple_ctor(self, dref)))];
+                    return Some(Ok(AssociatedFnLookup::Resolved(
+                        dref,
+                        tuple_ctor(self, dref),
+                    )));
                 }
-                DefKind::Const | DefKind::Static => return vec![(dref, None)],
+                DefKind::Const | DefKind::Static => return Some(Err(dref)),
                 _ => {}
             }
         }
-        Vec::new()
+        None
     }
 
     fn infer_block(&mut self, block: &ast::BlockExpr, expected: Option<&Type>) -> Type {
@@ -735,16 +714,13 @@ impl<'a> BodyInferer<'a> {
                 },
                 (Some(op @ (ast::UnaryOp::Not | ast::UnaryOp::Neg)), Some(e)) => {
                     let t = self.infer_expr(&e, None);
-                    let resolved = self.solver.table.follow_bindings(&t);
-                    if matches!(resolved, Type::Primitive(_))
-                        || self.solver.table.is_int_var(&resolved)
-                        || self.solver.table.is_float_var(&resolved)
-                    {
+                    if self.solver.table.is_numeric(&t) {
                         if let Some(exp) = expected {
                             self.unify(exp, &t);
                         }
                         t
                     } else {
+                        let resolved = self.solver.table.follow_bindings(&t);
                         let trait_name = match op {
                             ast::UnaryOp::Neg => "Neg",
                             _ => "Not",
@@ -941,8 +917,14 @@ impl<'a> BodyInferer<'a> {
             self.result.local_defs.insert(self.file_range(pr), dr);
             return ty;
         }
-        let Some((d, sig)) = self.resolve_value_path(&path) else {
+        let tf = self.path_type_args(&path);
+        let Some(resolved) = self.resolve_value_path(&path, &tf, Some((&[], None))) else {
             return Type::Unknown;
+        };
+        let (d, sig) = match resolved {
+            Ok(AssociatedFnLookup::Resolved(d, sig)) => (d, Some(sig)),
+            Ok(AssociatedFnLookup::NeedsCallHint) => return Type::Unknown,
+            Err(d) => (d, None),
         };
         self.set_resolution(pr, ResolvedItem::Def(d));
         match sig {
@@ -964,18 +946,28 @@ impl<'a> BodyInferer<'a> {
         }
     }
 
-    fn infer_call_args(&mut self, sig: &FnSignature, arg_list: Option<ast::ArgList>) -> Type {
+    fn infer_call_args(
+        &mut self,
+        sig: &FnSignature,
+        arg_list: Option<ast::ArgList>,
+        preinferred: &[Option<Type>],
+    ) -> Type {
         for (i, arg_expr) in arg_list.into_iter().flat_map(|al| al.args()).enumerate() {
             let exp_param = sig.params.get(i).map(|t| self.resolve_type(t));
-            let exp_arg = if matches!(arg_expr, ast::Expr::ClosureExpr(_))
-                && let Some(ref pty) = exp_param
-                && let Some(closure_ty) = self.expected_closure_type(pty, &sig.param_bounds)
-            {
-                Some(closure_ty)
-            } else {
-                exp_param.clone()
+            let arg_ty = match preinferred.get(i).and_then(Clone::clone) {
+                Some(t) => t,
+                None => {
+                    let exp_arg = if matches!(arg_expr, ast::Expr::ClosureExpr(_))
+                        && let Some(ref pty) = exp_param
+                        && let Some(closure_ty) = self.expected_closure_type(pty, &sig.param_bounds)
+                    {
+                        Some(closure_ty)
+                    } else {
+                        exp_param.clone()
+                    };
+                    self.infer_expr(&arg_expr, exp_arg.as_ref())
+                }
             };
-            let arg_ty = self.infer_expr(&arg_expr, exp_arg.as_ref());
             if let Some(pty) = exp_param {
                 self.coerce_unify(&pty, &arg_ty);
             }
@@ -983,57 +975,35 @@ impl<'a> BodyInferer<'a> {
         self.resolve_type(&sig.ret)
     }
 
-    /// Select the matching candidate when a generic trait has multiple impls on the same `Self`
-    /// type (e.g. `Handler<MsgA>` vs `Handler<MsgB>`, `From<A>` vs `From<B>`, `AsRef<str>` vs `AsRef<[u8]>`).
-    fn finish_call_candidates(
+    fn finish_associated_call(
         &mut self,
-        candidates: Vec<(DefRef, FnSignature)>,
         arg_list: Option<ast::ArgList>,
         expected: Option<&Type>,
-    ) -> (DefRef, Type) {
-        if candidates.len() == 1 {
-            let (def, sig) = candidates.into_iter().next().unwrap();
-            let ret = self.infer_call_args(&sig, arg_list);
-            return (def, ret);
-        }
-        let arg_tys: Vec<Type> = arg_list
-            .into_iter()
-            .flat_map(|al| al.args())
-            .map(|a| self.infer_expr(&a, None))
-            .collect();
-        let exp_ret = self.resolve_expected(expected);
-        let chosen = candidates
-            .iter()
-            .position(|(_, sig)| {
-                if sig.params.len() != arg_tys.len() {
-                    return false;
-                }
-                let (undo_len, vars_len) = self.solver.snapshot();
-                let mut ok = true;
-                for (pty, aty) in sig.params.iter().zip(&arg_tys) {
-                    let p = self.resolve_type(pty);
-                    let a = self.resolve_type(aty);
-                    if !a.is_unresolved() && !self.coerce_unify(&p, &a) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok && let Some(ref exp) = exp_ret {
-                    let r = self.resolve_type(&sig.ret);
-                    if !self.coerce_unify(exp, &r) {
-                        ok = false;
-                    }
-                }
-                self.solver.rollback(undo_len, vars_len);
-                ok
-            })
-            .unwrap_or(0);
-        let (def, sig) = candidates.into_iter().nth(chosen).unwrap();
-        for (pty, aty) in sig.params.iter().zip(&arg_tys) {
-            let p = self.resolve_type(pty);
-            self.coerce_unify(&p, aty);
-        }
-        (def, self.resolve_type(&sig.ret))
+        mut resolve: impl FnMut(
+            &mut Self,
+            Option<(&[Option<Type>], Option<&Type>)>,
+        ) -> Option<AssociatedFnLookup>,
+    ) -> Option<(DefRef, Type)> {
+        let mut pre = Vec::new();
+        let resolved = match resolve(self, None) {
+            Some(AssociatedFnLookup::NeedsCallHint) => {
+                pre = arg_list
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|al| al.args())
+                    .map(|a| {
+                        (!matches!(a, ast::Expr::ClosureExpr(_))).then(|| self.infer_expr(&a, None))
+                    })
+                    .collect();
+                let exp = self.resolve_expected(expected);
+                resolve(self, Some((&pre, exp.as_ref())))
+            }
+            other => other,
+        };
+        let Some(AssociatedFnLookup::Resolved(def, sig)) = resolved else {
+            return None;
+        };
+        Some((def, self.infer_call_args(&sig, arg_list, &pre)))
     }
 
     fn infer_call_expr(&mut self, ce: &ast::CallExpr, expected: Option<&Type>) -> Type {
@@ -1046,13 +1016,12 @@ impl<'a> BodyInferer<'a> {
                 .as_single_name_ref()
                 .is_some_and(|nr| self.lookup_local(strip_raw_prefix(nr.text())).is_some())
         {
-            let cands: Vec<(DefRef, FnSignature)> = self
-                .resolve_value_path_candidates(&path)
-                .into_iter()
-                .filter_map(|(d, s)| Some((d, s?)))
-                .collect();
-            if !cands.is_empty() {
-                let (d, ret) = self.finish_call_candidates(cands, ce.arg_list(), expected);
+            let tf = self.path_type_args(&path);
+            if let Some((d, ret)) =
+                self.finish_associated_call(ce.arg_list(), expected, |this, hint| {
+                    this.resolve_value_path(&path, &tf, hint)?.ok()
+                })
+            {
                 self.set_resolution(path.syntax().text_range(), ResolvedItem::Def(d));
                 return ret;
             }
@@ -1080,6 +1049,7 @@ impl<'a> BodyInferer<'a> {
                 ..FnSignature::default()
             },
             ce.arg_list(),
+            &[],
         )
     }
 
@@ -1092,20 +1062,24 @@ impl<'a> BodyInferer<'a> {
             .solver
             .generic_args_from_syntax(&self.scope, mc.generic_arg_list(), 0)
             .0;
-        let cands = self.solver.resolve_associated_fn_candidates(
-            &self.scope.mod_id,
-            &self.scope.local_scopes,
-            &recv,
-            strip_raw_prefix(nr.text()),
-            &tf,
-            true,
-        );
-        if !cands.is_empty() {
-            let (def, ret) = self.finish_call_candidates(cands, mc.arg_list(), expected);
+        let name = strip_raw_prefix(nr.text());
+        if let Some((def, ret)) =
+            self.finish_associated_call(mc.arg_list(), expected, |this, hint| {
+                this.solver.resolve_associated_fn(
+                    &this.scope.mod_id,
+                    &this.scope.local_scopes,
+                    &recv,
+                    name,
+                    &tf,
+                    true,
+                    hint,
+                )
+            })
+        {
             self.set_resolution(nr.syntax().text_range(), ResolvedItem::Def(def));
             return ret;
         }
-        self.infer_call_args(&FnSignature::default(), mc.arg_list())
+        self.infer_call_args(&FnSignature::default(), mc.arg_list(), &[])
     }
 
     fn infer_record_expr(&mut self, re: &ast::RecordExpr, expected: Option<&Type>) -> Type {
@@ -1186,17 +1160,14 @@ impl<'a> BodyInferer<'a> {
         };
         let is_shift = matches!(arith, Some(ast::ArithOp::Shl | ast::ArithOp::Shr));
         let lhs = self.infer_opt_expr(be.lhs(), None);
-        let lhs_resolved = self.solver.table.follow_bindings(&lhs);
-        let is_numeric = matches!(lhs_resolved, Type::Primitive(_))
-            || self.solver.table.is_int_var(&lhs_resolved)
-            || self.solver.table.is_float_var(&lhs_resolved);
-        if is_numeric {
+        if self.solver.table.is_numeric(&lhs) {
             if let Some(exp) = expected {
                 self.unify(exp, &lhs);
             }
             self.infer_opt_expr(be.rhs(), (!is_shift).then_some(&lhs));
             return lhs;
         }
+        let lhs_resolved = self.solver.table.follow_bindings(&lhs);
         let rhs = self.infer_opt_expr(be.rhs(), None);
         if let Some(a) = arith {
             let trait_name = match a {

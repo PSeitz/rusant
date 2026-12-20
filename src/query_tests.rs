@@ -3706,6 +3706,26 @@ pub fn read_view(b: &Buf) -> OutB {
     let v: OutB = b.view_as();
     v
 }
+
+pub fn generic_send<A: Handler<MsgA, Output = OutA> + Handler<MsgB, Output = OutB>>(a: &A) -> OutB {
+    let out = a.handle(MsgB);
+    out
+}
+
+pub trait ConvertInto<T> {
+    fn convert_into(self) -> T;
+}
+
+impl<T, U: ConvertFrom<T>> ConvertInto<U> for T {
+    fn convert_into(self) -> U {
+        U::convert_from(self)
+    }
+}
+
+pub fn via_into() -> Target {
+    let t: Target = MsgB.convert_into();
+    t
+}
 "#,
     );
 
@@ -3730,15 +3750,16 @@ pub fn read_view(b: &Buf) -> OutB {
     .expect("hover on res_b");
     assert!(hov_b.markdown.contains("OutB"), "{}", hov_b.markdown);
 
-    // incoming_calls on Handler<MsgB>::handle finds only send_b (not send_a).
+    // incoming_calls on Handler<MsgB>::handle finds send_b and generic_send (not send_a).
     let inc_b = super::incoming_calls(
         &mut f.index,
         &f.path,
         find_pos_in(&f.src, "fn handle(&self, _msg: MsgB)", "handle"),
         true,
     );
-    let callers: Vec<&str> = inc_b.iter().map(|c| c.from.name.as_str()).collect();
-    assert_eq!(callers, vec!["send_b"]);
+    let mut callers: Vec<&str> = inc_b.iter().map(|c| c.from.name.as_str()).collect();
+    callers.sort();
+    assert_eq!(callers, vec!["generic_send", "send_b"]);
 
     // 2. Associated function call (like Target::from(MsgB)) disambiguates by argument type.
     let def_from = definition(
@@ -3762,5 +3783,26 @@ pub fn read_view(b: &Buf) -> OutB {
     assert_eq!(
         def_view[0].span.start,
         find_pos_in(&f.src, "fn view_as(&self) -> OutB", "view_as")
+    );
+
+    // 4. Generic param with multiple bounds on the same trait disambiguates by argument type.
+    let hov_gen = hover(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "let out = a.handle(MsgB)", "out"),
+    )
+    .expect("hover on generic out");
+    assert!(hov_gen.markdown.contains("OutB"), "{}", hov_gen.markdown);
+
+    // 5. Blanket Into<U> resolves via expected return type.
+    let def_into = definition(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "MsgB.convert_into()", "convert_into"),
+    );
+    assert_eq!(def_into.len(), 1);
+    assert_eq!(
+        def_into[0].span.start,
+        find_pos_in(&f.src, "fn convert_into(self) -> U", "convert_into")
     );
 }

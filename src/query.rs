@@ -16,7 +16,7 @@ use crate::resolve::{
     Namespace, ResolvedItem, block_scopes_at, in_scope_traits, prelude_module, resolve_path,
     resolve_use_path_from,
 };
-use crate::ty::{BodyTypes, Solver, Type, TypeScope, infer_body};
+use crate::ty::{AssociatedFnLookup, BodyTypes, Solver, Type, TypeScope, infer_body};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
@@ -497,16 +497,29 @@ fn resolve_cursor(
         ts.local_scopes = local_scopes.clone();
         let recv = s.path_type_from_syntax(&ts, &qual);
         if !recv.is_unknown() {
-            let cands =
-                s.resolve_associated_fn_candidates(&mod_id, &local_scopes, &recv, last, &[], false);
-            if cands.len() == 1 {
-                return Some(CursorTarget::single(ResolvedItem::Def(cands[0].0)));
-            }
-            if cands.len() > 1 {
-                return (!need_body_first)
-                    .then(|| body_hit(index, body_cache, false))
-                    .flatten()
-                    .or_else(|| Some(CursorTarget::single(ResolvedItem::Def(cands[0].0))));
+            match s.resolve_associated_fn(&mod_id, &local_scopes, &recv, last, &[], false, None) {
+                Some(AssociatedFnLookup::Resolved(def, _)) => {
+                    return Some(CursorTarget::single(ResolvedItem::Def(def)));
+                }
+                Some(AssociatedFnLookup::NeedsCallHint) => {
+                    if !need_body_first && let Some(hit) = body_hit(index, body_cache, false) {
+                        return Some(hit);
+                    }
+                    let mut s = Solver::new(index);
+                    if let Some(AssociatedFnLookup::Resolved(def, _)) = s.resolve_associated_fn(
+                        &mod_id,
+                        &local_scopes,
+                        &recv,
+                        last,
+                        &[],
+                        false,
+                        Some((&[], None)),
+                    ) {
+                        return Some(CursorTarget::single(ResolvedItem::Def(def)));
+                    }
+                    return None;
+                }
+                None => {}
             }
         }
     }
