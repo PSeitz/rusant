@@ -567,10 +567,9 @@ pub struct MatchedImpl {
 }
 
 #[derive(Debug, Clone)]
-pub enum AssociatedFnLookup {
+pub(crate) enum AssociatedFnLookup {
     Resolved(DefRef, FnSignature),
-    /// A generic trait or multiple trait bounds may apply; re-call with `call_hint`
-    /// (`(arg_types, expected_return)`) so the trait's type arguments can be inferred first.
+    /// A generic trait may apply; re-call with `call_hint` (`(arg_types, expected_return)`).
     NeedsCallHint,
 }
 
@@ -1005,14 +1004,10 @@ impl<'a> Solver<'a> {
             if segs.len() == 1 {
                 return ty;
             }
-            let mut seg_nodes = Vec::new();
-            let mut cur_path = Some(path.clone());
-            while let Some(p) = cur_path {
-                if let Some(s) = p.segment() {
-                    seg_nodes.push(s);
-                }
-                cur_path = p.qualifier();
-            }
+            let mut seg_nodes: Vec<_> =
+                std::iter::successors(Some(path.clone()), ast::Path::qualifier)
+                    .filter_map(|p| p.segment())
+                    .collect();
             seg_nodes.reverse();
             for (idx, seg_name) in segs.iter().enumerate().skip(1) {
                 let assoc_args = seg_nodes
@@ -1092,31 +1087,6 @@ impl<'a> Solver<'a> {
         Type::Unknown
     }
 
-    fn associated_type_from_bounds(
-        &self,
-        self_type: &Type,
-        bounds: Vec<TraitBound>,
-        name: &str,
-        args: &[Type],
-    ) -> Option<Type> {
-        bounds.into_iter().find_map(|b| {
-            if args.is_empty()
-                && let Some((_, v)) = b.associated_type_bindings.iter().find(|(k, _)| k == name)
-            {
-                return Some(v.clone());
-            }
-            self.index
-                .find_child(b.trait_def, name, Some(DefKind::TypeAlias))
-                .map(|_| Type::Associated {
-                    self_type: Box::new(self_type.clone()),
-                    trait_def: b.trait_def,
-                    trait_args: b.args,
-                    name: name.into(),
-                    args: args.to_vec(),
-                })
-        })
-    }
-
     fn trait_assoc_type_bounds(
         &mut self,
         trait_def: DefRef,
@@ -1125,10 +1095,10 @@ impl<'a> Solver<'a> {
         assoc_name: &str,
         depth: u8,
     ) -> Vec<TraitBound> {
-        if depth > 8 {
-            return Vec::new();
-        }
-        let Some(tr_node) = self.index.def_node::<ast::Trait>(trait_def) else {
+        let Some(tr_node) = (depth <= 8)
+            .then(|| self.index.def_node::<ast::Trait>(trait_def))
+            .flatten()
+        else {
             return Vec::new();
         };
         let (mut tr_scope, _) = self.def_scope(trait_def, trait_args, false, depth + 1);
@@ -1151,28 +1121,47 @@ impl<'a> Solver<'a> {
         is_self: bool,
     ) -> Type {
         let resolved = self.table.follow_bindings(ty);
-        let mut raw_bounds = Vec::new();
-        if is_self && let Some((tdef, targs)) = &scope.trait_context {
-            raw_bounds.push(TraitBound::new(*tdef, targs.clone()));
-        }
-        let try_bounds = |this: &mut Self, raw: Vec<TraitBound>| -> Option<Type> {
-            let expanded: Vec<_> = raw.iter().flat_map(|b| this.expand_bound(b)).collect();
-            this.associated_type_from_bounds(&resolved, expanded, name, &args)
+        let find_in = |this: &mut Self, bounds: Vec<TraitBound>| -> Option<Type> {
+            for b in bounds {
+                for b in this.expand_bound(&b) {
+                    if args.is_empty()
+                        && let Some((_, v)) =
+                            b.associated_type_bindings.iter().find(|(k, _)| k == name)
+                    {
+                        return Some(v.clone());
+                    }
+                    if this
+                        .index
+                        .find_child(b.trait_def, name, Some(DefKind::TypeAlias))
+                        .is_some()
+                    {
+                        return Some(Type::Associated {
+                            self_type: Box::new(resolved.clone()),
+                            trait_def: b.trait_def,
+                            trait_args: b.args,
+                            name: name.into(),
+                            args: args.clone(),
+                        });
+                    }
+                }
+            }
+            None
         };
-        if let Some(found) = try_bounds(self, raw_bounds) {
-            return found;
-        }
-        let direct = self.expanded_bounds(&resolved);
-        if let Some(found) = self.associated_type_from_bounds(&resolved, direct, name, &args) {
-            return found;
-        }
-        let param_bounds: Vec<_> = scope
-            .param_bounds
-            .iter()
-            .filter(|(subj, _)| self.table.follow_bindings_ref(subj) == &resolved)
-            .map(|(_, tb)| tb.clone())
+        let mut bounds: Vec<TraitBound> = is_self
+            .then_some(scope.trait_context.as_ref())
+            .flatten()
+            .map(|(t, a)| TraitBound::new(*t, a.clone()))
+            .into_iter()
             .collect();
-        if let Some(found) = try_bounds(self, param_bounds) {
+        bounds.extend(self.expanded_bounds(&resolved));
+        bounds.extend(
+            scope
+                .param_bounds
+                .iter()
+                .filter(|(subj, _)| self.table.follow_bindings_ref(subj) == &resolved)
+                .map(|(_, tb)| tb.clone()),
+        );
+        if let Some(found) = find_in(self, bounds) {
             return found;
         }
         if let Some(imp) = scope.impl_node.clone() {
@@ -1184,7 +1173,7 @@ impl<'a> Solver<'a> {
                 .filter(|(subj, _)| self.table.follow_bindings_ref(subj) == &resolved)
                 .map(|(_, tb)| tb)
                 .collect();
-            if let Some(found) = try_bounds(self, impl_bounds) {
+            if let Some(found) = find_in(self, impl_bounds) {
                 return found;
             }
         }
@@ -1241,7 +1230,7 @@ impl<'a> Solver<'a> {
         }
         scope.trait_context = trait_context;
 
-        if kind == DefKind::Const {
+        if matches!(kind, DefKind::Const | DefKind::Static) {
             return FnSignature {
                 ret: self.def_type_in_scope(&scope, fn_def),
                 ..FnSignature::default()
@@ -1424,32 +1413,23 @@ impl<'a> Solver<'a> {
                     self.index
                         .impls_for_target(&h)
                         .into_iter()
-                        .map(move |iref| (is_blanket, iref))
-                })
-                .filter(|(_, iref)| {
-                    self.index
-                        .get_impl(*iref)
-                        .trait_name
-                        .as_ref()
-                        .is_some_and(|tn| trait_names.contains(tn))
+                        .filter(|&r| {
+                            self.index
+                                .get_impl(r)
+                                .trait_name
+                                .as_ref()
+                                .is_some_and(|tn| trait_names.contains(tn))
+                        })
+                        .map(move |r| (is_blanket, r))
                 })
                 .collect();
         if candidates.len() > 1 {
-            let mut ranked: Vec<_> = candidates
-                .into_iter()
-                .map(|(is_blanket, iref)| {
-                    let (tparams, bounds) =
-                        self.index.impl_node(iref).map_or((usize::MAX, 0), |imp| {
-                            (type_params_of(&imp).len(), impl_bound_count(&imp))
-                        });
-                    ((is_blanket, tparams, std::cmp::Reverse(bounds)), iref)
-                })
-                .collect();
-            ranked.sort_by_key(|(rank, _)| *rank);
-            candidates = ranked
-                .into_iter()
-                .map(|((is_blanket, _, _), iref)| (is_blanket, iref))
-                .collect();
+            candidates.sort_by_cached_key(|&(is_blanket, iref)| {
+                let (tparams, bounds) = self.index.impl_node(iref).map_or((usize::MAX, 0), |imp| {
+                    (type_params_of(&imp).len(), impl_bound_count(&imp))
+                });
+                (is_blanket, tparams, std::cmp::Reverse(bounds))
+            });
         }
 
         for (_, iref) in candidates {
@@ -1726,30 +1706,27 @@ impl<'a> Solver<'a> {
         cur_mod: &ModId,
         local_scopes: &[BlockScope],
     ) -> Vec<DefRef> {
-        let expand = |this: &mut Self, scopes: &[BlockScope]| {
-            let mut seen = FxHashSet::default();
-            in_scope_traits(this.index, cur_mod, scopes)
-                .into_iter()
-                .flat_map(|d| this.expand_bound(&TraitBound::new(d, Vec::new())))
-                .map(|b| b.trait_def)
-                .filter(|&d| seen.insert(d))
-                .collect::<Vec<_>>()
-        };
-        if !local_scopes.is_empty() {
-            return expand(self, local_scopes);
-        }
-        if self
-            .in_scope_traits_cache
-            .as_ref()
-            .is_none_or(|(m, _)| m != cur_mod)
+        if local_scopes.is_empty()
+            && let Some((m, cached)) = &self.in_scope_traits_cache
+            && m == cur_mod
         {
-            self.in_scope_traits_cache = Some((cur_mod.clone(), expand(self, &[])));
+            return cached.clone();
         }
-        self.in_scope_traits_cache.as_ref().unwrap().1.clone()
+        let mut seen = FxHashSet::default();
+        let traits: Vec<DefRef> = in_scope_traits(self.index, cur_mod, local_scopes)
+            .into_iter()
+            .flat_map(|d| self.expand_bound(&TraitBound::new(d, Vec::new())))
+            .map(|b| b.trait_def)
+            .filter(|&d| seen.insert(d))
+            .collect();
+        if local_scopes.is_empty() {
+            self.in_scope_traits_cache = Some((cur_mod.clone(), traits.clone()));
+        }
+        traits
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_associated_fn(
+    pub(crate) fn resolve_associated_fn(
         &mut self,
         cur_mod: &ModId,
         local_scopes: &[BlockScope],
@@ -1777,41 +1754,35 @@ impl<'a> Solver<'a> {
             }
         }
 
-        // Candidate traits: bounds directly on receiver steps first (even if not imported),
-        // then traits in scope. `find_trait_impl` handles both bounds and impls.
+        // Candidate traits: receiver bounds first (even if unimported), then traits in scope.
         let mut seen = FxHashSet::default();
-        let bound_traits: Vec<DefRef> = steps
+        let mut candidates: Vec<DefRef> = steps
             .iter()
             .flat_map(|step| self.expanded_bounds(step))
             .map(|tb| tb.trait_def)
             .collect();
-        let in_scope = self.in_scope_traits_expanded(cur_mod, local_scopes);
-        let matching: Vec<(DefRef, DefRef)> = bound_traits
+        candidates.extend(self.in_scope_traits_expanded(cur_mod, local_scopes));
+        let matching: Vec<(DefRef, DefRef, usize)> = candidates
             .into_iter()
-            .chain(in_scope)
             .filter(|&tdef| seen.insert(tdef))
             .filter_map(|tdef| {
-                Some((
-                    tdef,
-                    find_associated_item(
-                        self.index,
-                        self.index.children_of(tdef),
-                        name,
-                        require_self,
-                    )?,
-                ))
+                let m = find_associated_item(
+                    self.index,
+                    self.index.children_of(tdef),
+                    name,
+                    require_self,
+                )?;
+                let params = self
+                    .index
+                    .def_node::<ast::Trait>(tdef)
+                    .map_or(0, |t| type_params_of(&t).len());
+                Some((tdef, m, params))
             })
             .collect();
         if matching.is_empty() {
             return None;
         }
-        if call_hint.is_none()
-            && matching.iter().any(|&(tdef, _)| {
-                self.index
-                    .def_node::<ast::Trait>(tdef)
-                    .is_some_and(|t| !type_params_of(&t).is_empty())
-            })
-        {
+        if call_hint.is_none() && matching.iter().any(|&(_, _, params)| params > 0) {
             return Some(AssociatedFnLookup::NeedsCallHint);
         }
 
@@ -1823,16 +1794,36 @@ impl<'a> Solver<'a> {
         for step in &steps {
             for &m in mods {
                 let recv = step.clone().wrap_opt_ref(m);
-                for &(trait_def, trait_method) in &matching {
+                for &(trait_def, trait_method, param_count) in &matching {
                     let Some(matched) = self.with_rollback(|s| {
-                        let trait_args = s.infer_trait_args_from_call(
-                            trait_def,
-                            trait_method,
-                            &recv,
-                            turbofish,
-                            require_self,
-                            call_hint,
-                        );
+                        let trait_args = match call_hint.filter(|_| param_count > 0) {
+                            Some((arg_hints, exp_ret)) => {
+                                let args: Vec<_> =
+                                    (0..param_count).map(|_| s.table.new_var()).collect();
+                                let mut sig = s.fn_signature(
+                                    trait_method,
+                                    Some(recv.clone()),
+                                    None,
+                                    Some((trait_def, args.clone())),
+                                    turbofish,
+                                );
+                                if !require_self && s.index.get_def(trait_method).has_self {
+                                    sig.params.insert(0, recv.clone());
+                                }
+                                if arg_hints.len() == sig.params.len() {
+                                    for (pty, aty) in sig.params.iter().zip(arg_hints) {
+                                        if let Some(aty) = aty {
+                                            s.coerce_unify(pty, aty);
+                                        }
+                                    }
+                                }
+                                if let Some(exp) = exp_ret {
+                                    s.coerce_unify(exp, &sig.ret);
+                                }
+                                args
+                            }
+                            None => Vec::new(),
+                        };
                         s.find_trait_impl(&recv, trait_def, &trait_args, 0)
                     }) else {
                         continue;
@@ -1863,51 +1854,6 @@ impl<'a> Solver<'a> {
         None
     }
 
-    /// Infer a generic trait's type arguments from the trait method's signature and call-site
-    /// argument / expected return types (e.g. `Handler<M>`, `From<T>`, `AsRef<T>`, `Into<T>`).
-    fn infer_trait_args_from_call(
-        &mut self,
-        trait_def: DefRef,
-        trait_method: DefRef,
-        recv: &Type,
-        turbofish: &[Type],
-        require_self: bool,
-        call_hint: Option<(&[Option<Type>], Option<&Type>)>,
-    ) -> Vec<Type> {
-        let Some((arg_hints, exp_ret)) = call_hint else {
-            return Vec::new();
-        };
-        let param_count = self
-            .index
-            .def_node::<ast::Trait>(trait_def)
-            .map_or(0, |t| type_params_of(&t).len());
-        if param_count == 0 {
-            return Vec::new();
-        }
-        let trait_args: Vec<Type> = (0..param_count).map(|_| self.table.new_var()).collect();
-        let mut sig = self.fn_signature(
-            trait_method,
-            Some(recv.clone()),
-            None,
-            Some((trait_def, trait_args.clone())),
-            turbofish,
-        );
-        if !require_self && self.index.get_def(trait_method).has_self {
-            sig.params.insert(0, recv.clone());
-        }
-        if arg_hints.len() == sig.params.len() {
-            for (pty, aty) in sig.params.iter().zip(arg_hints) {
-                if let Some(aty) = aty {
-                    self.coerce_unify(pty, aty);
-                }
-            }
-        }
-        if let Some(exp) = exp_ret {
-            self.coerce_unify(exp, &sig.ret);
-        }
-        trait_args
-    }
-
     fn find_inherent_method(
         &mut self,
         step: &Type,
@@ -1919,11 +1865,20 @@ impl<'a> Solver<'a> {
             return None;
         }
         for iref in self.index.impls_for_target(&step.impl_target(self.index)?) {
-            if self.index.get_impl(iref).trait_name.is_some() {
-                continue;
-            }
-            let Some(mdef) =
-                find_associated_item(self.index, self.index.impl_items(iref), name, require_self)
+            let Some(mdef) = self
+                .index
+                .get_impl(iref)
+                .trait_name
+                .is_none()
+                .then(|| {
+                    find_associated_item(
+                        self.index,
+                        self.index.impl_items(iref),
+                        name,
+                        require_self,
+                    )
+                })
+                .flatten()
             else {
                 continue;
             };
@@ -2050,19 +2005,17 @@ fn find_associated_item(
 }
 
 fn impl_bound_count(imp: &ast::Impl) -> usize {
-    let inline: usize = type_params_of(imp)
+    type_params_of(imp)
         .into_iter()
         .filter_map(|tp| tp.type_bound_list())
+        .chain(
+            imp.where_clause()
+                .into_iter()
+                .flat_map(|wc| wc.predicates())
+                .filter_map(|p| p.type_bound_list()),
+        )
         .map(|bl| bl.bounds().count())
-        .sum();
-    let where_bounds: usize = imp
-        .where_clause()
-        .into_iter()
-        .flat_map(|wc| wc.predicates())
-        .filter_map(|p| p.type_bound_list())
-        .map(|bl| bl.bounds().count())
-        .sum();
-    inline + where_bounds
+        .sum()
 }
 
 fn associated_type_in_impl(

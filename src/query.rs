@@ -489,6 +489,12 @@ fn resolve_cursor(
         });
     }
     if is_last
+        && !need_body_first
+        && let Some(hit) = body_hit(index, body_cache, false)
+    {
+        return Some(hit);
+    }
+    if is_last
         && let Some(qual) = full_path.qualifier()
         && let Some(last) = segs.last()
     {
@@ -496,36 +502,21 @@ fn resolve_cursor(
         let mut ts = TypeScope::new(mod_id.clone());
         ts.local_scopes = local_scopes.clone();
         let recv = s.path_type_from_syntax(&ts, &qual);
-        if !recv.is_unknown() {
-            match s.resolve_associated_fn(&mod_id, &local_scopes, &recv, last, &[], false, None) {
-                Some(AssociatedFnLookup::Resolved(def, _)) => {
-                    return Some(CursorTarget::single(ResolvedItem::Def(def)));
-                }
-                Some(AssociatedFnLookup::NeedsCallHint) => {
-                    if !need_body_first && let Some(hit) = body_hit(index, body_cache, false) {
-                        return Some(hit);
-                    }
-                    let mut s = Solver::new(index);
-                    if let Some(AssociatedFnLookup::Resolved(def, _)) = s.resolve_associated_fn(
-                        &mod_id,
-                        &local_scopes,
-                        &recv,
-                        last,
-                        &[],
-                        false,
-                        Some((&[], None)),
-                    ) {
-                        return Some(CursorTarget::single(ResolvedItem::Def(def)));
-                    }
-                    return None;
-                }
-                None => {}
-            }
+        if !recv.is_unknown()
+            && let Some(AssociatedFnLookup::Resolved(def, _)) = s.resolve_associated_fn(
+                &mod_id,
+                &local_scopes,
+                &recv,
+                last,
+                &[],
+                false,
+                Some((&[], None)),
+            )
+        {
+            return Some(CursorTarget::single(ResolvedItem::Def(def)));
         }
     }
-    (is_last && !need_body_first)
-        .then(|| body_hit(index, body_cache, false))
-        .flatten()
+    None
 }
 
 fn lookup_in_body(infer: &BodyTypes, range: TextRange, check_locals: bool) -> Option<CursorTarget> {
