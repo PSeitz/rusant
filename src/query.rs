@@ -1899,16 +1899,22 @@ fn call_hierarchy_item(index: &WorkspaceIndex, dref: DefRef) -> CallHierarchyIte
     let span = index.file_text(&path).map_or(def.name_span, |src| {
         LineIndex::new(&src).span(&src, def.range)
     });
-    let detail = match (index.def_container(dref), index.def_trait_name(dref)) {
-        (Some(c), Some(t)) => Some(format!("<{c} as {t}>")),
-        (Some(c), None) => Some(c),
-        (None, Some(t)) => Some(format!("impl {t}")),
-        (None, None) => None,
+    let name = match (index.def_container(dref), index.def_trait_name(dref)) {
+        (Some(c), Some(t)) if c == t => format!("{t}::{}", def.name),
+        (Some(c), Some(t)) => format!("<{c} as {t}>::{}", def.name),
+        (Some(c), None) => format!("{c}::{}", def.name),
+        (None, Some(t)) => format!("{t}::{}", def.name),
+        (None, None) => def.name.to_string(),
+    };
+    let kind = if def.kind == DefKind::Method && !def.has_self {
+        DefKind::Function
+    } else {
+        def.kind
     };
     CallHierarchyItem {
-        name: def.name.to_string(),
-        kind: def.kind,
-        detail,
+        name,
+        kind,
+        detail: None,
         path,
         span,
         selection_span: def.name_span,
