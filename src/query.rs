@@ -1893,19 +1893,24 @@ fn is_callable_kind(kind: DefKind) -> bool {
     matches!(kind, DefKind::Function | DefKind::Method | DefKind::Macro)
 }
 
+pub(crate) fn qualified_def_name(index: &WorkspaceIndex, dref: DefRef) -> String {
+    let def = index.get_def(dref);
+    match (index.def_container(dref), index.def_trait_name(dref)) {
+        (Some(c), Some(t)) if c == t => format!("{t}::{}", def.name),
+        (Some(c), Some(t)) => format!("<{c} as {t}>::{}", def.name),
+        (Some(c), None) => format!("{c}::{}", def.name),
+        (None, Some(t)) => format!("{t}::{}", def.name),
+        (None, None) => def.name.to_string(),
+    }
+}
+
 fn call_hierarchy_item(index: &WorkspaceIndex, dref: DefRef) -> CallHierarchyItem {
     let def = index.get_def(dref);
     let path = index.get_file(dref.file_id).path.clone();
     let span = index.file_text(&path).map_or(def.name_span, |src| {
         LineIndex::new(&src).span(&src, def.range)
     });
-    let name = match (index.def_container(dref), index.def_trait_name(dref)) {
-        (Some(c), Some(t)) if c == t => format!("{t}::{}", def.name),
-        (Some(c), Some(t)) => format!("<{c} as {t}>::{}", def.name),
-        (Some(c), None) => format!("{c}::{}", def.name),
-        (None, Some(t)) => format!("{t}::{}", def.name),
-        (None, None) => def.name.to_string(),
-    };
+    let name = qualified_def_name(index, dref);
     let kind = if def.kind == DefKind::Method && !def.has_self {
         DefKind::Function
     } else {

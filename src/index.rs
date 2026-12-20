@@ -457,6 +457,10 @@ impl WorkspaceIndex {
         Some(crate_id)
     }
 
+    pub fn fs(&self) -> &dyn FileSystem {
+        self.fs.as_ref()
+    }
+
     pub fn get_file(&self, id: FileId) -> &IndexedFile {
         &self.files[id.0 as usize]
     }

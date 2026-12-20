@@ -1,3 +1,4 @@
+mod agent;
 mod deps;
 mod fs;
 mod index;
@@ -17,6 +18,20 @@ fn main() {
         match arg.as_str() {
             "--version" | "-V" => {
                 println!("rusant {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "agent" => {
+                let mut root = None;
+                while let Some(a) = args.next() {
+                    if a == "--root" {
+                        root = args.next().map(PathBuf::from);
+                    }
+                }
+                let root = root.unwrap_or_else(|| std::env::current_dir().unwrap());
+                if let Err(err) = agent::run_stdio(&root) {
+                    eprintln!("rusant agent error: {err}");
+                    std::process::exit(1);
+                }
                 return;
             }
             "--bench" => {

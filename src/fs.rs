@@ -18,6 +18,10 @@ pub trait FileSystem: Send + Sync + 'static {
     ) -> Vec<PathBuf>;
     fn canonicalize(&self, path: &Path) -> PathBuf;
 
+    fn modified_stamp(&self, _path: &Path) -> Option<(u64, u64)> {
+        None
+    }
+
     fn exists(&self, path: &Path) -> bool {
         self.is_file(path) || self.is_dir(path)
     }
@@ -38,6 +42,17 @@ impl FileSystem for OsFileSystem {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+
+    fn modified_stamp(&self, path: &Path) -> Option<(u64, u64)> {
+        let meta = fs::metadata(path).ok()?;
+        let nanos = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos() as u64;
+        Some((nanos, meta.len()))
     }
 
     fn list_dir(&self, dir: &Path) -> Vec<PathBuf> {
