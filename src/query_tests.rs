@@ -2335,6 +2335,7 @@ macro_rules! wrap_call {
 }
 
 pub struct Worker;
+pub struct OtherWorker;
 
 pub trait Runner {
     fn step(&self);
@@ -2353,6 +2354,14 @@ impl Runner for Worker {
     fn step(&self) {
         leaf();
     }
+}
+
+impl Runner for OtherWorker {
+    fn step(&self) {}
+}
+
+pub fn call_other(o: &OtherWorker) {
+    o.step();
 }
 
 pub fn leaf() -> u32 {
@@ -2491,7 +2500,8 @@ fn test_leaf() {
     let inc_with_tests = super::incoming_calls(&mut f.index, &f.path, leaf_pos, false);
     assert!(inc_with_tests.iter().any(|c| c.from.name == "test_leaf"));
 
-    // Trait / impl method incomingCalls finds both concrete (`Worker::run`) and generic (`generic_runner`).
+    // Trait impl method incomingCalls finds concrete (`Worker::run`) and generic (`generic_runner`)
+    // callers, while excluding unrelated sibling impl callers (`call_other` on `OtherWorker`).
     let step_inc = super::incoming_calls(
         &mut f.index,
         &f.path,
@@ -2500,6 +2510,22 @@ fn test_leaf() {
     );
     let step_callers: Vec<&str> = step_inc.iter().map(|c| c.from.name.as_str()).collect();
     assert_eq!(step_callers, vec!["Worker::run", "generic_runner"]);
+
+    // Querying the trait method `Runner::step` itself includes all impls' concrete callers too.
+    let trait_step_inc = super::incoming_calls(
+        &mut f.index,
+        &f.path,
+        prep_trait_step[0].selection_span.start,
+        true,
+    );
+    let trait_step_callers: Vec<&str> = trait_step_inc
+        .iter()
+        .map(|c| c.from.name.as_str())
+        .collect();
+    assert_eq!(
+        trait_step_callers,
+        vec!["Worker::run", "call_other", "generic_runner"]
+    );
 
     // Self-recursive function appears as its own incoming and outgoing caller.
     let recurse_pos = find_pos_in(&f.src, "pub fn recurse", "recurse");

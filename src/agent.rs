@@ -178,12 +178,11 @@ fn op_definition(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRespons
     let mut blocks = Vec::new();
     for loc in &locs {
         let rel = display_path(&index.root, &loc.path);
-        let line1 = loc.span.start.line + 1;
-        let snippet = read_definition_snippet(index, &loc.path, loc.span.start.line as usize);
+        let (header_span, snippet) = read_definition_snippet(index, &loc.path, loc.span.start);
         if snippet.is_empty() {
-            blocks.push(format!("{rel}:{line1}"));
+            blocks.push(format!("{rel}:{header_span}"));
         } else {
-            blocks.push(format!("{rel}:{line1}\n{snippet}"));
+            blocks.push(format!("{rel}:{header_span}\n{snippet}"));
         }
     }
     Ok(AgentResponse {
@@ -813,14 +812,29 @@ fn resolve_symbol_target(
     }
 }
 
-fn read_definition_snippet(index: &WorkspaceIndex, path: &Path, line0: usize) -> String {
+fn read_definition_snippet(index: &WorkspaceIndex, path: &Path, pos: Position) -> (String, String) {
+    let line0 = pos.line as usize;
     let Some(src) = index.file_text(path) else {
-        return String::new();
+        return (format!("{}", line0 + 1), String::new());
     };
     let lines: Vec<&str> = src.lines().collect();
     if line0 >= lines.len() {
-        return String::new();
+        return (format!("{}", line0 + 1), String::new());
     }
+
+    // Look up the indexed item's full range so we stop cleanly at its closing brace/semicolon
+    // instead of spilling into the next item in the file.
+    let li = LineIndex::new(&src);
+    let def_end_line0 = index.file_id(path).and_then(|fid| {
+        index
+            .get_file(fid)
+            .summary
+            .defs
+            .iter()
+            .find(|d| d.name_span.start == pos)
+            .map(|d| li.span(&src, d.range).end.line as usize)
+    });
+
     // Include up to 3 lines of leading doc comments / attributes directly above the definition.
     let mut start = line0;
     while start > 0 && line0 - start < 3 {
@@ -831,12 +845,26 @@ fn read_definition_snippet(index: &WorkspaceIndex, path: &Path, line0: usize) ->
             break;
         }
     }
-    let end = (line0 + 8).min(lines.len());
+
+    const MAX_BODY_LINES: usize = 16;
+    let item_end = def_end_line0
+        .map(|e| (e + 1).min(lines.len()))
+        .unwrap_or_else(|| (line0 + 1).min(lines.len()));
+    let shown_end = item_end.min(line0 + MAX_BODY_LINES);
+
+    let header_span = match def_end_line0 {
+        Some(e) if e > line0 => format!("{}-{}", line0 + 1, e + 1),
+        _ => format!("{}", line0 + 1),
+    };
+
     let mut out = Vec::new();
-    for (i, l) in lines[start..end].iter().enumerate() {
+    for (i, l) in lines[start..shown_end].iter().enumerate() {
         out.push(format!("{:>5} | {l}", start + i + 1));
     }
-    out.join("\n")
+    if item_end > shown_end {
+        out.push(format!("      | ... (ends at line {item_end})"));
+    }
+    (header_span, out.join("\n"))
 }
 
 fn resolve_path(index: &WorkspaceIndex, raw: &str) -> PathBuf {
