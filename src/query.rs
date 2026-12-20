@@ -1069,10 +1069,23 @@ fn collect_exposed_producers(
                     new_idents.extend(f.name().map(name_str));
                 }
             }
-            SyntaxKind::RECORD_FIELD => {
-                let rf = ast::RecordField::cast(node).unwrap();
-                if visible(rf.visibility()) && rf.ty().is_some_and(|t| mentions(t.syntax())) {
-                    new_idents.extend(rf.name().map(name_str));
+            SyntaxKind::RECORD_FIELD | SyntaxKind::STATIC | SyntaxKind::CONST => {
+                let (vis, ty, name) = match node.kind() {
+                    SyntaxKind::RECORD_FIELD => {
+                        let n = ast::RecordField::cast(node).unwrap();
+                        (n.visibility(), n.ty(), n.name())
+                    }
+                    SyntaxKind::STATIC => {
+                        let n = ast::Static::cast(node).unwrap();
+                        (n.visibility(), n.ty(), n.name())
+                    }
+                    _ => {
+                        let n = ast::Const::cast(node).unwrap();
+                        (n.visibility(), n.ty(), n.name())
+                    }
+                };
+                if visible(vis) && ty.is_some_and(|t| mentions(t.syntax())) {
+                    new_idents.extend(name.map(name_str));
                 }
             }
             SyntaxKind::TUPLE_FIELD => {
@@ -1094,18 +1107,6 @@ fn collect_exposed_producers(
                         .is_some_and(|e| visible(e.visibility()))
                 {
                     new_idents.extend(v.name().map(name_str));
-                }
-            }
-            SyntaxKind::STATIC => {
-                let st = ast::Static::cast(node).unwrap();
-                if visible(st.visibility()) && st.ty().is_some_and(|t| mentions(t.syntax())) {
-                    new_idents.extend(st.name().map(name_str));
-                }
-            }
-            SyntaxKind::CONST => {
-                let co = ast::Const::cast(node).unwrap();
-                if visible(co.visibility()) && co.ty().is_some_and(|t| mentions(t.syntax())) {
-                    new_idents.extend(co.name().map(name_str));
                 }
             }
             SyntaxKind::MACRO_RULES => {
@@ -1250,26 +1251,20 @@ fn narrow_member_candidates(
             if allowed_files.contains(&fid) {
                 continue;
             }
-            let f = index.get_file(fid);
-            if !f.summary.uses.iter().any(|u| u.is_glob) {
-                continue;
-            }
-            let mod_indices: Vec<u16> = f
+            let glob_mods: Vec<ModId> = index
+                .get_file(fid)
                 .summary
                 .uses
                 .iter()
                 .filter(|u| u.is_glob)
-                .map(|u| u.mod_idx)
+                .map(|u| index.get_file(fid).inline_module(u.mod_idx))
                 .collect();
-            for midx in mod_indices {
-                let mid = index.get_file(fid).inline_module(midx);
-                let has_trait = *checked_mods
+            if glob_mods.into_iter().any(|mid| {
+                *checked_mods
                     .entry(mid.clone())
-                    .or_insert_with(|| in_scope_traits(index, &mid, &[]).contains(&td));
-                if has_trait {
-                    allowed_files.insert(fid);
-                    break;
-                }
+                    .or_insert_with(|| in_scope_traits(index, &mid, &[]).contains(&td))
+            }) {
+                allowed_files.insert(fid);
             }
         }
     }
@@ -1317,30 +1312,30 @@ fn narrow_member_candidates(
             &mut local_aliases,
         );
 
-        if !new_types.is_empty() {
-            let expanded = index.alias_names(&new_types, true);
-            let fresh: Vec<SmolStr> = expanded
+        let expand_files = |index: &WorkspaceIndex,
+                            names: &[SmolStr],
+                            include_type_aliases: bool,
+                            seen: &mut FxHashSet<SmolStr>| {
+            if names.is_empty() {
+                return Vec::new();
+            }
+            let fresh: Vec<SmolStr> = index
+                .alias_names(names, include_type_aliases)
                 .into_iter()
-                .filter(|n| active_types.insert(n.clone()))
+                .filter(|n| seen.insert(n.clone()))
                 .collect();
-            if !fresh.is_empty() {
-                for next_fid in index.files_containing_identifiers(&fresh) {
-                    if allowed_files.insert(next_fid) {
-                        queue.push(next_fid);
-                    }
-                }
+            if fresh.is_empty() {
+                Vec::new()
+            } else {
+                index.files_containing_identifiers(&fresh)
+            }
+        };
+        for next_fid in expand_files(index, &new_types, true, &mut active_types) {
+            if allowed_files.insert(next_fid) {
+                queue.push(next_fid);
             }
         }
-        if !new_idents.is_empty() {
-            let expanded = index.alias_names(&new_idents, false);
-            let fresh: Vec<SmolStr> = expanded
-                .into_iter()
-                .filter(|n| exposed_idents.insert(n.clone()))
-                .collect();
-            if !fresh.is_empty() {
-                allowed_files.extend(index.files_containing_identifiers(&fresh));
-            }
-        }
+        allowed_files.extend(expand_files(index, &new_idents, false, &mut exposed_idents));
     }
 
     let assoc_quals = (!propagate_values && target_trait.is_none()).then(|| {
@@ -1997,6 +1992,32 @@ pub fn prepare_call_hierarchy(
         .collect()
 }
 
+#[derive(Default)]
+struct CallGroups {
+    grouped: Vec<(DefRef, Vec<Span>)>,
+    by_def: FxHashMap<DefRef, usize>,
+}
+
+impl CallGroups {
+    fn push(&mut self, def: DefRef, span: Span) {
+        let idx = *self.by_def.entry(def).or_insert_with(|| {
+            self.grouped.push((def, Vec::new()));
+            self.grouped.len() - 1
+        });
+        let ranges = &mut self.grouped[idx].1;
+        if !ranges.contains(&span) {
+            ranges.push(span);
+        }
+    }
+
+    fn into_sorted(self) -> impl Iterator<Item = (DefRef, Vec<Span>)> {
+        self.grouped.into_iter().map(|(def, mut ranges)| {
+            ranges.sort_by_key(|s| s.start);
+            (def, ranges)
+        })
+    }
+}
+
 pub fn incoming_calls(
     index: &mut WorkspaceIndex,
     path: &Path,
@@ -2019,8 +2040,7 @@ pub fn incoming_calls(
     );
     let mut file_cache: FxHashMap<PathBuf, Option<(String, FileId, SourceFile, LineIndex)>> =
         FxHashMap::default();
-    let mut grouped: Vec<(DefRef, Vec<Span>)> = Vec::new();
-    let mut pos_by_caller: FxHashMap<DefRef, usize> = FxHashMap::default();
+    let mut calls = CallGroups::default();
 
     for loc in refs {
         let loaded = file_cache
@@ -2029,10 +2049,10 @@ pub fn incoming_calls(
         let Some((src, fid, sf, li)) = loaded.as_ref() else {
             continue;
         };
-        let Some(off) = li.byte_offset(src, loc.span.start) else {
-            continue;
-        };
-        let Some(tok) = identifier_token_at(sf.syntax(), off) else {
+        let Some(tok) = li
+            .byte_offset(src, loc.span.start)
+            .and_then(|off| identifier_token_at(sf.syntax(), off))
+        else {
             continue;
         };
         if tok
@@ -2041,36 +2061,22 @@ pub fn incoming_calls(
         {
             continue;
         }
-        let Some(fn_node) = tok.parent_ancestors().find_map(ast::Fn::cast) else {
+        let Some(fn_node) = tok.parent_ancestors().find_map(ast::Fn::cast).filter(|f| {
+            f.body()
+                .is_some_and(|b| b.syntax().text_range().contains_range(tok.text_range()))
+        }) else {
             continue;
         };
-        if !fn_node
-            .body()
-            .is_some_and(|b| b.syntax().text_range().contains_range(tok.text_range()))
-        {
-            continue;
-        }
-        let Some(caller_def) = index.def_at_range(*fid, fn_node.syntax().text_range(), None) else {
-            continue;
-        };
-        let idx = *pos_by_caller.entry(caller_def).or_insert_with(|| {
-            grouped.push((caller_def, Vec::new()));
-            grouped.len() - 1
-        });
-        let ranges = &mut grouped[idx].1;
-        if !ranges.contains(&loc.span) {
-            ranges.push(loc.span);
+        if let Some(caller_def) = index.def_at_range(*fid, fn_node.syntax().text_range(), None) {
+            calls.push(caller_def, loc.span);
         }
     }
 
-    grouped
-        .into_iter()
-        .map(|(caller_def, mut from_ranges)| {
-            from_ranges.sort_by_key(|s| s.start);
-            CallHierarchyIncomingCall {
-                from: call_hierarchy_item(index, caller_def),
-                from_ranges,
-            }
+    calls
+        .into_sorted()
+        .map(|(caller_def, from_ranges)| CallHierarchyIncomingCall {
+            from: call_hierarchy_item(index, caller_def),
+            from_ranges,
         })
         .collect()
 }
@@ -2083,41 +2089,23 @@ pub fn outgoing_calls(
     let Some(&dref) = callable_defs_at(index, path, pos).first() else {
         return Vec::new();
     };
-    let fid = dref.file_id;
-    let fpath = index.get_file(fid).path.clone();
-    let Some(src) = index.file_text(&fpath) else {
+    let fpath = index.get_file(dref.file_id).path.clone();
+    let Some((src, fid, sf, li)) = load_file(index, &fpath) else {
         return Vec::new();
     };
-    let sf = index.file_syntax_with_text(fid, &src);
-    let li = LineIndex::new(&src);
     let def_range = index.get_def(dref).range;
-    let Some(fn_node) = sf
+    let Some(body) = sf
         .syntax()
         .covering_element(def_range)
         .ancestors()
         .find_map(ast::Fn::cast)
+        .and_then(|f| f.body())
     else {
-        return Vec::new();
-    };
-    let Some(body) = fn_node.body() else {
         return Vec::new();
     };
 
     let mut body_cache = BodyTypeCache::default();
-    let mut grouped: Vec<(DefRef, Vec<Span>)> = Vec::new();
-    let mut pos_by_callee: FxHashMap<DefRef, usize> = FxHashMap::default();
-    let mut record = |callee: DefRef, range: TextRange| {
-        let span = li.span(&src, range);
-        let idx = *pos_by_callee.entry(callee).or_insert_with(|| {
-            grouped.push((callee, Vec::new()));
-            grouped.len() - 1
-        });
-        let ranges = &mut grouped[idx].1;
-        if !ranges.contains(&span) {
-            ranges.push(span);
-        }
-    };
-
+    let mut calls = CallGroups::default();
     let mut walk = body.syntax().preorder();
     while let Some(event) = walk.next() {
         let WalkEvent::Enter(node) = event else {
@@ -2133,33 +2121,28 @@ pub fn outgoing_calls(
             }
             SyntaxKind::PATH_EXPR => ast::PathExpr::cast(node.clone())
                 .and_then(|pe| pe.path()?.segment()?.name_ref()?.ident_token()),
-            SyntaxKind::MACRO_CALL => {
-                if let Some(mc) = ast::MacroCall::cast(node.clone()) {
-                    if let Some(tt) = mc.token_tree()
-                        && let Some(infer) = infer_body_cached(index, fid, &node, &mut body_cache)
-                    {
-                        let tt_range = tt.syntax().text_range();
-                        let mut nested: Vec<_> = infer
-                            .resolutions
-                            .iter()
-                            .filter_map(|(&r, item)| {
-                                let callee = item.as_def()?;
-                                (tt_range.contains_range(r)
-                                    && is_callable_kind(index.get_def(callee).kind))
-                                .then_some((r, callee))
-                            })
-                            .collect();
-                        nested.sort_by_key(|(r, _)| r.start());
-                        for (r, callee) in nested {
-                            record(callee, r);
-                        }
+            SyntaxKind::MACRO_CALL => ast::MacroCall::cast(node.clone()).and_then(|mc| {
+                if let Some(tt) = mc.token_tree()
+                    && let Some(infer) = infer_body_cached(index, fid, &node, &mut body_cache)
+                {
+                    let tt_range = tt.syntax().text_range();
+                    let mut nested: Vec<_> = infer
+                        .resolutions
+                        .iter()
+                        .filter_map(|(&r, item)| {
+                            let callee = item.as_def()?;
+                            (tt_range.contains_range(r)
+                                && is_callable_kind(index.get_def(callee).kind))
+                            .then_some((r, callee))
+                        })
+                        .collect();
+                    nested.sort_by_key(|(r, _)| r.start());
+                    for (r, callee) in nested {
+                        calls.push(callee, li.span(&src, r));
                     }
-                    mc.path()
-                        .and_then(|p| p.segment()?.name_ref()?.ident_token())
-                } else {
-                    None
                 }
-            }
+                mc.path()?.segment()?.name_ref()?.ident_token()
+            }),
             _ => None,
         };
         let Some(tok) = tok else {
@@ -2167,26 +2150,20 @@ pub fn outgoing_calls(
         };
         if let Some(CursorTarget::Items { items, .. }) =
             resolve_cursor(index, fid, &tok, &mut body_cache)
+            && let Some(callee) = items
+                .into_iter()
+                .filter_map(|it| it.as_def())
+                .find(|&d| is_callable_kind(index.get_def(d).kind))
         {
-            for item in items {
-                if let Some(callee) = item.as_def()
-                    && is_callable_kind(index.get_def(callee).kind)
-                {
-                    record(callee, tok.text_range());
-                    break;
-                }
-            }
+            calls.push(callee, li.span(&src, tok.text_range()));
         }
     }
 
-    grouped
-        .into_iter()
-        .map(|(callee, mut from_ranges)| {
-            from_ranges.sort_by_key(|s| s.start);
-            CallHierarchyOutgoingCall {
-                to: call_hierarchy_item(index, callee),
-                from_ranges,
-            }
+    calls
+        .into_sorted()
+        .map(|(callee, from_ranges)| CallHierarchyOutgoingCall {
+            to: call_hierarchy_item(index, callee),
+            from_ranges,
         })
         .collect()
 }

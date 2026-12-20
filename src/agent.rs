@@ -98,11 +98,23 @@ fn refresh_workspace(
     }
 }
 
+fn req_str<'a>(req: &'a Value, key: &str) -> Option<&'a str> {
+    req.get(key).and_then(Value::as_str)
+}
+
+fn req_bool(req: &Value, key: &str) -> bool {
+    req.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn req_usize(req: &Value, key: &str, default: u64, min: u64, max: u64) -> usize {
+    req.get(key)
+        .and_then(Value::as_u64)
+        .unwrap_or(default)
+        .clamp(min, max) as usize
+}
+
 pub fn handle_request(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentResponse, String> {
-    let op = req
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing `op` field".to_string())?;
+    let op = req_str(req, "op").ok_or_else(|| "missing `op` field".to_string())?;
 
     match op {
         "symbols" => op_symbols(index, req),
@@ -117,12 +129,8 @@ pub fn handle_request(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRe
 }
 
 fn op_symbols(index: &WorkspaceIndex, req: &Value) -> Result<AgentResponse, String> {
-    let query = req.get("query").and_then(Value::as_str).unwrap_or("");
-    let limit = req
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(50)
-        .clamp(1, 500) as usize;
+    let query = req_str(req, "query").unwrap_or("");
+    let limit = req_usize(req, "limit", 50, 1, 500);
     let syms = workspace_symbols(index, query);
     let total = syms.len();
     let shown = &syms[..total.min(limit)];
@@ -175,16 +183,18 @@ fn op_definition(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRespons
             text: "No definition found.".to_string(),
         });
     }
-    let mut blocks = Vec::new();
-    for loc in &locs {
-        let rel = display_path(&index.root, &loc.path);
-        let (header_span, snippet) = read_definition_snippet(index, &loc.path, loc.span.start);
-        if snippet.is_empty() {
-            blocks.push(format!("{rel}:{header_span}"));
-        } else {
-            blocks.push(format!("{rel}:{header_span}\n{snippet}"));
-        }
-    }
+    let blocks: Vec<String> = locs
+        .iter()
+        .map(|loc| {
+            let rel = display_path(&index.root, &loc.path);
+            let (header_span, snippet) = read_definition_snippet(index, &loc.path, loc.span.start);
+            if snippet.is_empty() {
+                format!("{rel}:{header_span}")
+            } else {
+                format!("{rel}:{header_span}\n{snippet}")
+            }
+        })
+        .collect();
     Ok(AgentResponse {
         summary: format!("{} definition(s)", locs.len()),
         text: blocks.join("\n\n"),
@@ -192,15 +202,8 @@ fn op_definition(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRespons
 }
 
 fn op_references(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentResponse, String> {
-    let include_tests = req
-        .get("include_tests")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let limit = req
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(200)
-        .clamp(1, 1000) as usize;
+    let include_tests = req_bool(req, "include_tests");
+    let limit = req_usize(req, "limit", 200, 1, 1000);
     let (path, pos) = resolve_target(index, req, include_tests)?;
     let locs = references(
         index,
@@ -256,33 +259,18 @@ fn op_references(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRespons
 }
 
 fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentResponse, String> {
-    let direction = req
-        .get("direction")
-        .and_then(Value::as_str)
-        .unwrap_or("both");
+    let direction = req_str(req, "direction").unwrap_or("both");
     if !matches!(direction, "incoming" | "outgoing" | "both") {
         return Err(format!(
             "invalid direction `{direction}` (expected incoming, outgoing, or both)"
         ));
     }
-    let depth = req
-        .get("depth")
-        .and_then(Value::as_u64)
-        .unwrap_or(2)
-        .clamp(1, 5) as usize;
-    let max_nodes = req
-        .get("max_nodes")
-        .and_then(Value::as_u64)
-        .unwrap_or(60)
-        .clamp(1, 200) as usize;
-    let include_tests = req
-        .get("include_tests")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let depth = req_usize(req, "depth", 2, 1, 5);
+    let max_nodes = req_usize(req, "max_nodes", 60, 1, 200);
+    let include_tests = req_bool(req, "include_tests");
 
     let (path, pos) = resolve_target(index, req, include_tests)?;
-    let prepared = prepare_call_hierarchy(index, &path, pos);
-    let Some(root_item) = prepared.into_iter().next() else {
+    let Some(root_item) = prepare_call_hierarchy(index, &path, pos).into_iter().next() else {
         return Ok(AgentResponse {
             summary: "no callable at target".to_string(),
             text: "No callable function or method found at target.".to_string(),
@@ -290,6 +278,7 @@ fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRes
     };
 
     type NodeKey = (PathBuf, u32, u32);
+    type Adjacency = FxHashMap<NodeKey, Vec<(NodeKey, usize)>>;
     let key_of = |it: &CallHierarchyItem| -> NodeKey {
         (
             it.path.clone(),
@@ -302,13 +291,10 @@ fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRes
     let mut nodes: FxHashMap<NodeKey, CallHierarchyItem> = FxHashMap::default();
     nodes.insert(root_key.clone(), root_item.clone());
 
-    let mut adj_in: FxHashMap<NodeKey, Vec<(NodeKey, usize)>> = FxHashMap::default();
-    let mut adj_out: FxHashMap<NodeKey, Vec<(NodeKey, usize)>> = FxHashMap::default();
-
-    if direction == "incoming" || direction == "both" {
-        let mut queue: VecDeque<(NodeKey, usize)> = VecDeque::new();
-        let mut expanded: FxHashSet<NodeKey> = FxHashSet::default();
-        queue.push_back((root_key.clone(), 0));
+    let mut expand = |index: &mut WorkspaceIndex, incoming: bool| -> Adjacency {
+        let mut adj: Adjacency = FxHashMap::default();
+        let mut queue = VecDeque::from([(root_key.clone(), 0usize)]);
+        let mut expanded = FxHashSet::default();
         while let Some((cur_key, d)) = queue.pop_front() {
             if d >= depth || !expanded.insert(cur_key.clone()) {
                 continue;
@@ -316,62 +302,53 @@ fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRes
             let Some(item) = nodes.get(&cur_key).cloned() else {
                 continue;
             };
-            let calls =
-                incoming_calls(index, &item.path, item.selection_span.start, !include_tests);
-            for call in calls {
-                let fk = key_of(&call.from);
-                let is_new = !nodes.contains_key(&fk);
-                if is_new && nodes.len() >= max_nodes {
-                    continue;
-                }
-                if is_new {
-                    nodes.insert(fk.clone(), call.from);
-                }
-                adj_in
-                    .entry(cur_key.clone())
-                    .or_default()
-                    .push((fk.clone(), call.from_ranges.len()));
-                if d + 1 < depth && !expanded.contains(&fk) {
-                    queue.push_back((fk, d + 1));
-                }
-            }
-        }
-    }
-
-    if direction == "outgoing" || direction == "both" {
-        let mut queue: VecDeque<(NodeKey, usize)> = VecDeque::new();
-        let mut expanded: FxHashSet<NodeKey> = FxHashSet::default();
-        queue.push_back((root_key.clone(), 0));
-        while let Some((cur_key, d)) = queue.pop_front() {
-            if d >= depth || !expanded.insert(cur_key.clone()) {
-                continue;
-            }
-            let Some(item) = nodes.get(&cur_key).cloned() else {
-                continue;
+            let neighbors: Vec<(CallHierarchyItem, usize)> = if incoming {
+                incoming_calls(index, &item.path, item.selection_span.start, !include_tests)
+                    .into_iter()
+                    .map(|c| (c.from, c.from_ranges.len()))
+                    .collect()
+            } else {
+                outgoing_calls(index, &item.path, item.selection_span.start)
+                    .into_iter()
+                    .map(|c| (c.to, c.from_ranges.len()))
+                    .collect()
             };
-            let calls = outgoing_calls(index, &item.path, item.selection_span.start);
-            for call in calls {
-                let tk = key_of(&call.to);
-                let is_new = !nodes.contains_key(&tk);
+            for (next, count) in neighbors {
+                let nk = key_of(&next);
+                let is_new = !nodes.contains_key(&nk);
                 if is_new && nodes.len() >= max_nodes {
                     continue;
                 }
-                let is_external = index
-                    .file_id(&call.to.path)
-                    .is_some_and(|fid| index.get_file(fid).is_external);
+                let stop_at_external = !incoming
+                    && index
+                        .file_id(&next.path)
+                        .is_some_and(|fid| index.get_file(fid).is_external);
                 if is_new {
-                    nodes.insert(tk.clone(), call.to);
+                    nodes.insert(nk.clone(), next);
                 }
-                adj_out
-                    .entry(cur_key.clone())
+                adj.entry(cur_key.clone())
                     .or_default()
-                    .push((tk.clone(), call.from_ranges.len()));
-                if !is_external && d + 1 < depth && !expanded.contains(&tk) {
-                    queue.push_back((tk, d + 1));
+                    .push((nk.clone(), count));
+                if !stop_at_external && d + 1 < depth && !expanded.contains(&nk) {
+                    queue.push_back((nk, d + 1));
                 }
             }
         }
-    }
+        adj
+    };
+
+    let want_in = direction != "outgoing";
+    let want_out = direction != "incoming";
+    let adj_in = if want_in {
+        expand(index, true)
+    } else {
+        Adjacency::default()
+    };
+    let adj_out = if want_out {
+        expand(index, false)
+    } else {
+        Adjacency::default()
+    };
 
     let all_rels: Vec<String> = nodes
         .values()
@@ -379,111 +356,98 @@ fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRes
         .collect();
     let base = common_dir_prefix(&all_rels);
 
-    let mut sections = Vec::new();
-    if !base.is_empty() {
-        sections.push(format!("base: {base}"));
-    }
-    let format_node = |it: &CallHierarchyItem, parent_path: Option<&Path>| -> String {
-        let tag = match it.kind {
-            DefKind::Method => "m ",
-            DefKind::Function => "fn ",
-            DefKind::Macro => "mac ",
-            _ => "",
-        };
-        let line1 = it.selection_span.start.line + 1;
-        if parent_path == Some(it.path.as_path()) {
-            format!("{tag}{} (:{line1})", it.name)
-        } else {
-            let rel = display_path(&index.root, &it.path);
-            let short = rel.strip_prefix(&base).unwrap_or(&rel);
-            format!("{tag}{} ({short}:{line1})", it.name)
-        }
-    };
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_tree(
-        key: &NodeKey,
-        parent_path: &Path,
-        d: usize,
+    struct CallTreeFmt<'a> {
+        root: &'a Path,
+        base: &'a str,
         max_depth: usize,
-        adj: &FxHashMap<NodeKey, Vec<(NodeKey, usize)>>,
-        nodes: &FxHashMap<NodeKey, CallHierarchyItem>,
-        on_path: &mut FxHashSet<NodeKey>,
-        seen_globally: &mut FxHashSet<NodeKey>,
-        format_node: &dyn Fn(&CallHierarchyItem, Option<&Path>) -> String,
-        out: &mut Vec<String>,
-    ) {
-        let Some(children) = adj.get(key) else {
-            return;
-        };
-        let indent = "  ".repeat(d + 1);
-        for (ck, count) in children {
-            let Some(item) = nodes.get(ck) else {
-                continue;
+        nodes: &'a FxHashMap<NodeKey, CallHierarchyItem>,
+        adj: &'a Adjacency,
+        on_path: FxHashSet<NodeKey>,
+        seen: FxHashSet<NodeKey>,
+        out: Vec<String>,
+    }
+
+    impl CallTreeFmt<'_> {
+        fn label(&self, it: &CallHierarchyItem, parent_path: Option<&Path>) -> String {
+            let tag = match it.kind {
+                DefKind::Method => "m ",
+                DefKind::Function => "fn ",
+                DefKind::Macro => "mac ",
+                _ => "",
             };
-            let mult = if *count > 1 {
-                format!(" ×{count}")
+            let line1 = it.selection_span.start.line + 1;
+            if parent_path == Some(it.path.as_path()) {
+                format!("{tag}{} (:{line1})", it.name)
             } else {
-                String::new()
+                let rel = display_path(self.root, &it.path);
+                let short = rel.strip_prefix(self.base).unwrap_or(&rel);
+                format!("{tag}{} ({short}:{line1})", it.name)
+            }
+        }
+
+        fn render_children(&mut self, key: &NodeKey, parent_path: &Path, d: usize) {
+            let Some(children) = self.adj.get(key) else {
+                return;
             };
-            let label = format_node(item, Some(parent_path));
-            if on_path.contains(ck) {
-                out.push(format!("{indent}{label}{mult} (cycle)"));
-            } else if seen_globally.contains(ck) && adj.get(ck).is_some_and(|v| !v.is_empty()) {
-                out.push(format!("{indent}{label}{mult} (seen)"));
-            } else {
-                seen_globally.insert(ck.clone());
-                out.push(format!("{indent}{label}{mult}"));
-                if d + 1 < max_depth {
-                    on_path.insert(ck.clone());
-                    render_tree(
-                        ck,
-                        &item.path,
-                        d + 1,
-                        max_depth,
-                        adj,
-                        nodes,
-                        on_path,
-                        seen_globally,
-                        format_node,
-                        out,
-                    );
-                    on_path.remove(ck);
+            let indent = "  ".repeat(d + 1);
+            for (ck, count) in children {
+                let Some(item) = self.nodes.get(ck) else {
+                    continue;
+                };
+                let mult = if *count > 1 {
+                    format!(" ×{count}")
+                } else {
+                    String::new()
+                };
+                let label = self.label(item, Some(parent_path));
+                if self.on_path.contains(ck) {
+                    self.out.push(format!("{indent}{label}{mult} (cycle)"));
+                } else if self.seen.contains(ck) && self.adj.get(ck).is_some_and(|v| !v.is_empty())
+                {
+                    self.out.push(format!("{indent}{label}{mult} (seen)"));
+                } else {
+                    self.seen.insert(ck.clone());
+                    self.out.push(format!("{indent}{label}{mult}"));
+                    if d + 1 < self.max_depth {
+                        self.on_path.insert(ck.clone());
+                        self.render_children(ck, &item.path, d + 1);
+                        self.on_path.remove(ck);
+                    }
                 }
             }
         }
     }
 
-    let mut build_section = |title: &str, adj: &FxHashMap<NodeKey, Vec<(NodeKey, usize)>>| {
-        let mut lines = vec![title.to_string(), format_node(&root_item, None)];
+    let render_section = |title: &str, adj: &Adjacency| -> String {
+        let mut fmt = CallTreeFmt {
+            root: &index.root,
+            base: &base,
+            max_depth: depth,
+            nodes: &nodes,
+            adj,
+            on_path: FxHashSet::from_iter([root_key.clone()]),
+            seen: FxHashSet::from_iter([root_key.clone()]),
+            out: vec![title.to_string()],
+        };
+        let root_label = fmt.label(&root_item, None);
+        fmt.out.push(root_label);
         if adj.get(&root_key).is_none_or(Vec::is_empty) {
-            lines.push("  (none)".to_string());
+            fmt.out.push("  (none)".to_string());
         } else {
-            let mut on_path = FxHashSet::default();
-            on_path.insert(root_key.clone());
-            let mut seen = FxHashSet::default();
-            seen.insert(root_key.clone());
-            render_tree(
-                &root_key,
-                &root_item.path,
-                0,
-                depth,
-                adj,
-                &nodes,
-                &mut on_path,
-                &mut seen,
-                &format_node,
-                &mut lines,
-            );
+            fmt.render_children(&root_key, &root_item.path, 0);
         }
-        sections.push(lines.join("\n"));
+        fmt.out.join("\n")
     };
 
-    if direction == "incoming" || direction == "both" {
-        build_section("Incoming callers:", &adj_in);
+    let mut sections = Vec::new();
+    if !base.is_empty() {
+        sections.push(format!("base: {base}"));
     }
-    if direction == "outgoing" || direction == "both" {
-        build_section("Outgoing callees:", &adj_out);
+    if want_in {
+        sections.push(render_section("Incoming callers:", &adj_in));
+    }
+    if want_out {
+        sections.push(render_section("Outgoing callees:", &adj_out));
     }
 
     let in_count = adj_in.get(&root_key).map_or(0, Vec::len);
@@ -512,10 +476,7 @@ fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRes
 }
 
 fn op_outline(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentResponse, String> {
-    let raw_file = req
-        .get("file")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "outline requires `file`".to_string())?;
+    let raw_file = req_str(req, "file").ok_or_else(|| "outline requires `file`".to_string())?;
     let path = resolve_path(index, raw_file);
     let Some(src) = index.file_text(&path) else {
         return Err(format!("could not read file: {}", path.display()));
@@ -526,30 +487,50 @@ fn op_outline(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentResponse, 
     let li = LineIndex::new(&src);
     let summary = &index.get_file(fid).summary;
 
-    enum Entry {
+    enum OutlineItem {
         Def(u32, u32, usize),
         Impl(u32, u32, usize),
     }
 
-    let mut entries = Vec::new();
+    let mut items = Vec::new();
     for (i, d) in summary.defs.iter().enumerate() {
         if matches!(d.owner, DefOwner::Module) {
             let s = li.span(&src, d.range);
-            entries.push(Entry::Def(s.start.line + 1, s.end.line + 1, i));
+            items.push(OutlineItem::Def(s.start.line + 1, s.end.line + 1, i));
         }
     }
     for (i, imp) in summary.impls.iter().enumerate() {
         let s = li.span(&src, imp.range);
-        entries.push(Entry::Impl(s.start.line + 1, s.end.line + 1, i));
+        items.push(OutlineItem::Impl(s.start.line + 1, s.end.line + 1, i));
     }
-    entries.sort_by_key(|e| match *e {
-        Entry::Def(s, _, _) | Entry::Impl(s, _, _) => s,
+    items.sort_by_key(|e| match *e {
+        OutlineItem::Def(s, _, _) | OutlineItem::Impl(s, _, _) => s,
     });
 
     let mut lines = Vec::new();
-    for e in entries {
-        match e {
-            Entry::Def(s, end, idx) => {
+    let push_children = |lines: &mut Vec<String>, owner: DefOwner| {
+        for child in &summary.defs {
+            if child.owner == owner {
+                let cs = li.span(&src, child.range);
+                let k = if child.kind == DefKind::Method && !child.has_self {
+                    "fn"
+                } else {
+                    kind_label(child.kind)
+                };
+                lines.push(format!(
+                    "  L{}-L{:<5} {:<8} {}",
+                    cs.start.line + 1,
+                    cs.end.line + 1,
+                    k,
+                    child.name
+                ));
+            }
+        }
+    };
+
+    for item in items {
+        match item {
+            OutlineItem::Def(s, end, idx) => {
                 let d = &summary.defs[idx];
                 lines.push(format!(
                     "L{s}-L{end:<5} {:<8} {}",
@@ -557,54 +538,19 @@ fn op_outline(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentResponse, 
                     d.name
                 ));
                 if matches!(d.kind, DefKind::Trait | DefKind::Struct | DefKind::Enum) {
-                    for child in &summary.defs {
-                        if child.owner == DefOwner::Def(idx as u32) {
-                            let cs = li.span(&src, child.range);
-                            let k = if child.kind == DefKind::Method && !child.has_self {
-                                "fn"
-                            } else {
-                                kind_label(child.kind)
-                            };
-                            lines.push(format!(
-                                "  L{}-L{:<5} {:<8} {}",
-                                cs.start.line + 1,
-                                cs.end.line + 1,
-                                k,
-                                child.name
-                            ));
-                        }
-                    }
+                    push_children(&mut lines, DefOwner::Def(idx as u32));
                 }
             }
-            Entry::Impl(s, end, idx) => {
+            OutlineItem::Impl(s, end, idx) => {
                 let imp = &summary.impls[idx];
-                let target = imp
-                    .target
-                    .short_name()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "Self".to_string());
+                let target = imp.target.short_name();
+                let target = target.as_deref().unwrap_or("Self");
                 let header = match &imp.trait_name {
                     Some(tr) => format!("impl {tr} for {target}"),
                     None => format!("impl {target}"),
                 };
                 lines.push(format!("L{s}-L{end:<5} {header}"));
-                for child in &summary.defs {
-                    if child.owner == DefOwner::Impl(idx as u32) {
-                        let cs = li.span(&src, child.range);
-                        let k = if child.kind == DefKind::Method && !child.has_self {
-                            "fn"
-                        } else {
-                            kind_label(child.kind)
-                        };
-                        lines.push(format!(
-                            "  L{}-L{:<5} {:<8} {}",
-                            cs.start.line + 1,
-                            cs.end.line + 1,
-                            k,
-                            child.name
-                        ));
-                    }
-                }
+                push_children(&mut lines, DefOwner::Impl(idx as u32));
             }
         }
     }
@@ -627,10 +573,10 @@ fn resolve_target(
     req: &Value,
     include_tests: bool,
 ) -> Result<(PathBuf, Position), String> {
-    let raw_file = req.get("file").and_then(Value::as_str);
+    let raw_file = req_str(req, "file");
     let line = req.get("line").and_then(Value::as_u64);
-    let name = req.get("name").and_then(Value::as_str);
-    let symbol = req.get("symbol").and_then(Value::as_str);
+    let name = req_str(req, "name");
+    let symbol = req_str(req, "symbol");
 
     if let (Some(raw_file), Some(line1)) = (raw_file, line) {
         if line1 == 0 {
@@ -642,11 +588,7 @@ fn resolve_target(
             .ok_or_else(|| format!("could not read file: {}", path.display()))?;
         let line0 = (line1 - 1) as u32;
         if let Some(ident) = name {
-            let occurrence = req
-                .get("occurrence")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .max(1) as usize;
+            let occurrence = req_usize(req, "occurrence", 1, 1, usize::MAX as u64);
             return find_ident_on_line(&path, &src, line0, ident, occurrence);
         }
         if let Some(col1) = req.get("col").and_then(Value::as_u64) {

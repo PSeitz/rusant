@@ -1153,7 +1153,7 @@ impl<'a> Solver<'a> {
             .map(|(t, a)| TraitBound::new(*t, a.clone()))
             .into_iter()
             .collect();
-        bounds.extend(self.expanded_bounds(&resolved));
+        bounds.extend(self.raw_bounds(&resolved));
         bounds.extend(
             scope
                 .param_bounds
@@ -1271,8 +1271,8 @@ impl<'a> Solver<'a> {
 
     // ---- Trait, associated type & method solving ----
 
-    fn expanded_bounds(&mut self, ty: &Type) -> Vec<TraitBound> {
-        let raw = match ty {
+    fn raw_bounds(&mut self, ty: &Type) -> Vec<TraitBound> {
+        match ty {
             Type::Associated {
                 self_type,
                 trait_def,
@@ -1283,8 +1283,12 @@ impl<'a> Solver<'a> {
                 self.trait_assoc_type_bounds(*trait_def, trait_args, (**self_type).clone(), name, 0)
             }
             _ => ty.bounds().to_vec(),
-        };
-        raw.into_iter()
+        }
+    }
+
+    fn expanded_bounds(&mut self, ty: &Type) -> Vec<TraitBound> {
+        self.raw_bounds(ty)
+            .into_iter()
             .flat_map(|b| self.expand_bound(&b))
             .collect()
     }
@@ -1839,7 +1843,7 @@ impl<'a> Solver<'a> {
                             )
                         })
                         .unwrap_or(trait_method);
-                    let (def, sig) = self.resolved_fn_signature(
+                    let sig = self.resolved_fn_signature(
                         resolved_def,
                         &recv,
                         (resolved_def != trait_method).then_some(&matched.impl_bindings),
@@ -1847,7 +1851,7 @@ impl<'a> Solver<'a> {
                         turbofish,
                         require_self,
                     );
-                    return Some(AssociatedFnLookup::Resolved(def, sig));
+                    return Some(AssociatedFnLookup::Resolved(resolved_def, sig));
                 }
             }
         }
@@ -1888,13 +1892,16 @@ impl<'a> Solver<'a> {
                 (s.table.match_concrete(&impl_self_type, step)
                     && s.check_impl_bounds(&scope, &imp, 0))
                 .then(|| {
-                    s.resolved_fn_signature(
+                    (
                         mdef,
-                        step,
-                        Some(&scope.params),
-                        None,
-                        turbofish,
-                        require_self,
+                        s.resolved_fn_signature(
+                            mdef,
+                            step,
+                            Some(&scope.params),
+                            None,
+                            turbofish,
+                            require_self,
+                        ),
                     )
                 })
             }) {
@@ -1912,7 +1919,7 @@ impl<'a> Solver<'a> {
         trait_context: Option<(DefRef, Vec<Type>)>,
         turbofish: &[Type],
         require_self: bool,
-    ) -> (DefRef, FnSignature) {
+    ) -> FnSignature {
         let mut sig = self.fn_signature(
             def,
             Some(recv.clone()),
@@ -1931,7 +1938,7 @@ impl<'a> Solver<'a> {
             self.resolve_type_in_place(s, 0);
             b.visit_types_mut(&mut |t| self.resolve_type_in_place(t, 0));
         }
-        (def, sig)
+        sig
     }
 
     pub fn resolve_field_access(
