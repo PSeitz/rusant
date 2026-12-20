@@ -125,18 +125,27 @@ fn op_symbols(index: &WorkspaceIndex, req: &Value) -> Result<AgentResponse, Stri
         .clamp(1, 500) as usize;
     let syms = workspace_symbols(index, query);
     let total = syms.len();
+    let shown = &syms[..total.min(limit)];
+    let rels: Vec<String> = shown
+        .iter()
+        .map(|s| display_path(&index.root, &s.location.path))
+        .collect();
+    let base = common_dir_prefix(&rels);
+
     let mut lines = Vec::new();
-    for s in syms.iter().take(limit) {
+    if !base.is_empty() {
+        lines.push(format!("base: {base}"));
+    }
+    for (s, rel) in shown.iter().zip(&rels) {
         let name = match &s.container {
             Some(c) if !c.is_empty() => format!("{c}::{}", s.name),
             _ => s.name.clone(),
         };
-        let rel = display_path(&index.root, &s.location.path);
+        let short = rel.strip_prefix(&base).unwrap_or(rel);
         lines.push(format!(
-            "{:<8} {}  {}:{}",
+            "{} {} ({short}:{})",
             kind_label(s.kind),
             name,
-            rel,
             s.location.span.start.line + 1
         ));
     }
@@ -146,7 +155,7 @@ fn op_symbols(index: &WorkspaceIndex, req: &Value) -> Result<AgentResponse, Stri
             total - limit
         ));
     }
-    let text = if lines.is_empty() {
+    let text = if shown.is_empty() {
         format!("No workspace symbols matching `{query}`.")
     } else {
         lines.join("\n")
@@ -204,24 +213,39 @@ fn op_references(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRespons
         },
     );
     let total = locs.len();
+    let shown = &locs[..total.min(limit)];
+    let rels: Vec<String> = shown
+        .iter()
+        .map(|loc| display_path(&index.root, &loc.path))
+        .collect();
+    let base = common_dir_prefix(&rels);
+
     let mut file_cache: FxHashMap<PathBuf, Vec<String>> = FxHashMap::default();
     let mut lines = Vec::new();
-    for loc in locs.iter().take(limit) {
+    if !base.is_empty() {
+        lines.push(format!("base: {base}"));
+    }
+    let mut last_file: Option<&str> = None;
+    for (loc, rel) in shown.iter().zip(&rels) {
+        let short = rel.strip_prefix(&base).unwrap_or(rel);
+        if last_file != Some(short) {
+            lines.push(short.to_string());
+            last_file = Some(short);
+        }
         let file_lines = file_cache.entry(loc.path.clone()).or_insert_with(|| {
             index
                 .file_text(&loc.path)
                 .map(|s| s.lines().map(ToString::to_string).collect())
                 .unwrap_or_default()
         });
-        let rel = display_path(&index.root, &loc.path);
         let line_idx = loc.span.start.line as usize;
         let preview = file_lines.get(line_idx).map(|l| l.trim()).unwrap_or("");
-        lines.push(format!("{rel}:{}: {preview}", line_idx + 1));
+        lines.push(format!("  {}: {preview}", line_idx + 1));
     }
     if total > limit {
         lines.push(format!("... ({} more references omitted)", total - limit));
     }
-    let text = if lines.is_empty() {
+    let text = if shown.is_empty() {
         "No references found.".to_string()
     } else {
         lines.join("\n")
@@ -350,43 +374,51 @@ fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRes
         }
     }
 
+    let all_rels: Vec<String> = nodes
+        .values()
+        .map(|it| display_path(&index.root, &it.path))
+        .collect();
+    let base = common_dir_prefix(&all_rels);
+
     let mut sections = Vec::new();
-    let format_node = |it: &CallHierarchyItem| -> String {
+    if !base.is_empty() {
+        sections.push(format!("base: {base}"));
+    }
+    let format_node = |it: &CallHierarchyItem, parent_path: Option<&Path>| -> String {
         let tag = match it.kind {
             DefKind::Method => "m ",
-            DefKind::Function => "fn",
-            DefKind::Macro => "mac",
-            _ => "  ",
+            DefKind::Function => "fn ",
+            DefKind::Macro => "mac ",
+            _ => "",
         };
-        let rel = display_path(&index.root, &it.path);
-        format!(
-            "{tag} {} ({}:{})",
-            it.name,
-            rel,
-            it.selection_span.start.line + 1
-        )
+        let line1 = it.selection_span.start.line + 1;
+        if parent_path == Some(it.path.as_path()) {
+            format!("{tag}{} (:{line1})", it.name)
+        } else {
+            let rel = display_path(&index.root, &it.path);
+            let short = rel.strip_prefix(&base).unwrap_or(&rel);
+            format!("{tag}{} ({short}:{line1})", it.name)
+        }
     };
 
     #[allow(clippy::too_many_arguments)]
     fn render_tree(
         key: &NodeKey,
-        prefix: &str,
+        parent_path: &Path,
         d: usize,
         max_depth: usize,
         adj: &FxHashMap<NodeKey, Vec<(NodeKey, usize)>>,
         nodes: &FxHashMap<NodeKey, CallHierarchyItem>,
         on_path: &mut FxHashSet<NodeKey>,
         seen_globally: &mut FxHashSet<NodeKey>,
-        format_node: &dyn Fn(&CallHierarchyItem) -> String,
+        format_node: &dyn Fn(&CallHierarchyItem, Option<&Path>) -> String,
         out: &mut Vec<String>,
     ) {
         let Some(children) = adj.get(key) else {
             return;
         };
-        for (i, (ck, count)) in children.iter().enumerate() {
-            let is_last = i + 1 == children.len();
-            let branch = if is_last { "└─ " } else { "├─ " };
-            let next_prefix = format!("{prefix}{}", if is_last { "   " } else { "│  " });
+        let indent = "  ".repeat(d + 1);
+        for (ck, count) in children {
             let Some(item) = nodes.get(ck) else {
                 continue;
             };
@@ -395,24 +427,19 @@ fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRes
             } else {
                 String::new()
             };
+            let label = format_node(item, Some(parent_path));
             if on_path.contains(ck) {
-                out.push(format!(
-                    "{prefix}{branch}{}{mult} (cycle)",
-                    format_node(item)
-                ));
+                out.push(format!("{indent}{label}{mult} (cycle)"));
             } else if seen_globally.contains(ck) && adj.get(ck).is_some_and(|v| !v.is_empty()) {
-                out.push(format!(
-                    "{prefix}{branch}{}{mult} (seen)",
-                    format_node(item)
-                ));
+                out.push(format!("{indent}{label}{mult} (seen)"));
             } else {
                 seen_globally.insert(ck.clone());
-                out.push(format!("{prefix}{branch}{}{mult}", format_node(item)));
+                out.push(format!("{indent}{label}{mult}"));
                 if d + 1 < max_depth {
                     on_path.insert(ck.clone());
                     render_tree(
                         ck,
-                        &next_prefix,
+                        &item.path,
                         d + 1,
                         max_depth,
                         adj,
@@ -429,9 +456,9 @@ fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRes
     }
 
     let mut build_section = |title: &str, adj: &FxHashMap<NodeKey, Vec<(NodeKey, usize)>>| {
-        let mut lines = vec![title.to_string(), format!("  {}", format_node(&root_item))];
+        let mut lines = vec![title.to_string(), format_node(&root_item, None)];
         if adj.get(&root_key).is_none_or(Vec::is_empty) {
-            lines.push("  └─ (none)".to_string());
+            lines.push("  (none)".to_string());
         } else {
             let mut on_path = FxHashSet::default();
             on_path.insert(root_key.clone());
@@ -439,7 +466,7 @@ fn op_call_hierarchy(index: &mut WorkspaceIndex, req: &Value) -> Result<AgentRes
             seen.insert(root_key.clone());
             render_tree(
                 &root_key,
-                "  ",
+                &root_item.path,
                 0,
                 depth,
                 adj,
@@ -830,6 +857,26 @@ fn display_path(root: &Path, path: &Path) -> String {
         .into_owned()
 }
 
+/// Longest common directory prefix ending with `/` shared by >= 2 paths (empty if none).
+fn common_dir_prefix(paths: &[String]) -> String {
+    if paths.len() < 2 {
+        return String::new();
+    }
+    let Some(i) = paths[0].rfind('/') else {
+        return String::new();
+    };
+    let mut prefix = &paths[0][..=i];
+    for p in &paths[1..] {
+        while !p.starts_with(prefix) {
+            match prefix[..prefix.len() - 1].rfind('/') {
+                Some(j) => prefix = &prefix[..=j],
+                None => return String::new(),
+            }
+        }
+    }
+    prefix.to_string()
+}
+
 fn kind_label(kind: DefKind) -> &'static str {
     match kind {
         DefKind::Struct => "struct",
@@ -907,8 +954,13 @@ pub fn entry() -> u32 {
             &json!({ "op": "references", "symbol": "Sample::new" }),
         )
         .unwrap();
-        assert!(refs.text.contains("src/lib.rs:7:"), "{}", refs.text);
-        assert!(refs.text.contains("src/lib.rs:17:"), "{}", refs.text);
+        assert!(refs.text.contains("lib.rs"), "{}", refs.text);
+        assert!(refs.text.contains("  7: pub fn new"), "{}", refs.text);
+        assert!(
+            refs.text.contains("  17: let s = Sample::new(7);"),
+            "{}",
+            refs.text
+        );
 
         let ch = handle_request(
             &mut idx,
@@ -916,7 +968,7 @@ pub fn entry() -> u32 {
         )
         .unwrap();
         assert!(ch.text.contains("fn Sample::new"), "{}", ch.text);
-        assert!(ch.text.contains("fn entry"), "{}", ch.text);
+        assert!(ch.text.contains("fn entry (:16)"), "{}", ch.text);
 
         let outline =
             handle_request(&mut idx, &json!({ "op": "outline", "file": "src/lib.rs" })).unwrap();
