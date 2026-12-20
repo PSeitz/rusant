@@ -606,7 +606,11 @@ impl<'a> Solver<'a> {
         }
     }
 
-    fn rollback(&mut self, undo_len: usize, vars_len: usize) {
+    pub(super) fn snapshot(&self) -> (usize, usize) {
+        (self.table.undo.len(), self.table.vars.len())
+    }
+
+    pub(super) fn rollback(&mut self, undo_len: usize, vars_len: usize) {
         while self.table.undo.len() > undo_len {
             let (idx, prev) = self.table.undo.pop().unwrap();
             self.table.vars[idx] = prev;
@@ -614,8 +618,17 @@ impl<'a> Solver<'a> {
         self.table.vars.truncate(vars_len);
     }
 
+    fn rollback_preexisting(&mut self, undo_len: usize, vars_len: usize) {
+        for &(idx, ref prev) in self.table.undo[undo_len..].iter().rev() {
+            if idx < vars_len {
+                self.table.vars[idx] = prev.clone();
+            }
+        }
+        self.table.undo.truncate(undo_len);
+    }
+
     fn with_rollback<R>(&mut self, f: impl FnOnce(&mut Self) -> Option<R>) -> Option<R> {
-        let (undo_len, vars_len) = (self.table.undo.len(), self.table.vars.len());
+        let (undo_len, vars_len) = self.snapshot();
         let res = f(self);
         if res.is_none() {
             self.rollback(undo_len, vars_len);
@@ -1291,17 +1304,30 @@ impl<'a> Solver<'a> {
         trait_args: &[Type],
         depth: u8,
     ) -> Option<MatchedImpl> {
+        self.find_matching_trait_impls(self_type, trait_def, trait_args, depth, 1)
+            .into_iter()
+            .next()
+    }
+
+    fn find_matching_trait_impls(
+        &mut self,
+        self_type: &Type,
+        trait_def: DefRef,
+        trait_args: &[Type],
+        depth: u8,
+        max_results: usize,
+    ) -> Vec<MatchedImpl> {
         // Track nesting on Solver directly so indirect recursion via type_from_syntax or
         // associated_type_on cannot reset the depth cap or refill the step budget.
         if self.trait_search_depth == 0 {
             self.trait_search_budget = 256;
         }
         if depth > 6 || self.trait_search_depth > 6 || self.trait_search_budget == 0 {
-            return None;
+            return Vec::new();
         }
         self.trait_search_budget -= 1;
         self.trait_search_depth += 1;
-        let res = self.find_trait_impl_inner(self_type, trait_def, trait_args, depth);
+        let res = self.find_trait_impl_inner(self_type, trait_def, trait_args, depth, max_results);
         self.trait_search_depth -= 1;
         res
     }
@@ -1312,10 +1338,11 @@ impl<'a> Solver<'a> {
         trait_def: DefRef,
         trait_args: &[Type],
         depth: u8,
-    ) -> Option<MatchedImpl> {
+        max_results: usize,
+    ) -> Vec<MatchedImpl> {
         let self_type = self.table.follow_bindings(self_type);
         if self_type.is_unresolved() {
-            return None;
+            return Vec::new();
         }
         self.load_builtin_crates(&self_type);
 
@@ -1331,7 +1358,7 @@ impl<'a> Solver<'a> {
                         })
                 })
             {
-                return Some(m);
+                return vec![m];
             }
         }
 
@@ -1349,16 +1376,16 @@ impl<'a> Solver<'a> {
                     })
             })
         {
-            return Some(m);
+            return vec![m];
         }
 
         if let Type::Named { def, .. } = &self_type
             && self.matches_derive(*def, trait_def)
         {
-            return Some(MatchedImpl {
+            return vec![MatchedImpl {
                 trait_args: trait_args.to_vec(),
                 ..Default::default()
-            });
+            }];
         }
 
         let trait_name = self.index.get_def(trait_def).name.clone();
@@ -1403,8 +1430,10 @@ impl<'a> Solver<'a> {
                 .collect();
         }
 
+        let mut matches = Vec::new();
         for (_, iref) in candidates {
-            if let Some(m) = self.with_rollback(|s| {
+            let (undo_len, vars_len) = self.snapshot();
+            let matched = self.with_rollback(|s| {
                 let (imp, scope, bound) = s.match_trait_impl_header(iref, trait_def)?;
                 let impl_self_type = s.type_from_syntax(&scope, &imp.self_ty()?);
                 (s.table.match_concrete(&impl_self_type, &self_type)
@@ -1416,9 +1445,29 @@ impl<'a> Solver<'a> {
                     impl_bindings: scope.params,
                     associated_type_bindings: bound.associated_type_bindings,
                 })
-            }) {
-                return Some(m);
+            });
+            if let Some(mut m) = matched {
+                if max_results == 1 {
+                    return vec![m];
+                }
+                for t in &mut m.trait_args {
+                    *t = self.table.follow_bindings(t);
+                }
+                for t in m.impl_bindings.values_mut() {
+                    *t = self.table.follow_bindings(t);
+                }
+                for (_, t) in &mut m.associated_type_bindings {
+                    *t = self.table.follow_bindings(t);
+                }
+                self.rollback_preexisting(undo_len, vars_len);
+                matches.push(m);
+                if matches.len() >= max_results {
+                    return matches;
+                }
             }
+        }
+        if !matches.is_empty() {
+            return matches;
         }
 
         if self.resolving_associated_type_traits.insert(trait_def) {
@@ -1429,9 +1478,9 @@ impl<'a> Solver<'a> {
                 depth + 1,
             );
             self.resolving_associated_type_traits.remove(&trait_def);
-            return res;
+            return res.into_iter().collect();
         }
-        None
+        Vec::new()
     }
 
     fn matches_derive(&mut self, type_def: DefRef, trait_def: DefRef) -> bool {
@@ -1668,7 +1717,7 @@ impl<'a> Solver<'a> {
         chain
     }
 
-    pub fn resolve_associated_fn(
+    pub fn resolve_associated_fn_candidates(
         &mut self,
         cur_mod: &ModId,
         local_scopes: &[BlockScope],
@@ -1676,13 +1725,13 @@ impl<'a> Solver<'a> {
         name: &str,
         turbofish: &[Type],
         require_self: bool,
-    ) -> Option<(DefRef, FnSignature)> {
+    ) -> Vec<(DefRef, FnSignature)> {
         let steps = if require_self {
             self.autoderef_chain(receiver_ty)
         } else {
             let norm = self.resolve_type(receiver_ty, 0);
             if norm.is_unresolved() {
-                return None;
+                return Vec::new();
             }
             vec![norm]
         };
@@ -1690,8 +1739,9 @@ impl<'a> Solver<'a> {
         for step in &steps {
             self.load_builtin_crates(step);
             if let Some(r) = self.find_inherent_method(step, name, turbofish, require_self) {
-                return Some(r);
+                return vec![r];
             }
+            let mut bound_matches = Vec::new();
             for tb in self.expanded_bounds(step) {
                 if let Some(mdef) = find_associated_item(
                     self.index,
@@ -1699,7 +1749,7 @@ impl<'a> Solver<'a> {
                     name,
                     require_self,
                 ) {
-                    return Some(self.resolved_fn_signature(
+                    bound_matches.push(self.resolved_fn_signature(
                         mdef,
                         step,
                         None,
@@ -1708,6 +1758,9 @@ impl<'a> Solver<'a> {
                         require_self,
                     ));
                 }
+            }
+            if !bound_matches.is_empty() {
+                return bound_matches;
             }
         }
 
@@ -1748,7 +1801,7 @@ impl<'a> Solver<'a> {
             })
             .collect();
         if matching.is_empty() {
-            return None;
+            return Vec::new();
         }
         let mods: &[Option<bool>] = if require_self {
             &[None, Some(false), Some(true)]
@@ -1758,33 +1811,45 @@ impl<'a> Solver<'a> {
         for step in &steps {
             for &m in mods {
                 let recv = step.clone().wrap_opt_ref(m);
+                let mut found = Vec::new();
                 for &(trait_def, trait_method) in &matching {
-                    let Some(matched) = self.find_trait_impl(&recv, trait_def, &[], 0) else {
-                        continue;
-                    };
-                    let resolved_def = matched
-                        .impl_ref
-                        .and_then(|iref| {
-                            find_associated_item(
-                                self.index,
-                                self.index.impl_items(iref),
-                                name,
-                                require_self,
-                            )
-                        })
-                        .unwrap_or(trait_method);
-                    return Some(self.resolved_fn_signature(
-                        resolved_def,
-                        &recv,
-                        (resolved_def != trait_method).then_some(&matched.impl_bindings),
-                        Some((trait_def, matched.trait_args)),
-                        turbofish,
-                        require_self,
-                    ));
+                    // Only generic traits (e.g. Handler<M>, From<T>, AsRef<T>) can have multiple
+                    // impls for the same Self type; non-generic traits stop at the first match.
+                    let has_type_params = self
+                        .index
+                        .def_node::<ast::Trait>(trait_def)
+                        .is_some_and(|t| !type_params_of(&t).is_empty());
+                    let max_results = if has_type_params { 32 } else { 1 };
+                    for matched in
+                        self.find_matching_trait_impls(&recv, trait_def, &[], 0, max_results)
+                    {
+                        let resolved_def = matched
+                            .impl_ref
+                            .and_then(|iref| {
+                                find_associated_item(
+                                    self.index,
+                                    self.index.impl_items(iref),
+                                    name,
+                                    require_self,
+                                )
+                            })
+                            .unwrap_or(trait_method);
+                        found.push(self.resolved_fn_signature(
+                            resolved_def,
+                            &recv,
+                            (resolved_def != trait_method).then_some(&matched.impl_bindings),
+                            Some((trait_def, matched.trait_args)),
+                            turbofish,
+                            require_self,
+                        ));
+                    }
+                }
+                if !found.is_empty() {
+                    return found;
                 }
             }
         }
-        None
+        Vec::new()
     }
 
     fn find_inherent_method(

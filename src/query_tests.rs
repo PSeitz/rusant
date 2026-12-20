@@ -3629,3 +3629,138 @@ fn prop_self_hosted_corpus_queries_and_corruptions_never_panic() {
         idx.set_file_text(&path, orig);
     }
 }
+
+#[test]
+fn disambiguates_multiple_generic_trait_impls_on_same_self_type() {
+    let mut f = TestFixture::single_file(
+        r#"
+pub struct MsgA;
+pub struct MsgB;
+pub struct OutA;
+pub struct OutB;
+
+pub trait Handler<M> {
+    type Output;
+    fn handle(&self, msg: M) -> Self::Output;
+}
+
+pub struct Actor;
+
+impl Handler<MsgA> for Actor {
+    type Output = OutA;
+    fn handle(&self, _msg: MsgA) -> OutA {
+        OutA
+    }
+}
+
+impl Handler<MsgB> for Actor {
+    type Output = OutB;
+    fn handle(&self, _msg: MsgB) -> OutB {
+        OutB
+    }
+}
+
+pub fn send_a(a: &Actor) -> OutA {
+    let res_a = a.handle(MsgA);
+    res_a
+}
+
+pub fn send_b(a: &Actor) -> OutB {
+    let res_b = a.handle(MsgB);
+    res_b
+}
+
+pub trait ConvertFrom<T> {
+    fn convert_from(v: T) -> Self;
+}
+
+pub struct Target;
+
+impl ConvertFrom<MsgA> for Target {
+    fn convert_from(_v: MsgA) -> Self { Target }
+}
+
+impl ConvertFrom<MsgB> for Target {
+    fn convert_from(_v: MsgB) -> Self { Target }
+}
+
+pub fn make_target() -> Target {
+    Target::convert_from(MsgB)
+}
+
+pub trait ViewAs<T> {
+    fn view_as(&self) -> T;
+}
+
+pub struct Buf;
+
+impl ViewAs<OutA> for Buf {
+    fn view_as(&self) -> OutA { OutA }
+}
+
+impl ViewAs<OutB> for Buf {
+    fn view_as(&self) -> OutB { OutB }
+}
+
+pub fn read_view(b: &Buf) -> OutB {
+    let v: OutB = b.view_as();
+    v
+}
+"#,
+    );
+
+    // 1. Method call on same Self with two generic trait impls disambiguates by argument type.
+    let def_b = definition(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "a.handle(MsgB)", "handle"),
+    );
+    assert_eq!(def_b.len(), 1);
+    assert_eq!(
+        def_b[0].span.start,
+        find_pos_in(&f.src, "fn handle(&self, _msg: MsgB)", "handle")
+    );
+
+    // Return type resolves to the matching impl's Output (OutB, not OutA).
+    let hov_b = hover(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "let res_b = a.handle(MsgB)", "res_b"),
+    )
+    .expect("hover on res_b");
+    assert!(hov_b.markdown.contains("OutB"), "{}", hov_b.markdown);
+
+    // incoming_calls on Handler<MsgB>::handle finds only send_b (not send_a).
+    let inc_b = super::incoming_calls(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "fn handle(&self, _msg: MsgB)", "handle"),
+        true,
+    );
+    let callers: Vec<&str> = inc_b.iter().map(|c| c.from.name.as_str()).collect();
+    assert_eq!(callers, vec!["send_b"]);
+
+    // 2. Associated function call (like Target::from(MsgB)) disambiguates by argument type.
+    let def_from = definition(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "Target::convert_from(MsgB)", "convert_from"),
+    );
+    assert_eq!(def_from.len(), 1);
+    assert_eq!(
+        def_from[0].span.start,
+        find_pos_in(&f.src, "fn convert_from(_v: MsgB)", "convert_from")
+    );
+
+    // 3. Zero-arg generic trait method (like AsRef) disambiguates by expected return type.
+    let def_view = definition(
+        &mut f.index,
+        &f.path,
+        find_pos_in(&f.src, "b.view_as()", "view_as"),
+    );
+    assert_eq!(def_view.len(), 1);
+    assert_eq!(
+        def_view[0].span.start,
+        find_pos_in(&f.src, "fn view_as(&self) -> OutB", "view_as")
+    );
+}

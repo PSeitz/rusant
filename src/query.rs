@@ -496,11 +496,18 @@ fn resolve_cursor(
         let mut ts = TypeScope::new(mod_id.clone());
         ts.local_scopes = local_scopes.clone();
         let recv = s.path_type_from_syntax(&ts, &qual);
-        if !recv.is_unknown()
-            && let Some((def, _)) =
-                s.resolve_associated_fn(&mod_id, &local_scopes, &recv, last, &[], false)
-        {
-            return Some(CursorTarget::single(ResolvedItem::Def(def)));
+        if !recv.is_unknown() {
+            let cands =
+                s.resolve_associated_fn_candidates(&mod_id, &local_scopes, &recv, last, &[], false);
+            if cands.len() == 1 {
+                return Some(CursorTarget::single(ResolvedItem::Def(cands[0].0)));
+            }
+            if cands.len() > 1 {
+                return (!need_body_first)
+                    .then(|| body_hit(index, body_cache, false))
+                    .flatten()
+                    .or_else(|| Some(CursorTarget::single(ResolvedItem::Def(cands[0].0))));
+            }
         }
     }
     (is_last && !need_body_first)
