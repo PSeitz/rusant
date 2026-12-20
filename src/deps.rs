@@ -106,7 +106,8 @@ impl ExternalCrateCatalog {
             .rev()
             .find_map(|src| match src {
                 CrateSource::Path(p) => fs.is_dir(p).then(|| p.clone()),
-                CrateSource::Registry(dir_name) => registry_src_dirs(fs, cargo_home?)
+                CrateSource::Registry(dir_name) => fs
+                    .list_dir(&cargo_home?.join("registry/src"))
                     .into_iter()
                     .map(|d| d.join(dir_name))
                     .find(|p| fs.is_dir(p)),
@@ -229,17 +230,13 @@ impl ExternalCrateCatalog {
     }
 }
 
-fn registry_src_dirs(fs: &dyn FileSystem, cargo_home: &Path) -> Vec<PathBuf> {
-    fs.list_dir(&cargo_home.join("registry/src"))
-}
-
 fn find_newest_registry_dir(
     fs: &dyn FileSystem,
     cargo_home: &Path,
     pkg_name: &str,
 ) -> Option<PathBuf> {
     let prefix = format!("{pkg_name}-");
-    registry_src_dirs(fs, cargo_home)
+    fs.list_dir(&cargo_home.join("registry/src"))
         .into_iter()
         .flat_map(|reg| fs.list_dir(&reg))
         .filter_map(|path| {

@@ -590,6 +590,29 @@ fn trait_impl_methods(index: &mut WorkspaceIndex, trait_def: DefRef, mname: &str
         .collect()
 }
 
+fn method_trait_def(index: &mut WorkspaceIndex, dref: DefRef) -> Option<(DefRef, bool)> {
+    match index.get_def(dref).owner {
+        DefOwner::Impl(impl_idx) => {
+            let iref = ImplRef {
+                file_id: dref.file_id,
+                impl_idx,
+            };
+            index
+                .get_impl(iref)
+                .trait_name
+                .is_some()
+                .then(|| impl_trait_def(&mut Solver::new(index), iref))
+                .flatten()
+                .map(|t| (t, false))
+        }
+        DefOwner::Def(_) => index
+            .parent_of(dref)
+            .filter(|&p| index.get_def(p).kind == DefKind::Trait)
+            .map(|t| (t, true)),
+        DefOwner::Module | DefOwner::Local => None,
+    }
+}
+
 fn expand_trait_and_impl_methods(
     index: &mut WorkspaceIndex,
     target: CursorTarget,
@@ -604,41 +627,20 @@ fn expand_trait_and_impl_methods(
         .collect();
     let defs: Vec<DefRef> = set.iter().filter_map(ResolvedItem::as_def).collect();
     for dref in defs {
-        let def = index.get_def(dref).clone();
+        let def = index.get_def(dref);
         if def.kind != DefKind::Method {
             continue;
         }
-        let (tref, is_trait_def) = match def.owner {
-            DefOwner::Impl(impl_idx) => {
-                let iref = ImplRef {
-                    file_id: dref.file_id,
-                    impl_idx,
-                };
-                let t = index
-                    .get_impl(iref)
-                    .trait_name
-                    .is_some()
-                    .then(|| impl_trait_def(&mut Solver::new(index), iref))
-                    .flatten();
-                (t, false)
-            }
-            DefOwner::Def(_) => (
-                index
-                    .parent_of(dref)
-                    .filter(|&p| index.get_def(p).kind == DefKind::Trait),
-                true,
-            ),
-            DefOwner::Module | DefOwner::Local => (None, false),
-        };
-        if let Some(t) = tref {
+        let name = def.name.clone();
+        if let Some((t, is_trait_def)) = method_trait_def(index, dref) {
             set.extend(
                 index
-                    .find_child(t, &def.name, Some(DefKind::Method))
+                    .find_child(t, &name, Some(DefKind::Method))
                     .map(ResolvedItem::Def),
             );
             if include_sibling_impls || is_trait_def {
                 set.extend(
-                    trait_impl_methods(index, t, &def.name)
+                    trait_impl_methods(index, t, &name)
                         .into_iter()
                         .map(ResolvedItem::Def),
                 );
@@ -731,13 +733,32 @@ enum AliasBinding {
     Module(ModId, bool),
 }
 
+#[derive(Clone, Copy)]
+struct ReferenceSearch {
+    opts: ReferenceOptions,
+    include_aliases: bool,
+    narrow: bool,
+    include_sibling_impls: bool,
+}
+
+impl ReferenceSearch {
+    fn standard(opts: ReferenceOptions) -> Self {
+        Self {
+            opts,
+            include_aliases: true,
+            narrow: true,
+            include_sibling_impls: true,
+        }
+    }
+}
+
 pub fn references(
     index: &mut WorkspaceIndex,
     path: &Path,
     pos: Position,
     opts: ReferenceOptions,
 ) -> Vec<Location> {
-    find_references(index, path, pos, opts, true, true, true)
+    find_references(index, path, pos, ReferenceSearch::standard(opts))
 }
 
 #[cfg(test)]
@@ -747,18 +768,24 @@ fn references_unnarrowed(
     pos: Position,
     opts: ReferenceOptions,
 ) -> Vec<Location> {
-    find_references(index, path, pos, opts, true, false, true)
+    find_references(
+        index,
+        path,
+        pos,
+        ReferenceSearch {
+            narrow: false,
+            ..ReferenceSearch::standard(opts)
+        },
+    )
 }
 
 fn find_references(
     index: &mut WorkspaceIndex,
     path: &Path,
     pos: Position,
-    opts: ReferenceOptions,
-    include_aliases: bool,
-    narrow: bool,
-    include_sibling_impls: bool,
+    search: ReferenceSearch,
 ) -> Vec<Location> {
+    let opts = search.opts;
     let Some((src, cur_fid, li, token)) = load_cursor(index, path, pos) else {
         return Vec::new();
     };
@@ -795,7 +822,7 @@ fn find_references(
     }
 
     let target = cursor_target
-        .and_then(|ct| expand_trait_and_impl_methods(index, ct, include_sibling_impls));
+        .and_then(|ct| expand_trait_and_impl_methods(index, ct, search.include_sibling_impls));
     let pre_filter = target.as_ref().map_or(ReferenceSyntaxFilter::Any, |t| {
         reference_syntax_filter(index, t)
     });
@@ -813,7 +840,7 @@ fn find_references(
         index,
         &name,
         target.as_ref(),
-        include_aliases,
+        search.include_aliases,
         can_be_use_aliased,
     );
     let mut candidates: Vec<FileId> = index
@@ -829,7 +856,7 @@ fn find_references(
         })
         .collect();
     let mut assoc_qualifiers: Option<FxHashSet<SmolStr>> = None;
-    if narrow
+    if search.narrow
         && let Some(tgt) = target.as_ref()
         && candidates.len() > 8
         && let Some((allowed, quals)) = narrow_member_candidates(index, tgt, &candidates)
@@ -1166,36 +1193,23 @@ fn narrow_member_candidates(
         for &r in &drefs {
             let def = index.get_def(r);
             propagate_values |= def.has_self;
-            match def.owner {
-                DefOwner::Impl(impl_idx) => {
-                    let iref = ImplRef {
-                        file_id: r.file_id,
-                        impl_idx,
-                    };
-                    if index.get_impl(iref).trait_name.is_some() {
-                        all_inherent = false;
-                        let td = impl_trait_def(&mut Solver::new(index), iref)?;
-                        if single_trait.is_some_and(|prev| prev != td) {
-                            return None;
-                        }
-                        single_trait = Some(td);
-                    } else if let ImplTarget::Named(name) = &index.get_impl(iref).target {
-                        seed_types.push(name.clone());
-                    } else {
-                        return None;
-                    }
+            if let Some((td, _)) = method_trait_def(index, r) {
+                all_inherent = false;
+                if single_trait.is_some_and(|prev| prev != td) {
+                    return None;
                 }
-                DefOwner::Def(_) => {
-                    all_inherent = false;
-                    let td = index
-                        .parent_of(r)
-                        .filter(|&p| index.get_def(p).kind == DefKind::Trait)?;
-                    if single_trait.is_some_and(|prev| prev != td) {
-                        return None;
-                    }
-                    single_trait = Some(td);
-                }
-                DefOwner::Module | DefOwner::Local => return None,
+                single_trait = Some(td);
+            } else if let DefOwner::Impl(impl_idx) = index.get_def(r).owner
+                && let imp = index.get_impl(ImplRef {
+                    file_id: r.file_id,
+                    impl_idx,
+                })
+                && imp.trait_name.is_none()
+                && let ImplTarget::Named(name) = &imp.target
+            {
+                seed_types.push(name.clone());
+            } else {
+                return None;
             }
         }
         if !all_inherent {
@@ -1466,13 +1480,13 @@ pub fn rename(
         index,
         path,
         pos,
-        ReferenceOptions {
-            include_declaration: true,
-            exclude_tests: false,
+        ReferenceSearch {
+            include_aliases: false,
+            ..ReferenceSearch::standard(ReferenceOptions {
+                include_declaration: true,
+                exclude_tests: false,
+            })
         },
-        false,
-        true,
-        true,
     ) {
         if let Some(ref expected) = alias_binding {
             let Some((_, fid, _, tok)) = load_cursor(index, &loc.path, loc.span.start) else {
@@ -2030,13 +2044,13 @@ pub fn incoming_calls(
         index,
         path,
         pos,
-        ReferenceOptions {
-            include_declaration: false,
-            exclude_tests,
+        ReferenceSearch {
+            include_sibling_impls: false,
+            ..ReferenceSearch::standard(ReferenceOptions {
+                include_declaration: false,
+                exclude_tests,
+            })
         },
-        true,
-        true,
-        false,
     );
     let mut file_cache: FxHashMap<PathBuf, Option<(String, FileId, SourceFile, LineIndex)>> =
         FxHashMap::default();

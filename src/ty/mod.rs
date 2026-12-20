@@ -619,23 +619,15 @@ impl<'a> Solver<'a> {
         }
     }
 
-    fn snapshot(&self) -> (usize, usize) {
-        (self.table.undo.len(), self.table.vars.len())
-    }
-
-    fn rollback(&mut self, undo_len: usize, vars_len: usize) {
-        while self.table.undo.len() > undo_len {
-            let (idx, prev) = self.table.undo.pop().unwrap();
-            self.table.vars[idx] = prev;
-        }
-        self.table.vars.truncate(vars_len);
-    }
-
     fn with_rollback<R>(&mut self, f: impl FnOnce(&mut Self) -> Option<R>) -> Option<R> {
-        let (undo_len, vars_len) = self.snapshot();
+        let (undo_len, vars_len) = (self.table.undo.len(), self.table.vars.len());
         let res = f(self);
         if res.is_none() {
-            self.rollback(undo_len, vars_len);
+            while self.table.undo.len() > undo_len {
+                let (idx, prev) = self.table.undo.pop().unwrap();
+                self.table.vars[idx] = prev;
+            }
+            self.table.vars.truncate(vars_len);
         }
         res
     }

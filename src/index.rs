@@ -341,15 +341,11 @@ impl WorkspaceIndex {
             )
         })
         .collect();
-        self.register_files(pending);
-        release_unused_memory();
-    }
-
-    fn register_files(&mut self, pending: Vec<(FileId, FileIndexData)>) {
         for (fid, index_data) in pending {
             let identifiers = self.register_file(fid, index_data);
             self.identifier_index.add_file(fid, &identifiers);
         }
+        release_unused_memory();
     }
 
     pub fn load_deferred_module(&mut self, mod_id: &ModId) {
@@ -1091,7 +1087,7 @@ fn link_child_module(
     scope
 }
 
-pub fn parallel_filter_map<T: Send, R: Send>(
+fn parallel_filter_map<T: Send, R: Send>(
     items: Vec<T>,
     f: impl Fn(T) -> Option<R> + Sync,
 ) -> Vec<R> {
