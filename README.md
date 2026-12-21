@@ -44,7 +44,7 @@ Measured on [Quickwit](https://github.com/quickwit-oss/quickwit) on Apple M4 Max
 ## How it works
 
 - **Syntax scan on startup**: parses workspace `.rs` files in parallel with `ra_ap_syntax` into an item, module, and identifier index, then drops the ASTs.
-- **On-demand type inference**: re-parses files on query (64-file LRU cache) to infer local types, autoderef, generics, traits, and associated types inside function bodies.
+- **On-demand type inference**: re-parses files on query (256-file LRU cache) to infer local types, autoderef, generics, traits, and associated types inside function bodies.
 - **Lazy dependencies**: reads `Cargo.toml` and `Cargo.lock`, loading crates from `~/.cargo` and `rust-src` only when a query reaches them.
 - **No build step**: skips `cargo check`, `build.rs`, and proc-macro expansion.
 
@@ -115,7 +115,7 @@ Prebuilt `.vsix` packages are also attached to [GitHub Releases](https://github.
 Disable `rust-analyzer` in workspaces where you use `rusant` to avoid duplicate navigation results.
 
 Settings and commands:
-- `rusant.path` — path to the `rusant` binary (defaults to `"rusant"`, falling back to `~/.cargo/bin/rusant`)
+- `rusant.path` — path to the `rusant` binary (defaults to `"rusant"`, searching `PATH` and `~/.cargo/bin` before auto-downloading from GitHub Releases)
 - `rusant.references.excludeTests` — exclude test usages from references (defaults to `true`, updates live)
 - **rusant: Toggle Test References** (`rusant.toggleTests`) — toggle `excludeTests` without restarting
 - **rusant: Restart Server** (`rusant.restart`) — restart the language server
@@ -147,4 +147,5 @@ vim.lsp.config("rusant", {
 - `rusant --include-tests` — include test references by default
 - `rusant --exclude-tests` — exclude test references by default
 - `rusant --bench [dir]` — benchmark workspace scan time, symbol query latency, and RSS
+- `rusant agent [dir]` — run newline-delimited JSON navigation queries over stdio
 - `rusant --version` — print version
