@@ -2,7 +2,7 @@
   "name": "rusant",
   "displayName": "rusant",
   "description": "Lightweight Rust language server for fast code navigation",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "publisher": "PSeitz",
   "license": "MIT",
   "repository": {
