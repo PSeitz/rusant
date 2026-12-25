@@ -111,6 +111,7 @@ pub struct IndexedFile {
     pub crate_id: Option<usize>,
     pub mod_path: Vec<SmolStr>,
     pub is_external: bool,
+    disk_stamp: Option<(u64, u64)>,
     pub summary: FileSummary,
 }
 
@@ -331,12 +332,13 @@ impl WorkspaceIndex {
         let fs = Arc::clone(&self.fs);
         let pending: Vec<_> = parallel_filter_map(rs_paths, |p| {
             let text = fs.read_to_string(&p).ok()?;
-            Some((p, parse_file(&text)))
+            let stamp = (!is_external).then(|| fs.modified_stamp(&p)).flatten();
+            Some((p, stamp, parse_file(&text)))
         })
         .into_iter()
-        .map(|(path, (summary, index_data))| {
+        .map(|(path, stamp, (summary, index_data))| {
             (
-                self.insert_file(path, summary, crate_id, None, is_external),
+                self.insert_file(path, summary, crate_id, None, is_external, stamp),
                 index_data,
             )
         })
@@ -362,12 +364,16 @@ impl WorkspaceIndex {
                 continue;
             };
             let (summary, index_data) = parse_file(&text);
+            let stamp = (!is_external)
+                .then(|| self.fs.modified_stamp(&path))
+                .flatten();
             let fid = self.insert_file(
                 path,
                 summary,
                 cur.crate_id,
                 Some(cur.path.clone()),
                 is_external,
+                stamp,
             );
             let identifiers = self.register_file(fid, index_data);
             self.identifier_index.add_file(fid, &identifiers);
@@ -642,10 +648,13 @@ impl WorkspaceIndex {
     }
 
     pub fn file_syntax_with_text(&mut self, file_id: FileId, text: &str) -> SourceFile {
-        if let Some(sf) = self.cached_syntax(file_id) {
+        if let Some(sf) = self.cached_syntax(file_id)
+            && u32::from(sf.syntax().text_range().end()) as usize == text.len()
+        {
             return sf;
         }
         let sf = parse_source_file(text);
+        self.syntax_cache.retain(|(id, _)| *id != file_id);
         if self.syntax_cache.len() >= 256 {
             self.syntax_cache.remove(0);
         }
@@ -663,7 +672,11 @@ impl WorkspaceIndex {
 
     pub fn syntax_at(&mut self, file_id: FileId, range: TextRange) -> Option<SyntaxNode> {
         let sf = self.file_syntax(file_id)?;
-        let node = match sf.syntax().covering_element(range) {
+        let root = sf.syntax();
+        if !root.text_range().contains_range(range) {
+            return None;
+        }
+        let node = match root.covering_element(range) {
             NodeOrToken::Node(n) => n,
             NodeOrToken::Token(t) => t.parent()?,
         };
@@ -819,12 +832,48 @@ impl WorkspaceIndex {
         }
     }
 
+    /// Reload workspace files modified or deleted on disk outside the editor.
+    pub fn refresh_modified_files(&mut self, explicit_file: Option<&Path>) {
+        let mut removed = Vec::new();
+        let mut modified = Vec::new();
+        for file in &self.files {
+            if file.is_external || self.open_buffers.contains_key(&file.path) {
+                continue;
+            }
+            let Some(prev) = file.disk_stamp else {
+                continue;
+            };
+            match self.fs.modified_stamp(&file.path) {
+                None => removed.push(file.path.clone()),
+                Some(cur) if cur != prev => modified.push(file.path.clone()),
+                Some(_) => {}
+            }
+        }
+        for path in removed {
+            self.remove_file(&path);
+        }
+        for path in modified {
+            self.reload_from_disk(&path);
+        }
+        if let Some(p) = explicit_file {
+            let canon = self.fs.canonicalize(p);
+            if !self.path_to_id.contains_key(&canon)
+                && !self.open_buffers.contains_key(&canon)
+                && canon.extension().is_some_and(|e| e == "rs")
+                && self.fs.is_file(&canon)
+            {
+                self.reload_from_disk(&canon);
+            }
+        }
+    }
+
     pub fn remove_file(&mut self, path: &Path) {
         let canon = self.fs.canonicalize(path);
         let Some(fid) = self.path_to_id.remove(&canon) else {
             return;
         };
         self.unregister_file(fid);
+        self.files[fid.0 as usize].disk_stamp = None;
         self.files[fid.0 as usize].summary = FileSummary::default();
         self.identifier_index.replace_file(fid, Vec::new());
     }
@@ -864,17 +913,19 @@ impl WorkspaceIndex {
         let (summary, index_data) = parse_file(text);
         let (file_id, was_indexed) = if let Some(&fid) = self.path_to_id.get(path) {
             self.unregister_file(fid);
+            let is_external = self.files[fid.0 as usize].is_external;
+            self.files[fid.0 as usize].disk_stamp = (!is_external)
+                .then(|| self.fs.modified_stamp(path))
+                .flatten();
             self.files[fid.0 as usize].summary = summary;
             (fid, true)
         } else {
+            let is_external = !path.starts_with(&self.root);
+            let stamp = (!is_external)
+                .then(|| self.fs.modified_stamp(path))
+                .flatten();
             (
-                self.insert_file(
-                    path.to_path_buf(),
-                    summary,
-                    None,
-                    None,
-                    !path.starts_with(&self.root),
-                ),
+                self.insert_file(path.to_path_buf(), summary, None, None, is_external, stamp),
                 false,
             )
         };
@@ -894,6 +945,7 @@ impl WorkspaceIndex {
         explicit_crate_id: Option<usize>,
         explicit_mod_path: Option<Vec<SmolStr>>,
         is_external: bool,
+        disk_stamp: Option<(u64, u64)>,
     ) -> FileId {
         let file_id = FileId(self.files.len() as u32);
         let crate_id = explicit_crate_id.or_else(|| {
@@ -914,6 +966,7 @@ impl WorkspaceIndex {
             crate_id,
             mod_path,
             is_external,
+            disk_stamp,
             summary,
         });
         file_id

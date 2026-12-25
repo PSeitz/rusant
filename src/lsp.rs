@@ -88,6 +88,7 @@ pub fn run_stdio(mut config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                 }
                 let file_path = request_file_path(&req.params);
                 let idx = workspaces.workspace_for_file(file_path.as_deref());
+                idx.refresh_modified_files(file_path.as_deref());
                 connection
                     .sender
                     .send(Message::Response(handle_request(idx, &config, req)))?;

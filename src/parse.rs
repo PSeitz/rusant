@@ -31,7 +31,7 @@ impl LineIndex {
     }
 
     pub fn position(&self, src: &str, offset: u32) -> Position {
-        let offset = (offset as usize).min(src.len());
+        let offset = src.floor_char_boundary((offset as usize).min(src.len()));
         let line = self
             .line_starts
             .partition_point(|&s| (s as usize) <= offset)

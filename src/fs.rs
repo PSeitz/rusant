@@ -118,7 +118,8 @@ mod memory {
     #[derive(Default)]
     struct Inner {
         virtual_roots: Vec<PathBuf>,
-        files: BTreeMap<PathBuf, String>,
+        files: BTreeMap<PathBuf, (u64, String)>,
+        next_version: u64,
         symlinks: FxHashMap<PathBuf, PathBuf>,
     }
 
@@ -153,11 +154,10 @@ mod memory {
 
         pub fn write(&self, path: impl AsRef<Path>, content: impl Into<String>) -> PathBuf {
             let canon = self.canonicalize(path.as_ref());
-            self.inner
-                .write()
-                .unwrap()
-                .files
-                .insert(canon.clone(), content.into());
+            let mut inner = self.inner.write().unwrap();
+            inner.next_version += 1;
+            let version = inner.next_version;
+            inner.files.insert(canon.clone(), (version, content.into()));
             canon
         }
 
@@ -195,13 +195,28 @@ mod memory {
                     .unwrap()
                     .files
                     .get(&canon)
-                    .cloned()
+                    .map(|(_, content)| content.clone())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not found"));
             }
             if self.os_fallback {
                 return OsFileSystem.read_to_string(path);
             }
             Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
+        }
+
+        fn modified_stamp(&self, path: &Path) -> Option<(u64, u64)> {
+            if let Some(canon) = self.resolve_virtual(path) {
+                return self
+                    .inner
+                    .read()
+                    .unwrap()
+                    .files
+                    .get(&canon)
+                    .map(|(ver, content)| (*ver, content.len() as u64));
+            }
+            self.os_fallback
+                .then(|| OsFileSystem.modified_stamp(path))
+                .flatten()
         }
 
         fn is_file(&self, path: &Path) -> bool {

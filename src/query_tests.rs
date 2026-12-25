@@ -3806,3 +3806,68 @@ pub fn via_into() -> Target {
         find_pos_in(&f.src, "fn convert_into(self) -> U", "convert_into")
     );
 }
+
+#[test]
+fn external_disk_shrink_never_panics_and_refresh_updates_index() {
+    let padding = "// ".to_string() + &"x".repeat(400) + "\n";
+    let caller_v1 =
+        format!("use crate::helper;\n{padding}pub fn old_caller() -> u32 {{ helper() }}\n");
+    let caller_v2 = "use crate::helper;\npub fn new_caller() -> u32 { helper() }\n";
+    let lib_src = "mod caller;\npub fn helper() -> u32 { 1 }\n";
+
+    let root = PathBuf::from("/ws");
+    let fs = MemoryFileSystem::new(&root);
+    fs.write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    let lib_path = fs.write(root.join("src/lib.rs"), lib_src);
+    let caller_path = fs.write(root.join("src/caller.rs"), &caller_v1);
+    let mut index = WorkspaceIndex::scan_with_fs(&root, Arc::new(fs.clone()));
+    let helper_pos = find_pos_in(lib_src, "pub fn helper", "helper");
+
+    // Simulate an external edit shrinking caller.rs on disk without editor notification.
+    // Even before refresh_modified_files (mid-query race), stale Def::range must never panic.
+    let old_caller_fid = index.file_id(&caller_path).unwrap();
+    let old_caller_def = crate::index::DefRef {
+        file_id: old_caller_fid,
+        def_idx: 0,
+    };
+    let old_caller_pos = find_pos_in(&caller_v1, "pub fn old_caller", "old_caller");
+    fs.write(&caller_path, caller_v2);
+
+    assert!(
+        index
+            .syntax_at(old_caller_fid, index.get_def(old_caller_def).range)
+            .is_none()
+    );
+    let _ = super::outgoing_calls(&mut index, &caller_path, old_caller_pos);
+    let _ = super::incoming_calls(&mut index, &lib_path, helper_pos, true);
+    let _ = hover(&mut index, &caller_path, old_caller_pos);
+
+    // After refresh_modified_files, stale defs are reindexed from disk and queries see new_caller.
+    index.refresh_modified_files(None);
+    let inc = super::incoming_calls(&mut index, &lib_path, helper_pos, true);
+    assert_eq!(inc.len(), 1);
+    assert_eq!(inc[0].from.name, "new_caller");
+
+    let new_caller_pos = find_pos_in(caller_v2, "pub fn new_caller", "new_caller");
+    let out = super::outgoing_calls(&mut index, &caller_path, new_caller_pos);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to.name, "helper");
+
+    // Open unsaved editor buffers must not be overwritten by refresh_modified_files.
+    let unsaved = "use crate::helper;\npub fn unsaved_caller() -> u32 { helper() }\n";
+    index.set_file_text(&caller_path, unsaved.to_string());
+    fs.write(&caller_path, "pub fn disk_only() {}\n");
+    index.refresh_modified_files(None);
+    let inc_open = super::incoming_calls(&mut index, &lib_path, helper_pos, true);
+    assert_eq!(inc_open.len(), 1);
+    assert_eq!(inc_open[0].from.name, "unsaved_caller");
+
+    // Closing the buffer and deleting the file on disk removes stale references on refresh.
+    index.close_file(&caller_path);
+    fs.remove(&caller_path);
+    index.refresh_modified_files(None);
+    assert!(super::incoming_calls(&mut index, &lib_path, helper_pos, true).is_empty());
+}

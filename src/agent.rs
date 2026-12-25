@@ -21,15 +21,6 @@ pub struct AgentResponse {
 /// Persistent newline-delimited JSON query loop for coding agents (e.g. pi extension).
 pub fn run_stdio(root: &Path) -> io::Result<()> {
     let mut index = WorkspaceIndex::scan(root);
-    let mut stamps: FxHashMap<PathBuf, (u64, u64)> = FxHashMap::default();
-    for file in &index.files {
-        if !file.is_external
-            && let Some(st) = index.fs().modified_stamp(&file.path)
-        {
-            stamps.insert(file.path.clone(), st);
-        }
-    }
-
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -47,7 +38,7 @@ pub fn run_stdio(root: &Path) -> io::Result<()> {
                     .get("file")
                     .and_then(Value::as_str)
                     .map(|f| resolve_path(&index, f));
-                refresh_workspace(&mut index, &mut stamps, explicit_file.as_deref());
+                index.refresh_modified_files(explicit_file.as_deref());
                 match handle_request(&mut index, &req) {
                     Ok(resp) => json!({
                         "ok": true,
@@ -63,39 +54,6 @@ pub fn run_stdio(root: &Path) -> io::Result<()> {
         out.flush()?;
     }
     Ok(())
-}
-
-fn refresh_workspace(
-    index: &mut WorkspaceIndex,
-    stamps: &mut FxHashMap<PathBuf, (u64, u64)>,
-    explicit_file: Option<&Path>,
-) {
-    let mut removed = Vec::new();
-    let mut modified = Vec::new();
-
-    for (path, prev) in stamps.iter() {
-        match index.fs().modified_stamp(path) {
-            None => removed.push(path.clone()),
-            Some(cur) if cur != *prev => modified.push((path.clone(), cur)),
-            Some(_) => {}
-        }
-    }
-    for path in removed {
-        stamps.remove(&path);
-        index.remove_file(&path);
-    }
-    for (path, cur) in modified {
-        stamps.insert(path.clone(), cur);
-        index.reload_from_disk(&path);
-    }
-    if let Some(p) = explicit_file
-        && !stamps.contains_key(p)
-        && p.extension().is_some_and(|e| e == "rs")
-        && let Some(cur) = index.fs().modified_stamp(p)
-    {
-        stamps.insert(p.to_path_buf(), cur);
-        index.reload_from_disk(p);
-    }
 }
 
 fn req_str<'a>(req: &'a Value, key: &str) -> Option<&'a str> {

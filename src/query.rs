@@ -1740,6 +1740,9 @@ fn symbol_match_score(name: &[u8], q: &[u8]) -> Option<u8> {
 }
 
 fn identifier_token_at(root: &SyntaxNode, offset: u32) -> Option<SyntaxToken> {
+    if offset > u32::from(root.text_range().end()) {
+        return None;
+    }
     let ok = |t: &SyntaxToken| {
         matches!(
             t.kind(),
@@ -1982,6 +1985,9 @@ fn callable_defs_at(index: &mut WorkspaceIndex, path: &Path, pos: Position) -> V
     let Some(off) = li.byte_offset(&src, pos) else {
         return Vec::new();
     };
+    if off > u32::from(sf.syntax().text_range().end()) {
+        return Vec::new();
+    }
     let tok = sf
         .syntax()
         .token_at_offset(TextSize::from(off))
@@ -2104,17 +2110,10 @@ pub fn outgoing_calls(
         return Vec::new();
     };
     let fpath = index.get_file(dref.file_id).path.clone();
-    let Some((src, fid, sf, li)) = load_file(index, &fpath) else {
+    let Some((src, fid, _, li)) = load_file(index, &fpath) else {
         return Vec::new();
     };
-    let def_range = index.get_def(dref).range;
-    let Some(body) = sf
-        .syntax()
-        .covering_element(def_range)
-        .ancestors()
-        .find_map(ast::Fn::cast)
-        .and_then(|f| f.body())
-    else {
+    let Some(body) = index.def_node::<ast::Fn>(dref).and_then(|f| f.body()) else {
         return Vec::new();
     };
 

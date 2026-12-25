@@ -147,5 +147,5 @@ vim.lsp.config("rusant", {
 - `rusant --include-tests` — include test references by default
 - `rusant --exclude-tests` — exclude test references by default
 - `rusant --bench [dir]` — benchmark workspace scan time, symbol query latency, and RSS
-- `rusant agent [dir]` — run newline-delimited JSON navigation queries over stdio
+- `rusant agent [--root <dir>]` — run newline-delimited JSON navigation queries over stdio
 - `rusant --version` — print version
