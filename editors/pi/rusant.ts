@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -260,6 +260,42 @@ const rusantParams = Type.Object({
 
 const MAX_WORKERS = 3;
 
+async function ensureInstalled(ctx: any): Promise<boolean> {
+	const bin = process.env.RUSANT_BIN || "rusant";
+	const check = spawnSync(bin, ["--version"], { encoding: "utf8" });
+	
+	if (check.error && (check.error as any).code === "ENOENT") {
+		if (!ctx.hasUI) return false;
+		
+		const shouldInstall = await ctx.ui.confirm(
+			"rusant binary not found",
+			"Would you like to automatically install it via 'cargo install rusant'?"
+		);
+		
+		if (!shouldInstall) return false;
+		
+		ctx.ui.setWorkingMessage("Running cargo install rusant...");
+		return new Promise<boolean>((resolve) => {
+			const child = spawn("cargo", ["install", "rusant"], { stdio: "ignore" });
+			child.on("exit", (code) => {
+				ctx.ui.setWorkingMessage();
+				if (code === 0) {
+					resolve(true);
+				} else {
+					ctx.ui.notify(`Failed to install rusant (exit code ${code})`, "error");
+					resolve(false);
+				}
+			});
+			child.on("error", (err) => {
+				ctx.ui.setWorkingMessage();
+				ctx.ui.notify(`Cargo install failed: ${err.message}`, "error");
+				resolve(false);
+			});
+		});
+	}
+	return true;
+}
+
 export default function (pi: ExtensionAPI) {
 	const workers = new Map<string, RusantWorker>();
 
@@ -308,6 +344,21 @@ export default function (pi: ExtensionAPI) {
 		parameters: rusantParams,
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const isInstalled = await ensureInstalled(ctx);
+			if (!isInstalled) {
+				return {
+					content: [{ type: "text", text: "rusant is not installed." }],
+					isError: true,
+					details: {
+						action: params.action,
+						root: ctx.cwd,
+						summary: "rusant binary not found in PATH",
+						durationMs: 0,
+						error: "rusant binary not found",
+					} satisfies ToolDetails,
+				};
+			}
+
 			const fileArg = params.file ? resolve(ctx.cwd, stripAt(params.file)) : undefined;
 			const root = params.root
 				? resolve(ctx.cwd, stripAt(params.root))

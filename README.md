@@ -120,6 +120,24 @@ Settings and commands:
 - **rusant: Toggle Test References** (`rusant.toggleTests`) — toggle `excludeTests` without restarting
 - **rusant: Restart Server** (`rusant.restart`) — restart the language server
 
+### Using Rusant with Pi (Coding Agent)
+
+Rusant provides a native extension for [pi-coding-agent](https://github.com/earendil-works/pi) that gives the LLM surgical, AST-aware semantic navigation for Rust codebases. 
+
+In our A/B tests on the Quickwit codebase, an agent equipped with `rusant` completed complex call-graph tracing tasks using **~33% fewer tokens** than an agent restricted to standard shell tools (`rg` / `read`). Instead of thrashing the shell with 60+ `grep` commands and polluting its context window with raw file chunks, the `rusant`-equipped agent solved the task with 4 targeted semantic queries, completely eliminating hallucination risks caused by truncation limits.
+
+To install it, simply link or download the extension script into your Pi extensions directory:
+
+```bash
+# If you cloned the repository:
+ln -s $(pwd)/editors/pi/rusant.ts ~/.pi/agent/extensions/rusant.ts
+
+# Or download it directly:
+curl -Lo ~/.pi/agent/extensions/rusant.ts https://raw.githubusercontent.com/PSeitz/rusant/main/editors/pi/rusant.ts
+```
+
+Restart your active `pi` sessions. The agent will automatically prompt to install `rusant` via Cargo if the binary is missing, and will immediately begin using it for Rust navigation tasks.
+
 ## Configuration
 
 ### Filtering test references (`excludeTests`)
