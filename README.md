@@ -122,11 +122,11 @@ Settings and commands:
 
 ### Using Rusant with Pi (Coding Agent)
 
-Rusant provides a native extension for [pi-coding-agent](https://github.com/earendil-works/pi) that gives the LLM surgical, AST-aware semantic navigation for Rust codebases. 
+Rusant includes a native extension for [pi-coding-agent](https://github.com/earendil-works/pi) to give the LLM semantic Rust navigation.
 
-In our A/B tests on the Quickwit codebase, an agent equipped with `rusant` completed complex call-graph tracing tasks using **~33% fewer tokens** than an agent restricted to standard shell tools (`rg` / `read`). Instead of thrashing the shell with 60+ `grep` commands and polluting its context window with raw file chunks, the `rusant`-equipped agent solved the task with 4 targeted semantic queries, completely eliminating hallucination risks caused by truncation limits.
+In a test on the Quickwit codebase, an agent using `rusant` traced a call graph using **~33% fewer tokens** than one using `rg` and `read`. It replaced 60+ shell commands with 4 semantic queries, which keeps the LLM's context clean and avoids truncation.
 
-To install it, simply link or download the extension script into your Pi extensions directory:
+To install it, link or download the extension script into your Pi extensions directory:
 
 ```bash
 # If you cloned the repository:
